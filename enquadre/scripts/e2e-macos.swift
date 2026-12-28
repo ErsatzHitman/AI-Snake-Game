@@ -7,6 +7,7 @@ import AppKit
 let program = CommandLine.arguments[1]
 let pictures = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : NSTemporaryDirectory()
 let run = Process()
+let trace = pictures + "/trace.txt"
 
 func wait(_ seconds: Double) { RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds)) }
 func fail(_ why: String) -> Never {
@@ -67,10 +68,15 @@ try! FileManager.default.createDirectory(atPath: settings, withIntermediateDirec
 run.executableURL = URL(fileURLWithPath: program)
 run.arguments = ["--capture", "--copy"]
 run.environment = ProcessInfo.processInfo.environment.merging(["ENQUADRE_SETTINGS_DIR": settings, "ENQUADRE_TRACE": "1"]) { $1 }
+FileManager.default.createFile(atPath: trace, contents: nil)
+run.standardError = FileHandle(forWritingAtPath: trace)
 try! run.run()
 wait(5)
 _ = screen("capture.png")
 if !run.isRunning { fail("the capture screen closed by itself with \(run.terminationStatus)") }
+let said = (try? String(contentsOfFile: trace, encoding: .utf8)) ?? ""
+print(said)
+if !said.contains("window-shown") { fail("the program does not know that its window is shown") }
 mouse(.mouseMoved, 155, 245)
 wait(0.2)
 mouse(.leftMouseDown, 155, 245)

@@ -15,6 +15,8 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 
 /// How long another app may keep the keyboard before the screen asks for a click.
 const FOCUS_WAIT: f64 = 0.4;
+/// Seconds after which the first frame counts as shown, whether or not the system has said so.
+const SHOWN_WAIT: f64 = 0.1;
 
 /// What the capture does while the screen is open.
 pub struct Hooks {
@@ -152,10 +154,16 @@ fn view(overlay: &Overlay, cx: &mut Cx<Overlay>) -> El {
 
 /// Runs at the start of each frame: draws what the input since the last one changed.
 fn poll(overlay: &mut Overlay, now: f64, tx: &mut Tx) -> bool {
-    let shared = &mut *overlay.shared.borrow_mut();
-    if overlay.first_frame.is_none() {
-        tx.after_presented(|overlay: &mut Overlay, _, _| overlay.shown());
+    match overlay.first_frame {
+        None => {
+            tx.after_presented(|overlay: &mut Overlay, _, _| overlay.shown());
+            tx.wake_after(Duration::from_secs_f64(SHOWN_WAIT));
+        }
+        // On macOS the answer may come only when the window closes. By now the first frame is out.
+        Some(first) if now - first >= SHOWN_WAIT => overlay.shown(),
+        Some(_) => {}
     }
+    let shared = &mut *overlay.shared.borrow_mut();
     let since = now - *overlay.first_frame.get_or_insert(now);
     if !shared.was_focused && !shared.asks_for_click {
         if since >= FOCUS_WAIT {
