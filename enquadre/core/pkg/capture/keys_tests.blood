@@ -1,0 +1,67 @@
+namespace capture
+
+priv fn press(key: str, mods: str) -> KeyPress {
+    KeyPress {
+        key: key.clone()
+        shift: mods.contains("shift")
+        ctrl: mods.contains("ctrl")
+        alt: mods.contains("alt")
+        logo: mods.contains("logo")
+    }
+}
+
+test "maps linux keysyms consistently" {
+    assert from_keysym(0xFF1B, false, true) == .Some(.Escape)
+    assert from_keysym(0xFF8D, false, true) == .Some(.Enter)
+    assert from_keysym(0xFE20, false, true) == .Some(.Tab)
+    for (sym, action) in [(99u32, Action.Copy), (115u32, .Save), (101u32, .Edit)] {
+        for sym in [sym, sym - 0x20] {
+            assert from_keysym(sym, true, false) == .Some(.Action(action))
+            assert from_keysym(sym, false, false) == .None
+        }
+    }
+    assert from_keysym('s', false, true) == .None
+    assert from_keysym('e', false, true) == .None
+    assert from_keysym('c', false, true) == .Some(.PickColor)
+    assert from_keysym('C', false, true) == .Some(.PickColor)
+    assert from_keysym('g', false, true) == .Some(.Guides)
+    assert from_keysym('G', true, false) == .None
+    assert from_keysym('W', false, true) == .Some(.Snap)
+    assert from_keysym('m', false, true) == .Some(.Magnifier)
+    assert from_keysym('r', false, true) == .Some(.Repeat)
+    assert from_keysym('a', false, true) == .None
+    // Neither a control character that shares a letter's bits nor a far keysym is a letter.
+    assert from_keysym(0x57 - 0x40, false, true) == .None
+    assert from_keysym(0x100_0077, false, true) == .None
+}
+
+test "action shortcuts take control alone, or command alone on a mac" {
+    for (key, action) in [("c", Action.Copy), ("S", .Save), ("e", .Edit)] {
+        assert press(key, "ctrl").named(false) == .Some(.Action(action))
+        assert press(key, "logo").named(true) == .Some(.Action(action))
+        for mods in ["ctrl shift", "ctrl alt", "ctrl logo", "logo"] { assert press(key, mods).named(false) == .None }
+        for mods in ["logo shift", "logo alt", "ctrl logo", "ctrl"] { assert press(key, mods).named(true) == .None }
+    }
+    assert press("o", "logo").named(true) == .None
+}
+
+test "other letters work with shift, and off a mac some with any modifier" {
+    for mac in [false, true] {
+        assert press("i", "").named(mac) == .None
+        assert press("g", "").named(mac) == .Some(.Guides)
+        assert press("G", "shift").named(mac) == .Some(.Guides)
+        assert press("g", "alt").named(mac) == .None
+        assert press("c", "").named(mac) == .Some(.PickColor)
+        assert press("s", "").named(mac) == .None
+    }
+    assert press("m", "ctrl").named(false) == .Some(.Magnifier)
+    for mods in ["ctrl", "alt", "logo"] { assert press("m", mods).named(true) == .None }
+}
+
+test "named keys map whatever is held" {
+    assert press("Escape", "ctrl alt").named(true) == .Some(.Escape)
+    assert press(" ", "").named(false) == .Some(.Space)
+    assert press("Left", "shift ctrl").named(false) == .Some(.Left)
+    assert press("Left", "shift ctrl").mods() == Mods { shift: true, ctrl: true }
+    for key in ["", "F5", "é", "Home", "\u{0}"] { assert press(key, "").named(false) == .None }
+}

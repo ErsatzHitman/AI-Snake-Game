@@ -1,0 +1,83 @@
+/// The text rules every parser here shares: whitespace is Unicode's, and a line ends at `\n` or
+/// `\r\n`.
+namespace update
+
+/// `s` without leading whitespace.
+priv fn trim_front(s: str) -> view str from { s } {
+    let at: u64 = 0
+    while at < s.len {
+        let d = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) { break }
+        at += d.len
+    }
+    s[at..]
+}
+
+/// `s` without leading and trailing whitespace.
+priv fn trimmed(s: str) -> view str from { s } {
+    let rest: view str = trim_front(s)
+    let end = rest.len
+    while end > 0 {
+        let at = end - 1
+        while !rest.is_char_boundary(at) { at -= 1 }
+        if !std.text.is_whitespace(std.text.decode_char(rest, at).c) { break }
+        end = at
+    }
+    rest[..end]
+}
+
+/// The line of `text` at byte `at`, which moves to the next line, or `.None` at the end.
+priv fn next_line(text: str, mut at: u64) -> Option<view str> from { text } {
+    if at >= text.len { return .None }
+    let start = at
+    let end = std.text.find_from(text, "\n", start) catch { std.NotFound { .. } => {
+        at = text.len
+        return .Some(text[start..])
+    } }
+    at = end + 1
+    .Some(if end > start && text.byte(end - 1) == '\r' { text[start..end - 1] } else { text[start..end] })
+}
+
+/// The first line with words in a tool's error output, or `fallback` when there is none.
+pub fn first_line(output: str, fallback: str) -> str {
+    let at: u64 = 0
+    loop {
+        let .Some(line) = next_line(output, mut at) else { return trimmed(fallback).to_owned() }
+        let text = trimmed(line).to_owned()
+        if text.len > 0 { return text }
+    }
+}
+
+/// Whether `s` holds whitespace or a control character, which no URL may.
+priv fn has_blank_or_control(s: str) -> bool {
+    let at: u64 = 0
+    while at < s.len {
+        let d = std.text.decode_char(s, at)
+        if d.c < 32 || (d.c >= 127 && d.c < 160) || std.text.is_whitespace(d.c) { return true }
+        at += d.len
+    }
+    false
+}
+
+/// Parses JSON as strictly as the format allows: half a surrogate pair is an error too.
+priv fn parse_json(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject })?.to_value()
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_digits(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// Why an update step failed, as shown to the user.
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+priv fn refused(message: str) -> Error { Error { message: message.clone() } }

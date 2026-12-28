@@ -1,0 +1,94 @@
+/// What the start of the app does about updates that something stopped in the middle: a crash, a
+/// power cut, or an undo that failed itself.
+namespace update
+
+/// The start of the name of every staging file and folder.
+priv const STAGING: str = ".enquadre-update-"
+
+/// The folders where an update of this copy may leave something, but for the `updates` folder.
+pub fn Site.staging_folders(s: Site) -> Vec<str> {
+    let flavor = s.platform.flavor()
+    let .Some(package) = s.package() else { return [] }
+    let target = match package.kind {
+        .LinuxAppImage => s.appimage.clone(),
+        .MacOsDmg => macos_app_bundle(s.exe) ?? "",
+        .WindowsInstaller | .WindowsPortable | .LinuxTarball => s.exe.clone(),
+    }
+    let out: Vec<str> = []
+    if std.path.parent_view_in(flavor, target) is .Some(folder) && folder.len > 0 { out.push(folder.to_owned()) }
+    if package.kind == .MacOsDmg {
+        if s.home.len > 0 { out.push(std.path.join_in(flavor, s.home, APP_CACHES)) }
+        if s.temp_dir.len > 0 { out.push(s.temp_dir.clone()) }
+    }
+    out
+}
+
+/// One step of [[Site.tidy]]. When `action` fails, do `undo`, if there is one, and stop.
+@derive(Eq, Show, std.Json)
+pub struct TidyStep {
+    pub action: Action
+    pub undo: Option<Action>
+}
+
+priv fn step(move action: Action) -> TidyStep { TidyStep { action, undo: .None } }
+
+/// What to do about `names`, the entries of `folder`, one of [[Site.staging_folders]], while holding
+/// `update.lock`. `is_there` is whether the running executable still is where it was started: if not, a
+/// staging folder may hold the only copy of the app.
+pub fn Site.tidy(s: Site, folder: str, names: Vec<str>, is_there: bool) -> Vec<TidyStep> {
+    let flavor = s.platform.flavor()
+    let out: Vec<TidyStep> = []
+    let is_portable = (s.package() is .Some(package)) && package.kind == .WindowsPortable
+        && (std.path.parent_view_in(flavor, s.exe) ?? "") == folder
+    if is_portable { tidy_backups(s, folder, names, is_there, mut out) }
+    for name in names {
+        // The user may have opened the old app from the staging folder it was left in.
+        if !is_there || !std.text.starts_with(name, STAGING) || std.text.contains(s.exe, "/$name/") { continue }
+        out.push(step(.Remove { path: std.path.join_in(flavor, folder, name) }))
+    }
+    // Last, because one that is still in use can't be deleted.
+    if is_portable {
+        for library in CORE_LIBRARIES {
+            let spare = "$library.new"
+            if has_name(names, spare) { out.push(step(.Remove { path: std.path.join_in(flavor, folder, spare) })) }
+        }
+    }
+    out
+}
+
+/// The executable is set aside last, and its backup deleted last. So with that backup and an executable
+/// the update was complete, and all backups may go. With the backup alone an undo failed: the executable
+/// goes back first, because without it nothing can start and do the rest. Without the backup the old
+/// executable is in place, and a library's backup is the version it needs.
+priv fn tidy_backups(s: Site, folder: str, names: Vec<str>, is_there: bool, mut out: Vec<TidyStep>) {
+    let exe = std.path.file_name_in(.Windows, s.exe) ?? ""
+    let has_backup = has_name(names, portable_backup_path(exe))
+    let is_complete = has_backup && is_there
+    if has_backup && !is_complete { out.push(step(.Rename { from: portable_backup_path(s.exe), to: s.exe.clone() })) }
+    for library in CORE_LIBRARIES {
+        let path = std.path.join_in(.Windows, folder, library)
+        let backup = portable_backup_path(path)
+        let spare = "$path.new"
+        if has_name(names, portable_backup_path(library)) {
+            if is_complete {
+                out.push(step(.Remove { path: backup }))
+            } else {
+                // A library in use can be renamed but not replaced. The app doesn't start without one.
+                let undo: Option<Action> = .None
+                if has_name(names, library) {
+                    out.push(step(.Rename { from: path.clone(), to: spare.clone() }))
+                    undo = .Some(.Rename { from: spare, to: path.clone() })
+                }
+                out.push(TidyStep { action: .Rename { from: backup, to: path }, undo })
+            }
+        }
+    }
+    if is_complete { out.push(step(.Remove { path: portable_backup_path(s.exe) })) }
+}
+
+/// Whether Windows finds `name` among `names`.
+priv fn has_name(names: Vec<str>, name: str) -> bool {
+    let want = caseless(name)
+    for n in names { if caseless(n) == want { return true } }
+    false
+}

@@ -1,0 +1,40 @@
+namespace update
+
+test "curl ignores the user's configuration" {
+    let args = manifest_args("Enquadre/0.1.2", "https://enquadre.example/latest.json")
+    assert args.len() == 13 && args[0] == "-q" && args[11] == "\n%{http_code}" && args[12] == "https://enquadre.example/latest.json"
+    let request = site().manifest_request(.Linux, "Enquadre/0.1.2")
+    assert request == .Some(ManifestRequest { host: "enquadre.example", path: "/latest.json", program: "curl", args })
+    assert no_site().manifest_request(.Linux, "Enquadre/0.1.2") is .None
+    let get = download_args("Enquadre/0.1.2", "https://a/b", "/tmp/x", 77)
+    assert get[0] == "-q" && get[12] == "77" && get[get.len() - 2] == "/tmp/x" && get[get.len() - 1] == "https://a/b"
+    assert curl_program(.Windows) == "" && curl_program(.MacOs) == "/usr/bin/curl" && curl_program(.Linux) == "curl"
+}
+
+priv fn printed(text: str) -> str { manifest_output(std.bytes.of_str(text)) catch { e => e.message } }
+
+test "splits the status from curl's output" {
+    assert printed("{\n}\n\n200") == "{\n}\n"
+    assert printed("\n200") == ""
+    assert printed("x\n+200 ") == "x"
+    assert printed("not found\n404") == "Update server returned HTTP 404."
+    assert printed("no newline") == "Unexpected response from curl."
+    for bad in ["x\n", "x\n2x0", "x\n-200", "x\n4294967296", "x\n99999999999999999999"] { assert printed(bad) == "Could not read HTTP status." }
+    let full = "${std.text.repeat("x", MAX_RESPONSE_BYTES + 12)}\n200"
+    assert printed(full).len == MAX_RESPONSE_BYTES + 12
+    assert printed("x$full") == "Release response exceeded size limit."
+}
+
+test "checks a WinHTTP response" {
+    assert manifest_response(200, b"{}"[..])? == "{}"
+    assert (try manifest_response(503, b"{}"[..])) == .Err(refused("Update server returned HTTP 503."))
+    assert (try manifest_response(200, b"\xff"[..])) == .Err(refused("Release response was not valid UTF-8."))
+    assert (try manifest_response(200, Vec.filled<u8>(MAX_RESPONSE_BYTES + 1, 'x'))) == .Err(refused("Release response exceeded size limit."))
+}
+
+test "shows the first line of a tool's error" {
+    assert first_line("  curl: (6) no host \r\nmore", "fallback") == "curl: (6) no host"
+    assert first_line("", "Could not reach the update server.") == "Could not reach the update server."
+    assert first_line("\n \r\nmore", "fallback") == "more"
+    assert first_line(" \n\n", " fallback ") == "fallback"
+}

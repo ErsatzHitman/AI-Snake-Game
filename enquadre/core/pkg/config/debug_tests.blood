@@ -1,0 +1,114 @@
+namespace config
+
+priv fn moment(us: u64) -> Moment { Moment { ts_us: 1_700_000_000_000_000 + us, mono_us: us } }
+
+priv fn mark_at(us: u64, name: str) -> Event { Event { at: moment(us), kind: "mark", name: name.clone() } }
+
+test "lines are valid JSON in the original's order" {
+    let event = Event {
+        at: Moment { ts_us: 5, mono_us: 7 }, kind: "span", name: "render.compose", dur_us: .Some(12_345)
+        detail: .Some("path=C:\\shots\\\"a\tb\r\n\u{7}é.png")
+    }
+    let line = event_line(42, "editor", event)
+    assert line.ends_with("\n") && trimmed(line) == r#"{"ts_us":5,"mono_us":7,"pid":42,"role":"editor","kind":"span","name":"render.compose","dur_us":12345,"detail":"path=C:\\shots\\\"a\tb\r\n\u0007é.png"}"#
+    let back = std.json.decode<Event>(line.replace("\"ts_us\"", "\"at\":{\"ts_us\":5,\"mono_us\":7},\"ts\"")) catch { _ => assert false }
+    assert back == event
+
+    let summary = Event { kind: "summary", summary: .Some(Summary { count: 42, slow_count: 3, total_us: 120_000, max_us: 19_500 }), ..mark_at(1, "editor.gpui_render") }
+    assert trimmed(event_line(1, "tray", summary)).ends_with(r#""name":"editor.gpui_render","count":42,"slow_count":3,"total_us":120000,"max_us":19500}"#)
+}
+
+test "frame stats track slow frames and periodic summaries" {
+    let stats = FrameStats {}
+    assert stats.add(1_000) == (false, .None) && stats.add(7_999) == (false, .None)
+    assert stats.add(8_000) == (true, .None) && stats.add(22_500) == (true, .None)
+    for _ in 4..499 { assert stats.add(500) == (false, .None) }
+    let (slow, summary) = stats.add(500)
+    assert !slow
+    assert summary == .Some(Summary { count: 500, slow_count: 2, total_us: 1_000 + 7_999 + 8_000 + 22_500 + 496 * 500, max_us: 22_500 })
+    // Counters reset after the summary, so the end won't emit it twice.
+    assert stats == FrameStats {} && stats.take() is .None
+    stats.total_us = std.u64.MAX
+    stats.add(std.u64.MAX)
+    assert stats.total_us == std.u64.MAX
+}
+
+test "spans below their threshold log nothing" {
+    assert span_kind(0, 0) == .Some("span") && span_kind(9, 10) is .None && span_kind(10, 10) == .Some("slow")
+}
+
+test "a steady stream flushes on time without closing" {
+    let j = Journal.new(1, "tray", QUEUE_CAPACITY)
+    let written: u64 = 0
+    for i in 0u64..7 {
+        let now = i * 60_000
+        assert j.record(mark_at(now, "tick"))
+        let w = j.write(moment(now))
+        assert !w.done && w.wait_us.is_some() == (now < 250_000 || now > 300_000)
+        for chunk in w.chunks { written += chunk.split("\n").len() - 1 }
+    }
+    // Ticks at 0, 60, .. 300 ms leave together, on the first wake past 250 ms.
+    assert written == 6
+    assert j.write(moment(400_000)) == Writes { chunks: [], wait_us: .Some(210_000), done: false }
+}
+
+test "chunks hold whole lines and stay within a page" {
+    let j = Journal.new(1, "tray", QUEUE_CAPACITY)
+    let payload = "x".repeat(700)
+    for i in 0u64..20 {
+        assert j.record(Event { detail: .Some(payload.clone()), ..mark_at(i, "fill") }) == (i == 0)
+    }
+    let w = j.write(moment(20))
+    let lines: u64 = 0
+    for chunk in w.chunks {
+        assert chunk.len() <= 4096 && chunk.ends_with("\n")
+        lines += chunk.split("\n").len() - 1
+    }
+    assert w.chunks.len() == 3 && lines == 15 && w.wait_us == .Some(250_000)
+    // A line longer than a page is one write of its own.
+    j.record(Event { detail: .Some("y".repeat(5000)), ..mark_at(21, "big") })
+    let w = j.write(moment(21))
+    assert w.chunks.len() == 2 && w.chunks[1].len() > 5000 && w.wait_us is .None
+}
+
+test "overflow never blocks and reports dropped events" {
+    let j = Journal.new(9, "tray", 1)
+    for i in 0u64..5_000 { assert j.record(mark_at(i, "burst")) == (i == 0) }
+    j.close()
+    let w = j.write(moment(6_000))
+    assert w.done && w.chunks.len() == 1
+    let lines = w.chunks[0].split("\n")
+    assert lines.len() == 4
+    assert lines[0].ends_with(r#""kind":"dropped","name":"channel_full","count":4999}"#)
+    assert lines[1].contains(r#""name":"burst""#)
+    assert lines[2].ends_with(r#""kind":"session","name":"end","dur_us":6000}"#)
+    let none = Journal.new(9, "tray", 0)
+    assert !none.record(mark_at(1, "x")) && none.write(moment(2)).chunks.is_empty()
+}
+
+test "a closed journal takes nothing more" {
+    let j = Journal.new(1, "tray", 8)
+    j.record(mark_at(1, "a"))
+    j.abandon()
+    assert !j.record(mark_at(2, "b"))
+    let w = j.write(moment(3))
+    assert w.done && w.chunks.len() == 1 && !w.chunks[0].contains("mark")
+}
+
+test "the log goes where the flag or the environment says" {
+    let folder = "/h/.config/Enquadre"
+    let .Some(t) = log_target(.Linux, .Default, folder, .Some("/w")) else { assert false }
+    assert t == LogTarget { path: "$folder/debug.jsonl", previous: "$folder/debug.prev.jsonl", lock: .Some("$folder/debug.lock"), rotates: true, announce: true }
+    assert should_rotate(t, true, ROTATE_BYTES) && !should_rotate(t, true, ROTATE_BYTES - 1) && !should_rotate(t, false, ROTATE_BYTES)
+
+    // A child process shares the default log and its lock, but never rotates it.
+    let .Some(t) = log_target(.Linux, .Inherited("$folder/debug.jsonl"), folder, .Some("/w")) else { assert false }
+    assert t.lock == .Some("$folder/debug.lock") && !t.rotates && !t.announce && !should_rotate(t, true, ROTATE_BYTES)
+
+    let .Some(t) = log_target(.Linux, .Flag("out/a.jsonl"), folder, .Some("/w")) else { assert false }
+    assert t == LogTarget { path: "/w/out/a.jsonl", previous: "/w/out/debug.prev.jsonl", lock: .None, rotates: false, announce: true }
+    let .Some(t) = log_target(.Windows, .Inherited(r"D:\l.jsonl"), r"C:\E", .None) else { assert false }
+    assert t.path == r"D:\l.jsonl" && t.previous == r"D:\debug.prev.jsonl"
+    assert log_target(.Linux, .Inherited(""), folder, .None) is .None
+    assert session_detail("1.0", "linux", "x86_64", "/a") == "v=1.0 os=linux arch=x86_64 log=/a"
+}

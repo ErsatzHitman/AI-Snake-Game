@@ -1,0 +1,401 @@
+/// The capture screen's pieces as pixels. Each is written as a small SVG, which keeps the look in
+/// one readable place and crisp at any scale. `svg` has no filters, so the panels' shadow is made
+/// here.
+namespace capture
+
+// The editor's tokens: text and secondary text.
+const TEXT: str = "#fafafa"
+const SUBTLE: str = "#ababb4"
+/// Keyboard focus: a neutral ring that reads on the panel and on the burgundy primary button.
+const FOCUS_RING: str = "#fafafa99"
+// Button fills: hover and pressed, for the primary (burgundy) and ghost buttons.
+const PRIMARY_HOVER: str = "#b43e64"
+const PRIMARY_PRESSED: str = "#7d2142"
+const GHOST_HOVER: str = "#80808a26"
+const GHOST_PRESSED: str = "#80808a40"
+/// The bar's shadow margin in logical pixels: it floats over any screenshot, light or dark.
+const SHADOW_MARGIN: f32 = 12.0
+
+/// The gradients the panel and its buttons refer to.
+const DEFS: str = "<defs><linearGradient id='panel' x1='0' y1='0' x2='0' y2='1'><stop offset='0' stop-color='#2e2e31'/><stop offset='1' stop-color='#1f1f22'/></linearGradient><linearGradient id='primary' x1='0' y1='0' x2='0' y2='1'><stop offset='0' stop-color='#a43459'/><stop offset='1' stop-color='#8d264a'/></linearGradient></defs>"
+
+// Icons from `assets/icons`, on a 24 px grid.
+const COPY_ICON: str = "<path d='M7.5 14.5C7.5 11.2002 7.5 9.55025 8.52513 8.52513C9.55025 7.5 11.2002 7.5 14.5 7.5C17.7998 7.5 19.4497 7.5 20.4749 8.52513C21.5 9.55025 21.5 11.2002 21.5 14.5C21.5 17.7998 21.5 19.4497 20.4749 20.4749C19.4497 21.5 17.7998 21.5 14.5 21.5C11.2002 21.5 9.55025 21.5 8.52513 20.4749C7.5 19.4497 7.5 17.7998 7.5 14.5Z'/><path d='M7.5 16.5C6.10355 16.5 5.40533 16.5 4.84402 16.3036C3.83866 15.9518 3.0482 15.1613 2.69641 14.156C2.5 13.5947 2.5 12.8964 2.5 11.5V9.5C2.5 6.20017 2.5 4.55025 3.52513 3.52513C4.55025 2.5 6.20017 2.5 9.5 2.5H11.5C12.8964 2.5 13.5947 2.5 14.156 2.69641C15.1613 3.0482 15.9518 3.83866 16.3036 4.84402C16.5 5.40533 16.5 6.10355 16.5 7.5'/>"
+const SAVE_ICON: str = "<path d='M2.99969 17.0002C2.99969 17.9302 2.99969 18.3952 3.10192 18.7767C3.37932 19.8119 4.18796 20.6206 5.22324 20.898C5.60474 21.0002 6.06972 21.0002 6.99969 21.0002L16.9997 21.0002C17.9297 21.0002 18.3947 21.0002 18.7762 20.898C19.8114 20.6206 20.6201 19.8119 20.8975 18.7767C20.9997 18.3952 20.9997 17.9302 20.9997 17.0002'/><path d='M16.4998 11.5002C16.4998 11.5002 13.1856 16.0002 11.9997 16.0002C10.8139 16.0002 7.49976 11.5002 7.49976 11.5002M11.9997 15.0002V3.00016'/>"
+const EDIT_ICON: str = "<path d='M6 22V13.6944C6 12.1287 6 11.3459 6.21454 10.6077C6.42908 9.86948 6.84589 9.21812 7.6795 7.91542L10.3359 3.76419C11.0885 2.58806 11.4648 2 12 2C12.5352 2 12.9115 2.58806 13.6641 3.76419L16.3205 7.91542C17.1541 9.21812 17.5709 9.86948 17.7855 10.6077C18 11.3459 18 12.1287 18 13.6944V22'/><path d='M7 11C7.63152 11.3231 8.4887 11.9732 9.28009 11.9991C10.2988 12.0324 10.9868 11.1372 12 11.1372C13.0132 11.1372 13.7012 12.0324 14.7199 11.9991C15.5113 11.9732 16.3685 11.3231 17 11'/><path d='M12 12L12 22'/><path d='M10 5H14'/>"
+
+/// A rasterized piece: premultiplied RGBA, `width` x `height` physical pixels. `inset` is the margin
+/// (physical pixels) around the content for its shadow: drawing the sprite at (x, y) puts the
+/// content's top-left there, so blitters start `inset` up and left of it.
+@derive(Eq)
+pub struct Sprite {
+    pub width: i32
+    pub height: i32
+    pub inset: i32
+    pub rgba: Vec<u8>
+}
+
+/// The size of the content, without the margin.
+pub fn Sprite.content_width(s: Sprite) -> i32 { s.width - 2 * s.inset }
+
+pub fn Sprite.content_height(s: Sprite) -> i32 { s.height - 2 * s.inset }
+
+/// The rect the sprite covers when its content is at `p`.
+pub fn Sprite.rect_at(s: Sprite, p: Point) -> Rect {
+    rect(p.x - s.inset, p.y - s.inset, p.x - s.inset + s.width, p.y - s.inset + s.height)
+}
+
+/// The pixels with straight alpha.
+pub fn Sprite.straight(s: Sprite) -> Vec<u8> {
+    let out = s.rgba.clone()
+    for i in 0..out.len() / 4 {
+        let a = out[i * 4 + 3].to_u32()
+        if a == 0 || a == 255 { continue }
+        for c in i * 4..i * 4 + 3 { out[c] = unscaled(out[c].to_u32(), a).to_u8() }
+    }
+    out
+}
+
+/// Which of the bar's buttons stand out.
+@derive(Copy, Eq, Show, std.Default)
+pub struct BarState {
+    pub hover: Option<Action>
+    pub focus: Option<Action>
+    pub pressed: Option<Action>
+}
+
+/// The bar's panel and shadow without buttons. The shadow's blur is most of a bar's cost, and only
+/// the buttons change while the pointer moves over them, so callers keep this one.
+pub fn bar_base(scale: f32, buttons: Buttons) -> Sprite {
+    let (w, h) = bar_size(buttons)
+    panel(w, h, 12.0, scale, true, "")
+}
+
+/// The action bar over its `base`: `hover` lightens a button, `focus` draws the keyboard ring.
+pub fn bar_over(base: Sprite, scale: f32, buttons: Buttons, state: BarState) -> Sprite {
+    let (w, h) = bar_size(buttons)
+    let sheet = Sheet.new(w, h, scale, SHADOW_MARGIN)
+    sheet.draw("${DEFS}${bar_buttons(buttons, state)}")
+    let out = sheet.finish()
+    let i: u64 = 0
+    let n = std.num.min(out.rgba.len(), base.rgba.len())
+    while i + 4 <= n {
+        // Premultiplied "over": the buttons on top of the panel.
+        let keep = 255 - out.rgba[i + 3].to_u32()
+        for c in i..i + 4 { out.rgba[c] = (out.rgba[c].to_u32() + (base.rgba[c].to_u32() * keep + 127) / 255).to_u8() }
+        i += 4
+    }
+    out
+}
+
+/// The bar's buttons as SVG, in the bar's logical coordinates.
+priv fn bar_buttons(buttons: Buttons, state: BarState) -> str {
+    let body = ""
+    let spans = button_spans(buttons)
+    for i in 0..ACTIONS.len() {
+        let action = ACTIONS[i]
+        let Span { x, width } = spans[i]
+        let primary = action == .Copy
+        let pressed = state.pressed == .Some(action)
+        let hover = state.hover == .Some(action)
+        let fill = if primary {
+            if pressed { PRIMARY_PRESSED } else if hover { PRIMARY_HOVER } else { "url(#primary)" }
+        } else {
+            if pressed { GHOST_PRESSED } else if hover { GHOST_HOVER } else { "none" }
+        }
+        body.push("<rect x='$x' y='$BAR_PAD' width='$width' height='$BUTTON_H' rx='8' fill='$fill'/>")
+        if primary { body.push(edge(x, BAR_PAD, width, BUTTON_H, 8.0)) }
+        if state.focus == .Some(action) { body.push(focus_ring(x, BAR_PAD, width, BUTTON_H)) }
+        let icon = match action {
+            .Copy => COPY_ICON
+            .Save => SAVE_ICON
+            .Edit => EDIT_ICON
+        }
+        let icon_y = BAR_PAD + (BUTTON_H - BUTTON_ICON) / 2.0
+        if buttons == .IconOnly {
+            body.push(icon_svg(icon, x + (width - BUTTON_ICON) / 2.0, icon_y))
+            continue
+        }
+        body.push(icon_svg(icon, x + BUTTON_PAD_ICON, icon_y))
+        let label = match action {
+            .Copy => COPY_PATH
+            .Save => SAVE_PATH
+            .Edit => EDIT_PATH
+        }
+        body.push(outline(label, x + BUTTON_PAD_ICON + BUTTON_ICON + BUTTON_GAP, BAR_PAD + BUTTON_H / 2.0 + 5.0, TEXT))
+    }
+    body
+}
+
+/// The keyboard focus ring for a button: 1.5 px, inset 1 px, concentric with the button's 8 px
+/// corners.
+priv fn focus_ring(x: f32, y: f32, w: f32, h: f32) -> str {
+    "<rect x='${x + 1.0}' y='${y + 1.0}' width='${w - 2.0}' height='${h - 2.0}' rx='7' fill='none' stroke='$FOCUS_RING' stroke-width='1.5'/>"
+}
+
+/// The 1 px line along the inside of a rounded rect.
+priv fn edge(x: f32, y: f32, w: f32, h: f32, radius: f32) -> str {
+    "<rect x='${x + 0.5}' y='${y + 0.5}' width='${w - 1.0}' height='${h - 1.0}' rx='${radius - 0.5}' fill='none' stroke='#80808a33'/>"
+}
+
+/// An icon of the 24 px grid at (x, y), as large as a button's.
+priv fn icon_svg(paths: str, x: f32, y: f32) -> str {
+    "<g transform='translate($x $y) scale(${BUTTON_ICON / 24.0})' fill='none' stroke='$TEXT' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.75'>$paths</g>"
+}
+
+priv fn outline(path: str, x: f32, y: f32, color: str) -> str {
+    "<path transform='translate($x $y)' fill='$color' d='$path'/>"
+}
+
+/// A visible activation prompt while Windows keeps keyboard focus in another app.
+pub fn activation_prompt(scale: f32) -> Sprite {
+    panel(ACTIVATE_CAPTURE_ADVANCE + 24.0, 34.0, 7.0, scale, false, outline(ACTIVATE_CAPTURE_PATH, 12.0, 22.0, TEXT))
+}
+
+/// The "W × H" badge shown above a selection or snapped window.
+pub fn badge(scale: f32, text: str) -> Sprite {
+    let body = number_paths(text, 8.0, 16.5, 12.0, SUBTLE)
+    // No shadow: the sprite has no margin for one, so it would be blurred and then clipped.
+    panel(mono_width(text, 12.0) + 16.0, 24.0, 7.0, scale, false, body)
+}
+
+/// The size of a selection as its badge has it.
+pub fn size_text(width: i32, height: i32) -> str { "$width × $height" }
+
+/// The magnifier's badge: a swatch and `#RRGGBB` on the first line, the pointer's coordinates on the
+/// second. 120 px wide, like the 15 x 15 magnifier, unless the coordinates need more.
+pub fn loupe_badge(scale: f32, p: Point, color: model.Rgb) -> Sprite {
+    let hex = format_hex(color)
+    let coords = "${p.x}, ${p.y}"
+    let body = "<rect x='8' y='7' width='10' height='10' rx='2.5' fill='$hex' stroke='#fafafa33' stroke-width='1'/>"
+    body.push(number_paths(hex, 24.0, 16.5, 12.0, TEXT))
+    body.push(number_paths(coords, 8.0, 34.0, 12.0, SUBTLE))
+    panel(std.f32.max(mono_width(coords, 12.0) + 16.0, 120.0), 42.0, 7.0, scale, false, body)
+}
+
+/// The capture-delay countdown shown by the pointer: the seconds left in a small panel, with a margin
+/// for the panel's shadow since it floats over whatever is on screen.
+pub fn countdown(scale: f32, seconds: u8) -> Sprite {
+    let text = "$seconds"
+    let x = 20.0 - text.len().to_f32() * 0.6 * 18.0 / 2.0
+    panel(40.0, 40.0, 12.0, scale, true, number_paths(text, x, 27.0, 18.0, TEXT))
+}
+
+/// Text here is a coordinate, a selection size, a hex color, or the countdown in seconds, 12 or 18 px
+/// tall. Other characters leave a gap.
+priv fn number_paths(text: str, origin: f32, baseline: f32, size: f32, color: str) -> str {
+    let body = ""
+    let position: f32 = 0.0
+    for ch in text.chars() {
+        if glyph_of(ch, size == 18.0) is .Some(path) { body.push(outline(path, origin + position * (0.6 * size), baseline, color)) }
+        position += 1.0
+    }
+    body
+}
+
+priv fn glyph_of(c: u32, tall: bool) -> Option<str> {
+    let index: u64 = if c >= 48 && c <= 57 {
+        c.to_u64() - 48
+    } else if c >= 65 && c <= 70 {
+        c.to_u64() - 65 + 14
+    } else {
+        match c {
+            0x2D => 10 // -
+            0x2C => 11 // ,
+            0xD7 => 12 // ×
+            0x23 => 13 // #
+            _ => return .None
+        }
+    }
+    if !tall { return .Some(BADGE_GLYPHS[index]) }
+    if index < COUNTDOWN_GLYPHS.len() { .Some(COUNTDOWN_GLYPHS[index]) } else { .None }
+}
+
+/// The digits advance by 0.6 em in Ioskeley Mono.
+priv fn mono_width(text: str, size: f32) -> f32 { (std.text.char_count(text).to_f32() * 0.6 * size).ceil() }
+
+/// The app's mark at `px` square in `color`, for the tray and the mark's own window.
+pub fn logo(px: i32, color: model.Rgb) -> Sprite {
+    let side = std.num.clamp(px, 1, 1024)
+    let ink = format_hex(color)
+    let sheet = Sheet.new(48.0, 48.0, side.to_f32() / 48.0, 0.0)
+    sheet.draw("<g fill='none' stroke='$ink' stroke-width='4.5' stroke-linejoin='miter'><circle cx='21' cy='27' r='18'/><path d='M17 4H44V31H17Z'/><path d='M17 9.45A18 18 0 0 1 38.55 31H17Z' fill='$ink' stroke='none'/></g>")
+    sheet.finish()
+}
+
+/// The editor's floating panel: top-lit gradient, 1 px edge, and with `shadow` the editor panels'
+/// two-layer shadow and a margin for it.
+priv fn panel(w: f32, h: f32, radius: f32, scale: f32, shadow: bool, body: str) -> Sprite {
+    let sheet = Sheet.new(w, h, scale, if shadow { SHADOW_MARGIN } else { 0.0 })
+    sheet.draw("$DEFS<rect width='$w' height='$h' rx='$radius' fill='url(#panel)'/>")
+    if shadow { drop_shadows(mut sheet.canvas.pixels, sheet.canvas.width, sheet.canvas.height, sheet.scale) }
+    sheet.draw("${edge(0.0, 0.0, w, h, radius)}${DEFS}${body}")
+    sheet.finish()
+}
+
+/// A drawing in logical pixels at a scale, with room around it for a shadow.
+priv struct Sheet {
+    canvas: svg.Canvas
+    inset: f32
+    scale: f32
+    w: f32
+    h: f32
+}
+
+priv fn Sheet.new(w: f32, h: f32, scale: f32, margin: f32) -> Sheet {
+    // Whole physical pixels, so the content lands on the same pixel grid as without a margin.
+    let inset = (margin * scale).ceil()
+    let m = inset / scale
+    let (w, h) = (w + 2.0 * m, h + 2.0 * m)
+    let (width, height) = ((w * scale).ceil().to_u64(), (h * scale).ceil().to_u64())
+    Sheet {
+        canvas: svg.Canvas { width, height, pixels: Vec.filled<u8>(width * height * 4, 0) }
+        inset
+        scale
+        w
+        h
+    }
+}
+
+/// Draws `body` over what is there.
+priv fn Sheet.draw(mut s: Sheet, body: str) {
+    let m = s.inset / s.scale
+    let doc = "<svg xmlns='http://www.w3.org/2000/svg' width='${s.w}' height='${s.h}'><g transform='translate($m $m)'>$body</g></svg>"
+    let k = s.scale.to_f64()
+    let view = svg.Viewport {
+        width: s.canvas.width
+        height: s.canvas.height
+        root_tf: svg.tf_scale(k, k)
+        ref_w: s.w.to_f64()
+        ref_h: s.h.to_f64()
+    }
+    let context = svg.svg_context_new()
+    svg.render_svg_into(std.bytes.of_str(doc), view, 0, false, mut s.canvas, mut context)
+}
+
+priv fn Sheet.finish(move s: Sheet) -> Sprite {
+    Sprite {
+        width: s.canvas.width.to_i32()
+        height: s.canvas.height.to_i32()
+        inset: s.inset.to_i32()
+        rgba: s.canvas.pixels
+    }
+}
+
+// The panels' shadow, two layers chained: (y offset, blur, opacity out of 255) in logical pixels.
+const SHADOWS: [(f32, f32, u32); 2] = [(2.0, 3.0, 51), (6.0, 6.0, 71)]
+
+/// Puts the panels' shadow under what `pixels` holds. SVG blends filters in linear light, where
+/// black under a soft edge weighs less, so the panel's colors go there and back.
+priv fn drop_shadows(mut pixels: [u8], width: u64, height: u64, scale: f32) {
+    let n = width * height
+    let alpha = Vec.filled<u8>(n, 0)
+    for i in 0..n { alpha[i] = pixels[i * 4 + 3] }
+    for (dy, sigma, opacity) in SHADOWS {
+        let blurred = alpha.clone()
+        blur(mut blurred, width, height, sigma * scale)
+        let down = (dy * scale).to_u64() * width
+        for i in 0..n {
+            let shade = if i < down { 0 } else { (blurred[i - down].to_u32() * opacity * 2 + 255) / 510 }
+            let own = alpha[i].to_u32()
+            alpha[i] = (own + (shade * (255 - own) + 255) / 256).to_u8()
+        }
+    }
+    let (linear, encoded) = (linear_table(), encoded_table())
+    for i in 0..n {
+        let own = pixels[i * 4 + 3].to_u32()
+        let whole = alpha[i].to_u32()
+        for c in i * 4..i * 4 + 3 {
+            let light = scaled(linear[unscaled(pixels[c].to_u32(), own)], own)
+            pixels[c] = scaled(encoded[unscaled(light, whole)], whole).to_u8()
+        }
+        pixels[i * 4 + 3] = alpha[i]
+    }
+}
+
+/// `v * a / 255`, rounded.
+@inline
+priv fn scaled(v: u32, a: u32) -> u32 { (v * a * 2 + 255) / 510 }
+
+/// `v / a * 255`, rounded: the color of a premultiplied value.
+@inline
+priv fn unscaled(v: u32, a: u32) -> u64 {
+    if a == 0 { 0 } else { std.num.min((v * 510 + a) / (a * 2), 255).to_u64() }
+}
+
+/// The linear light of each 8-bit sRGB value, and the way back.
+priv fn linear_table() -> Vec<u32> {
+    [{
+        let v = i.to_f64() / 255.0
+        let light = if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+        (light * 255.0).round().to_u32()
+    } for i in 0u32..256]
+}
+
+priv fn encoded_table() -> Vec<u32> {
+    [{
+        let light = i.to_f64() / 255.0
+        let v = if light <= 0.0031308 { light * 12.92 } else { 1.055 * std.f64.pow(light, 1.0 / 2.4) - 0.055 }
+        (v * 255.0).round().to_u32()
+    } for i in 0u32..256]
+}
+
+const BLUR_STEPS: u64 = 5
+
+/// A Gaussian blur by `sigma` as five box blurs each way. Outside the edges is empty.
+priv fn blur(mut plane: Vec<u8>, width: u64, height: u64, sigma: f32) {
+    let steps = BLUR_STEPS.to_f32()
+    let ideal = (12.0 * sigma * sigma / steps).sqrt() + 1.0
+    let small = ideal.floor().to_i32()
+    if small % 2 == 0 { small -= 1 }
+    let wl = small.to_f32()
+    // How many of the boxes are the smaller size; the others are 2 px wider.
+    let narrow = ((12.0 * sigma * sigma - steps * wl * wl - 4.0 * steps * wl - 3.0 * steps) / (-4.0 * wl - 4.0)).round().to_u64()
+    let other = Vec.filled<u8>(plane.len(), 0)
+    for step in 0..BLUR_STEPS {
+        let radius = if step < narrow { ((small - 1) / 2).to_u64() } else { ((small + 1) / 2).to_u64() }
+        box_columns(plane, mut other, width, height, radius)
+        box_rows(other, mut plane, width, height, radius)
+    }
+}
+
+/// The rounded mean of a box, given its sum.
+@inline
+priv fn mean(sum: u32, share: f32) -> u8 {
+    // Adding 1.5 * 2^23 leaves no bits for a fraction, which rounds without a function call.
+    (sum.to_f32() * share + 12582912.0 - 12582912.0).to_u8()
+}
+
+priv fn box_columns(from: [u8], mut to: [u8], width: u64, height: u64, radius: u64) {
+    let share = 1.0 / (2 * radius + 1).to_f32()
+    let sums = Vec.filled<u32>(width, 0)
+    for y in 0..std.num.min(radius, height) {
+        let row = from[y * width..(y + 1) * width]
+        for x in 0..width { sums[x] += row[x].to_u32() }
+    }
+    for y in 0..height {
+        if y + radius < height {
+            let row = from[(y + radius) * width..(y + radius + 1) * width]
+            for x in 0..width { sums[x] += row[x].to_u32() }
+        }
+        if y > radius {
+            let row = from[(y - radius - 1) * width..(y - radius) * width]
+            for x in 0..width { sums[x] -= row[x].to_u32() }
+        }
+        for x in 0..width { to[y * width + x] = mean(sums[x], share) }
+    }
+}
+
+priv fn box_rows(from: [u8], mut to: [u8], width: u64, height: u64, radius: u64) {
+    let share = 1.0 / (2 * radius + 1).to_f32()
+    for y in 0..height {
+        let row = from[y * width..(y + 1) * width]
+        let sum: u32 = 0
+        for x in 0..std.num.min(radius, width) { sum += row[x].to_u32() }
+        for x in 0..width {
+            if x + radius < width { sum += row[x + radius].to_u32() }
+            if x > radius { sum -= row[x - radius - 1].to_u32() }
+            to[y * width + x] = mean(sum, share)
+        }
+    }
+}

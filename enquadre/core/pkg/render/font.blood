@@ -1,0 +1,433 @@
+/// The part of TrueType the annotation font needs: `cmap`, `hmtx`, `kern` and `glyf` outlines.
+///
+/// Reads past the end of the file give zero, so a damaged font draws wrong but never traps.
+namespace render
+
+pub struct Font {
+    priv data: Vec<u8>
+    /// Height of the em square, and of the ascent and descent together, in font units.
+    pub units_per_em: f32
+    pub ascent: f32
+    pub descent: f32
+    priv glyphs: u64
+    priv advances: u64
+    priv long_offsets: bool
+    priv hmtx: Table
+    priv loca: Table
+    priv glyf: Table
+    priv kern: Table
+    /// The Unicode character maps, in the font's order.
+    priv cmaps: Vec<u64>
+}
+
+@derive(Copy)
+priv struct Table {
+    at: u64
+    len: u64
+}
+
+/// Outline curves in font units, y up. Contours are closed.
+pub struct Outline {
+    pub curves: Vec<Curve>
+    pub min: model.Pt
+    pub max: model.Pt
+}
+
+/// A quadratic curve from `a` to `b`, or a straight line when `line` holds.
+@derive(Copy)
+pub struct Curve {
+    pub a: model.Pt
+    pub control: model.Pt
+    pub b: model.Pt
+    pub line: bool
+}
+
+/// `x` maps to `a * x + c * y + e` and `y` to `b * x + d * y + f`.
+@derive(Copy)
+priv struct Transform {
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+    e: f32
+    f: f32
+}
+
+/// Parts of parts of a glyph may nest this deep, as in the original's reader.
+const MAX_DEPTH: u32 = 32
+/// A glyph with more parts than this is damaged.
+const MAX_PARTS: u32 = 1024
+
+/// Reads a font file, or `None` when it isn't a TrueType font with outlines.
+pub fn Font.parse(move data: Vec<u8>) -> Option<Font> {
+    let file = data.view_of()
+    let version = word(file, 0)
+    if version != 0x00010000 && version != 0x74727565 { return .None }
+    let .Some(head) = table(file, "head") else { return .None }
+    let .Some(hhea) = table(file, "hhea") else { return .None }
+    let .Some(maxp) = table(file, "maxp") else { return .None }
+    let .Some(hmtx) = table(file, "hmtx") else { return .None }
+    let .Some(loca) = table(file, "loca") else { return .None }
+    let .Some(glyf) = table(file, "glyf") else { return .None }
+    let .Some(cmap) = table(file, "cmap") else { return .None }
+    let units_per_em = half(file, head.at + 18).to_f32()
+    let ascent = signed(file, hhea.at + 4).to_f32()
+    let descent = signed(file, hhea.at + 6).to_f32()
+    // OS/2 metrics win when the font asks for them.
+    if table(file, "OS/2") is .Some(os2) && half(file, os2.at + 62) & 0x80 != 0 {
+        ascent = signed(file, os2.at + 68).to_f32()
+        descent = signed(file, os2.at + 70).to_f32()
+    }
+    let glyphs = half(file, maxp.at + 4).to_u64()
+    let advances = half(file, hhea.at + 34).to_u64()
+    if units_per_em <= 0.0 || ascent - descent <= 0.0 || glyphs == 0 || advances == 0 { return .None }
+    let long_offsets = half(file, head.at + 50) != 0
+    let cmaps = unicode_maps(file, cmap)
+    let kern = table(file, "kern") ?? Table { at: 0, len: 0 }
+    .Some(Font {
+        data: move data, units_per_em, ascent, descent, glyphs, advances, long_offsets, hmtx, loca, glyf, kern, cmaps
+    })
+}
+
+/// Ascent and descent together. Text of size `s` is scaled by `s / height`.
+pub fn Font.height(f: Font) -> f32 { f.ascent - f.descent }
+
+/// The glyph for character `c`, or 0 when the font has none.
+pub fn Font.glyph(f: Font, c: u32) -> u32 {
+    let file = f.data.view_of()
+    for at in f.cmaps {
+        let found = if half(file, at) == 4 { find_in_format_4(file, at, c) } else { find_in_format_12(file, at, c) }
+        if found is .Some(glyph) { return glyph }
+    }
+    0
+}
+
+/// How far the pen moves past `glyph`, in font units.
+pub fn Font.advance(f: Font, glyph: u32) -> f32 {
+    if glyph.to_u64() >= std.num.max(f.glyphs, f.advances) { return 0.0 }
+    half(f.data, f.hmtx.at + std.num.min(glyph.to_u64(), f.advances - 1) * 4).to_f32()
+}
+
+/// Extra space between two glyphs, in font units, from the horizontal pair lists of `kern`.
+pub fn Font.kerning(f: Font, left: u32, right: u32) -> f32 {
+    if f.kern.len == 0 { return 0.0 }
+    let file = f.data.view_of()
+    let needle = (left << 16) | right
+    let at = f.kern.at + 4
+    for _ in 0..half(file, f.kern.at + 2) {
+        // Coverage: format in the high byte, then horizontal, minimum and cross-stream flags.
+        if half(file, at + 4) & 0xff05 == 1 {
+            let low: u64 = 0
+            let high = half(file, at + 6).to_u64()
+            while low < high {
+                let middle = (low + high) / 2
+                let pair = word(file, at + 14 + middle * 6)
+                if pair == needle { return signed(file, at + 18 + middle * 6).to_f32() }
+                if pair < needle { low = middle + 1 } else { high = middle }
+            }
+        }
+        at += half(file, at + 2).to_u64()
+    }
+    0.0
+}
+
+/// The glyph's curves, or `None` when it draws nothing.
+pub fn Font.outline(f: Font, glyph: u32) -> Option<Outline> {
+    let out = Outline {
+        curves: []
+        min: model.pt(std.f32.MAX, std.f32.MAX)
+        max: model.pt(std.f32.MIN, std.f32.MIN)
+    }
+    let parts = MAX_PARTS
+    let identity = Transform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+    if !add_glyph(f, glyph, identity, 0, mut parts, mut out) { return .None }
+    if out.min.x < out.max.x && out.min.y < out.max.y { .Some(out) } else { .None }
+}
+
+priv fn half(file: [u8], at: u64) -> u32 {
+    if at + 2 > file.len() { 0 } else { std.bytes.load_u16_be(file, at).to_u32() }
+}
+
+priv fn signed(file: [u8], at: u64) -> i32 { half(file, at).to_u16().to_i16().to_i32() }
+
+priv fn word(file: [u8], at: u64) -> u32 {
+    if at + 4 > file.len() { 0 } else { std.bytes.load_u32_be(file, at) }
+}
+
+priv fn table(file: [u8], tag: str) -> Option<Table> {
+    let name = word(tag, 0)
+    for i in 0..half(file, 4).to_u64() {
+        let at = 12 + i * 16
+        if word(file, at) == name { return .Some(Table { at: word(file, at + 8).to_u64(), len: word(file, at + 12).to_u64() }) }
+    }
+    .None
+}
+
+/// Offsets of the character maps that are keyed by Unicode and in a format this file reads.
+priv fn unicode_maps(file: [u8], cmap: Table) -> Vec<u64> {
+    let maps: Vec<u64> = []
+    for i in 0..half(file, cmap.at + 2).to_u64() {
+        let record = cmap.at + 4 + i * 8
+        let platform = half(file, record)
+        let encoding = half(file, record + 2)
+        let at = cmap.at + word(file, record + 4).to_u64()
+        let format = half(file, at)
+        let unicode = platform == 0 || platform == 3 && (encoding == 1 || encoding == 10 && format == 12)
+        if unicode && (format == 4 || format == 12) { maps.push(at) }
+    }
+    maps
+}
+
+priv fn find_in_format_4(file: [u8], at: u64, c: u32) -> Option<u32> {
+    if c > 0xffff { return .None }
+    let segments = half(file, at + 6).to_u64() / 2
+    let ends = at + 14
+    let starts = ends + segments * 2 + 2
+    let deltas = starts + segments * 2
+    let offsets = deltas + segments * 2
+    let low: u64 = 0
+    let high = segments
+    while low < high {
+        let i = (low + high) / 2
+        if half(file, ends + i * 2) < c {
+            low = i + 1
+            continue
+        }
+        let start = half(file, starts + i * 2)
+        if start > c {
+            high = i
+            continue
+        }
+        let delta = half(file, deltas + i * 2)
+        let offset = half(file, offsets + i * 2)
+        if offset == 0 { return .Some((c + delta) & 0xffff) }
+        // Some fonts end with this invalid offset.
+        if offset == 0xffff { return .None }
+        let glyph = half(file, offsets + i * 2 + offset.to_u64() + (c - start).to_u64() * 2)
+        return if glyph == 0 { .None } else { .Some((glyph + delta) & 0xffff) }
+    }
+    .None
+}
+
+priv fn find_in_format_12(file: [u8], at: u64, c: u32) -> Option<u32> {
+    let low: u64 = 0
+    let high = word(file, at + 12).to_u64()
+    while low < high {
+        let i = (low + high) / 2
+        let group = at + 16 + i * 12
+        let start = word(file, group)
+        if start > c {
+            high = i
+        } else if word(file, group + 4) < c {
+            low = i + 1
+        } else {
+            let glyph = word(file, group + 8).to_u64() + (c - start).to_u64()
+            return if glyph > 0xffff { .None } else { .Some(glyph.to_u32()) }
+        }
+    }
+    .None
+}
+
+/// Adds a glyph and its parts to `out`. False when the glyph is missing or damaged.
+priv fn add_glyph(f: Font, glyph: u32, ts: Transform, depth: u32, mut parts: u32, mut out: Outline) -> bool {
+    let .Some((from, to)) = glyph_range(f, glyph) else { return depth > 0 }
+    if depth >= MAX_DEPTH || parts == 0 { return false }
+    parts -= 1
+    let data = f.data.view_of()[from..to]
+    let contours = signed(data, 0)
+    if contours > 0 { return add_contours(data, contours.to_u64(), ts, mut out) }
+    if contours == 0 { return true }
+    let at: u64 = 10
+    loop {
+        if at + 4 > data.len() { return true }
+        let flags = half(data, at)
+        let part = half(data, at + 2)
+        at += 4
+        let own = Transform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+        let words = flags & 0x01 != 0
+        if flags & 0x02 != 0 {
+            own.e = if words { signed(data, at).to_f32() } else { signed_byte(data, at).to_f32() }
+            own.f = if words { signed(data, at + 2).to_f32() } else { signed_byte(data, at + 1).to_f32() }
+            at += if words { 4 } else { 2 }
+        }
+        if flags & 0x80 != 0 {
+            own.a = fraction(data, at)
+            own.b = fraction(data, at + 2)
+            own.c = fraction(data, at + 4)
+            own.d = fraction(data, at + 6)
+            at += 8
+        } else if flags & 0x40 != 0 {
+            own.a = fraction(data, at)
+            own.d = fraction(data, at + 2)
+            at += 4
+        } else if flags & 0x08 != 0 {
+            own.a = fraction(data, at)
+            own.d = own.a
+            at += 2
+        }
+        if !add_glyph(f, part, combined(ts, own), depth + 1, mut parts, mut out) { return false }
+        if flags & 0x20 == 0 { return true }
+    }
+}
+
+priv fn signed_byte(data: [u8], at: u64) -> i32 { if at < data.len() { data[at].to_i8().to_i32() } else { 0 } }
+
+/// A 2.14 fixed-point number.
+priv fn fraction(data: [u8], at: u64) -> f32 { signed(data, at).to_f32() / 16384.0 }
+
+priv fn combined(s: Transform, t: Transform) -> Transform {
+    Transform {
+        a: s.a * t.a + s.c * t.b
+        b: s.b * t.a + s.d * t.b
+        c: s.a * t.c + s.c * t.d
+        d: s.b * t.c + s.d * t.d
+        e: s.a * t.e + s.c * t.f + s.e
+        f: s.b * t.e + s.d * t.f + s.f
+    }
+}
+
+/// Where the glyph's data lies in the file, or `None` when it has none.
+priv fn glyph_range(f: Font, glyph: u32) -> Option<(u64, u64)> {
+    let i = glyph.to_u64()
+    if i >= f.glyphs { return .None }
+    let file = f.data.view_of()
+    let (from, to): (u64, u64) = if f.long_offsets {
+        (word(file, f.loca.at + i * 4).to_u64(), word(file, f.loca.at + i * 4 + 4).to_u64())
+    } else {
+        (half(file, f.loca.at + i * 2).to_u64() * 2, half(file, f.loca.at + i * 2 + 2).to_u64() * 2)
+    }
+    if from >= to || to > f.glyf.len || f.glyf.at + to > file.len() { return .None }
+    .Some((f.glyf.at + from, f.glyf.at + to))
+}
+
+@derive(Copy)
+priv struct OutlinePoint {
+    at: model.Pt
+    on_curve: bool
+}
+
+priv fn add_contours(data: [u8], contours: u64, ts: Transform, mut out: Outline) -> bool {
+    let ends: u64 = 10
+    let total = half(data, ends + (contours - 1) * 2).to_u64() + 1
+    // A glyph with a single point is an anchor.
+    if total == 1 { return true }
+    let at = ends + contours * 2
+    at += 2 + half(data, at).to_u64()
+    let flags: Vec<u8> = Vec.with_capacity<u8>(total)
+    while flags.len() < total {
+        if at >= data.len() { return false }
+        let flag = data[at]
+        at += 1
+        let count: u64 = 1
+        if flag & 0x08 != 0 {
+            if at >= data.len() { return false }
+            count += data[at].to_u64()
+            at += 1
+        }
+        if count > total - flags.len() { return false }
+        for _ in 0..count { flags.push(flag) }
+    }
+    let points: Vec<OutlinePoint> = Vec.with_capacity<OutlinePoint>(total)
+    let x: i32 = 0
+    for flag in flags {
+        x = (x + step(data, mut at, flag & 0x02 != 0, flag & 0x10 != 0)).to_i16().to_i32()
+        points.push(OutlinePoint { at: model.pt(x.to_f32(), 0.0), on_curve: flag & 0x01 != 0 })
+    }
+    let y: i32 = 0
+    for i in 0..total {
+        y = (y + step(data, mut at, flags[i] & 0x04 != 0, flags[i] & 0x20 != 0)).to_i16().to_i32()
+        let p = model.pt(points[i].at.x, y.to_f32())
+        points[i].at = model.pt(ts.a * p.x + ts.c * p.y + ts.e, ts.b * p.x + ts.d * p.y + ts.f)
+    }
+    if at > data.len() { return false }
+    let from: u64 = 0
+    for i in 0..contours {
+        let to = half(data, ends + i * 2).to_u64() + 1
+        if to < from || to > total { return false }
+        add_contour(points.view_of()[from..to], mut out)
+        from = to
+    }
+    true
+}
+
+/// The next coordinate delta: a byte with its sign in the flags, nothing, or two bytes.
+priv fn step(data: [u8], mut at: u64, short: bool, same: bool) -> i32 {
+    if short {
+        let v: i32 = if at < data.len() { data[at].to_i32() } else { 0 }
+        at += 1
+        return if same { v } else { -v }
+    }
+    if same { return 0 }
+    at += 2
+    signed(data, at - 2)
+}
+
+/// Turns one contour into lines and curves. Two control points in a row have a point on the curve
+/// halfway between them.
+priv fn add_contour(points: [OutlinePoint], mut out: Outline) {
+    let n = points.len()
+    if n == 0 { return }
+    // Start on the curve: at the first such point, or between the first two control points.
+    let first = points[0]
+    let start = first.at
+    let next: u64 = 1
+    let closing: Option<model.Pt> = .None
+    if !first.on_curve {
+        if n == 1 { return }
+        closing = .Some(first.at)
+        start = points[1].at
+        next = 2
+        if !points[1].on_curve {
+            start = middle(first.at, points[1].at)
+            next = 1
+        }
+    }
+    let pen = start
+    let control: Option<model.Pt> = .None
+    grow(mut out, pen)
+    for i in next..n {
+        let p = points[i]
+        if control is .Some(c) {
+            let to = if p.on_curve { p.at } else { middle(c, p.at) }
+            curve(mut out, mut pen, c, to)
+            control = if p.on_curve { .None } else { .Some(p.at) }
+        } else if p.on_curve {
+            line_to(mut out, mut pen, p.at)
+        } else {
+            control = .Some(p.at)
+        }
+    }
+    if control is .Some(c) {
+        if closing is .Some(last) {
+            curve(mut out, mut pen, c, middle(c, last))
+        } else {
+            curve(mut out, mut pen, c, start)
+        }
+    }
+    if closing is .Some(c) {
+        curve(mut out, mut pen, c, start)
+    } else {
+        line_to(mut out, mut pen, start)
+    }
+}
+
+/// Written as a step from `a`, so the float result matches the original's.
+priv fn middle(a: model.Pt, b: model.Pt) -> model.Pt { model.pt(a.x + 0.5 * (b.x - a.x), a.y + 0.5 * (b.y - a.y)) }
+
+priv fn line_to(mut out: Outline, mut pen: model.Pt, to: model.Pt) {
+    out.curves.push(Curve { a: pen, control: pen, b: to, line: true })
+    grow(mut out, to)
+    pen = to
+}
+
+priv fn curve(mut out: Outline, mut pen: model.Pt, control: model.Pt, to: model.Pt) {
+    out.curves.push(Curve { a: pen, control, b: to, line: false })
+    grow(mut out, control)
+    grow(mut out, to)
+    pen = to
+}
+
+priv fn grow(mut out: Outline, p: model.Pt) {
+    out.min = model.pt(out.min.x.min(p.x), out.min.y.min(p.y))
+    out.max = model.pt(out.max.x.max(p.x), out.max.y.max(p.y))
+}

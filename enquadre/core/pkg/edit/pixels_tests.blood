@@ -1,0 +1,65 @@
+namespace edit
+
+/// `width` x `height` pixels, each its own color.
+priv fn numbered(width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..width * height {
+        out.push(i.to_u8())
+        out.push((i >> 8).to_u8())
+        out.push(40)
+        out.push(255)
+    }
+    out
+}
+
+/// What the renderer does with a layer: flips, then turns it clockwise.
+priv fn turned_back(pixels: Vec<u8>, width: u32, height: u32, turns: u8, flip: bool) -> Vec<u8> {
+    let o = model.Orient { turns, flip, width: width.to_f32(), height: height.to_f32() }
+    let size = o.size()
+    let out: Vec<u8> = Vec.filled(pixels.len(), 0)
+    for y in 0..height {
+        for x in 0..width {
+            let p = o.fwd(model.pt(x.to_f32() + 0.5, y.to_f32() + 0.5))
+            let to = (p.y.to_u64() * size.w.to_u64() + p.x.to_u64()) * 4
+            let from = (y.to_u64() * width.to_u64() + x.to_u64()) * 4
+            for c in 0..4 { out[to + c] = pixels[from + c] }
+        }
+    }
+    out
+}
+
+test "unoriented undoes every orientation" {
+    let image = numbered(3, 2)
+    for turns in 0..5 {
+        for flip in [false, true] {
+            let turns = turns.to_u8()
+            let source = unoriented(image, 3, 2, turns, flip)
+            let (w, h): (u32, u32) = if turns % 2 == 1 { (2, 3) } else { (3, 2) }
+            assert turned_back(source, w, h, turns, flip) == image
+        }
+    }
+}
+
+test "pixel colors blend alpha and reject out of bounds" {
+    // 2 x 1: opaque crimson and a fully transparent pixel, which shows the stage.
+    let bytes: Vec<u8> = [0xe0, 0x7a, 0x95, 0xff, 0x00, 0xff, 0x00, 0x00]
+    assert pixel_rgb(bytes, 2, 1, 0, 0) == .Some(0xe07a95)
+    assert pixel_rgb(bytes, 2, 1, 1, 0) == .Some(STAGE)
+    assert pixel_rgb(bytes, 2, 1, -1, 0) == .None
+    assert pixel_rgb(bytes, 2, 1, 2, 0) == .None
+    assert pixel_rgb(bytes, 2, 1, 0, 1) == .None
+    assert pixel_rgb(bytes, 3, 1, 0, 0) == .None
+    let half: Vec<u8> = [255, 0, 255, 128]
+    // (255 * 128 + 0x17 * 127 + 127) / 255
+    assert pixel_rgb(half, 1, 1, 0, 0) == .Some(0x8b0b8c)
+}
+
+test "the loupe centers on its pixel and shows the stage outside" {
+    let out: Vec<u32> = Vec.filled(121, 0)
+    let bytes: Vec<u8> = [1, 2, 3, 255, 4, 5, 6, 255]
+    assert loupe(bytes, 2, 1, 1, 0, mut out)
+    assert out[60] == 0x040506 && out[59] == 0x010203 && out[61] == STAGE && out[0] == STAGE
+    assert loupe(bytes, 2, 1, 4294967295, 4294967295, mut out) && out[60] == STAGE
+    out.push(0)
+    assert !loupe(bytes, 2, 1, 1, 0, mut out)
+}

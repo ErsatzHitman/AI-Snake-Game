@@ -1,0 +1,364 @@
+/// Exports of the `capture` package. A session handle is one use of the capture screen; events on it
+/// emit a [[capture.Reply]] as JSON. A bad handle, bad JSON or a bad size gets false and no output.
+namespace enquadre
+
+/// An output to add to a session, next to its pixels.
+@derive(std.Json)
+priv struct CaptureOutput {
+    width: i32
+    height: i32
+    monitors: Vec<capture.Monitor>
+    targets: Vec<capture.Rect>
+    last: Option<capture.Rect>
+}
+
+@derive(std.Json)
+priv struct CaptureWindows {
+    windows: Vec<capture.Rect>
+    display: capture.Rect
+    scale: f32
+}
+
+@derive(std.Json)
+priv struct CaptureTree {
+    windows: Vec<capture.TreeWindow>
+    displays: Vec<capture.Rect>
+    desktop: capture.Rect
+}
+
+@derive(std.Json)
+priv struct CaptureDesktop {
+    outputs: Vec<capture.OutputLayout>
+    width: i32
+    height: i32
+}
+
+priv fn capture_decode<T: std.Json>(json: [u8]) -> Option<T> {
+    let text = std.text.from_utf8_slice(json) catch { std.Malformed { .. } => return .None }
+    (try std.json.decode<T>(text)).ok()
+}
+
+/// A sprite as three little-endian `i32`, its width, height and inset, then straight RGBA.
+priv fn capture_sprite_bytes(s: capture.Sprite) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.rgba.len() + 12)
+    for v in [s.width, s.height, s.inset] { out.push_u32_le(v.to_u32()) }
+    out.push_bytes(s.straight())
+    out.into_vec()
+}
+
+/// Opens a session with JSON options, or returns 0. Any thread may use it, one at a time.
+@export("enq_capture_new")
+pub fn capture_new(options: [u8]) -> u64 {
+    let .Some(o) = capture_decode<capture.Options>(options) else { return 0 }
+    std.hot.box_new_shared<capture.Session>(capture.Session.new(o))
+}
+
+@export("enq_capture_free")
+pub fn capture_free(handle: u64) -> bool { std.hot.try_box_drop<capture.Session>(handle) }
+
+/// Adds an output with its RGBA pixels, which are copied.
+@export("enq_capture_add")
+pub fn capture_add(handle: u64, output: [u8], pixels: [u8]) -> bool {
+    let .Some(o) = capture_decode<CaptureOutput>(output) else { return false }
+    if !capture.is_image_size(o.width, o.height) { return false }
+    if pixels.len() != o.width.to_u64() * o.height.to_u64() * 4 { return false }
+    let .Some(s) = std.hot.try_box_take<capture.Session>(handle) else { return false }
+    defer { std.hot.box_put<capture.Session>(handle, move s) }
+    let dim = if s.light_dim() { capture.DIM_LIGHT } else { capture.DIM }
+    s.add(capture.Output.new(pixels, o.width, o.height, o.monitors, o.targets, o.last, dim))
+    true
+}
+
+/// A pointer event on an output: 0 down, 1 move, 2 up, 3 right down, 4 right up.
+@export("enq_capture_pointer")
+pub fn capture_pointer(
+    handle: u64,
+    output: u32,
+    event: u32,
+    x: i32,
+    y: i32,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(kind) = capture.Pointer.from_number(event) else { return false }
+    let .Some(s) = std.hot.try_box_take<capture.Session>(handle) else { return false }
+    defer { std.hot.box_put<capture.Session>(handle, move s) }
+    let reply = s.pointer(output.to_u64(), kind, capture.at(x, y))
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(reply))) }
+    }
+    true
+}
+
+/// A key press as JSON of [[capture.KeyPress]].
+@export("enq_capture_key")
+pub fn capture_key(
+    handle: u64,
+    press: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(press) = capture_decode<capture.KeyPress>(press) else { return false }
+    let .Some(s) = std.hot.try_box_take<capture.Session>(handle) else { return false }
+    defer { std.hot.box_put<capture.Session>(handle, move s) }
+    let reply = s.press(press)
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(reply))) }
+    }
+    true
+}
+
+/// A key press as an X11 or Wayland keysym.
+@export("enq_capture_keysym")
+pub fn capture_keysym(
+    handle: u64,
+    sym: u32,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    logo: bool,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(s) = std.hot.try_box_take<capture.Session>(handle) else { return false }
+    defer { std.hot.box_put<capture.Session>(handle, move s) }
+    let reply = s.keysym(sym, capture.KeyPress { key: "", shift, ctrl, alt, logo })
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(reply))) }
+    }
+    true
+}
+
+@export("enq_capture_space_up")
+pub fn capture_space_up(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<capture.Session>(handle) else { return false }
+    defer { std.hot.box_put<capture.Session>(handle, move s) }
+    s.space_up()
+    true
+}
+
+/// The platform took the pointer away mid-press.
+@export("enq_capture_lost_pointer")
+pub fn capture_lost_pointer(
+    handle: u64,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(s) = std.hot.try_box_take<capture.Session>(handle) else { return false }
+    defer { std.hot.box_put<capture.Session>(handle, move s) }
+    let reply = s.lost_capture()
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(reply))) }
+    }
+    true
+}
+
+/// Emits a [[capture.State]].
+@export("enq_capture_state")
+pub fn capture_state(
+    handle: u64,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(s) = std.hot.try_box_take<capture.Session>(handle) else { return false }
+    defer { std.hot.box_put<capture.Session>(handle, move s) }
+    let state = s.state()
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(state))) }
+    }
+    true
+}
+
+/// Draws an output's frame into `out` and emits the rects it changed. `out` holds the last frame of
+/// this output, or anything when `fresh`.
+@export("enq_capture_render")
+pub fn capture_render(
+    handle: u64,
+    output: u32,
+    fresh: bool,
+    mut out: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(s) = std.hot.try_box_take<capture.Session>(handle) else { return false }
+    defer { std.hot.box_put<capture.Session>(handle, move s) }
+    let .Some(changed) = s.render(output.to_u64(), mut out, fresh) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(changed))) }
+    }
+    true
+}
+
+/// Copies part of an output's screenshot into `out`, which has the part's size.
+@export("enq_capture_crop")
+pub fn capture_crop(handle: u64, output: u32, left: i32, top: i32, right: i32, bottom: i32, mut out: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<capture.Session>(handle) else { return false }
+    defer { std.hot.box_put<capture.Session>(handle, move s) }
+    s.crop(output.to_u64(), capture.rect(left, top, right, bottom), mut out)
+}
+
+/// Shows or hides the prompt that asks for a click while another app keeps the keyboard.
+@export("enq_capture_set_prompt")
+pub fn capture_set_prompt(handle: u64, shown: bool) -> bool {
+    let .Some(s) = std.hot.try_box_take<capture.Session>(handle) else { return false }
+    defer { std.hot.box_put<capture.Session>(handle, move s) }
+    s.set_prompt(shown)
+    true
+}
+
+/// Prepares the action bar ahead of the first selection.
+@export("enq_capture_warm")
+pub fn capture_warm(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<capture.Session>(handle) else { return false }
+    defer { std.hot.box_put<capture.Session>(handle, move s) }
+    s.warm()
+    true
+}
+
+/// Emits the countdown's panel as [[capture_sprite_bytes]] has it.
+@export("enq_capture_countdown_sprite")
+pub fn capture_countdown_sprite(
+    scale: f32,
+    seconds: u8,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let bytes = capture_sprite_bytes(capture.countdown(capture.display_scale(scale), seconds))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, bytes) } }
+    true
+}
+
+/// Emits the app's mark, up to 1024 px, in the color `0xRRGGBB`.
+@export("enq_capture_logo")
+pub fn capture_logo(
+    px: i32,
+    color: u32,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let bytes = capture_sprite_bytes(capture.logo(px, model.rgb(color)))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, bytes) } }
+    true
+}
+
+/// Emits the first [[capture.CountdownStep]] of a delay, or the one after a second with `tick`.
+@export("enq_capture_countdown")
+pub fn capture_countdown(
+    seconds: u8,
+    tick: bool,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let step = if tick { capture.countdown_tick(seconds) } else { capture.countdown_start(seconds) }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(step))) }
+    }
+    true
+}
+
+/// Emits where the countdown's panel goes for a pointer.
+@export("enq_capture_countdown_place")
+pub fn capture_countdown_place(
+    x: i32,
+    y: i32,
+    scale: f32,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let place = capture.countdown_place(capture.at(x, y), scale)
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(place))) }
+    }
+    true
+}
+
+/// Emits the targets of one display's windows.
+@export("enq_capture_display_targets")
+pub fn capture_display_targets(
+    json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(w) = capture_decode<CaptureWindows>(json) else { return false }
+    let targets = capture.display_targets(w.windows, w.display, w.scale)
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(targets))) }
+    }
+    true
+}
+
+/// Emits the targets of a whole desktop's window tree.
+@export("enq_capture_desktop_targets")
+pub fn capture_desktop_targets(
+    json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(t) = capture_decode<CaptureTree>(json) else { return false }
+    let targets = capture.desktop_targets(t.windows, t.displays, t.desktop)
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(targets))) }
+    }
+    true
+}
+
+/// Emits where each output is in the portal's screenshot of the desktop, or null.
+@export("enq_capture_portal_crops")
+pub fn capture_portal_crops(
+    json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(d) = capture_decode<CaptureDesktop>(json) else { return false }
+    let crops = capture.portal_crops(d.outputs, d.width, d.height)
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(crops))) }
+    }
+    true
+}
+
+/// Turns a frame by a `wl_output.transform` for an output of the logical size, into `out` of the
+/// frame's length. Returns 1, or 2 when the sides swapped, or 0 for a bad transform or size.
+@export("enq_capture_orient")
+pub fn capture_orient(
+    pixels: [u8],
+    width: i32,
+    height: i32,
+    transform: u32,
+    logical_width: i32,
+    logical_height: i32,
+    mut out: [u8],
+) -> u32 {
+    let .Some(t) = capture.Transform.from_wayland(transform) else { return 0 }
+    let turn = t.needed(width, height, logical_width, logical_height)
+    if !capture.orient_frame(pixels, width, height, turn, mut out) { return 0 }
+    if turn.swaps() { 2 } else { 1 }
+}
+
+/// Emits the `n`th name to try for a file, from 1.
+@export("enq_capture_file_name")
+pub fn capture_file_name(
+    stem: [u8],
+    ext: [u8],
+    n: u64,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let stem = std.text.from_utf8_slice(stem) catch { std.Malformed { .. } => return false }
+    let ext = std.text.from_utf8_slice(ext) catch { std.Malformed { .. } => return false }
+    let name = capture.numbered_name(stem, ext, n)
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(name)) } }
+    true
+}
+
+/// Emits the color `0xRRGGBB` as `#RRGGBB`.
+@export("enq_capture_hex")
+pub fn capture_hex(
+    color: u32,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let hex = capture.format_hex(model.rgb(color))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(hex)) } }
+    true
+}

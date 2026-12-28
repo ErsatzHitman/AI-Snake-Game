@@ -1,0 +1,65 @@
+namespace media
+
+priv fn check_header(wav: [u8]) {
+    assert wav.len() > WAV_HEADER
+    assert std.slice.eq(wav[0..4], b"RIFF"[..])
+    assert std.bytes.load_u32_le(wav, 4).to_u64() == wav.len() - 8
+    assert std.slice.eq(wav[8..16], b"WAVEfmt "[..])
+    assert std.bytes.load_u16_le(wav, 20) == 1
+    assert std.bytes.load_u16_le(wav, 22) == 2
+    assert std.bytes.load_u32_le(wav, 24) == 48_000
+    assert std.bytes.load_u16_le(wav, 34) == 16
+    assert std.slice.eq(wav[36..40], b"data"[..])
+    assert std.bytes.load_u32_le(wav, 40).to_u64() == wav.len() - WAV_HEADER
+}
+
+/// The louder of a frame's two samples, without its sign.
+priv fn level(wav: [u8], frame: u64) -> i32 {
+    let at = WAV_HEADER + frame * 4
+    let l = std.bytes.load_u16_le(wav, at).to_i16().to_i32().abs()
+    let r = std.bytes.load_u16_le(wav, at + 2).to_i16().to_i32().abs()
+    std.num.max(l, r)
+}
+
+priv fn frame_count(wav: [u8]) -> u64 { (wav.len() - WAV_HEADER) / 4 }
+
+priv fn peak_frame(wav: [u8]) -> u64 {
+    let best: u64 = 0
+    for i in 0..frame_count(wav) { if level(wav, i) >= level(wav, best) { best = i } }
+    best
+}
+
+test "synthesized cues are valid normalized WAVs" {
+    let shutter = synthesize(.Shutter)
+    let done = synthesize(.Done)
+    assert wav_duration_us(shutter) >= 100_000 && wav_duration_us(shutter) <= 260_000
+    assert wav_duration_us(done) >= 160_000 && wav_duration_us(done) <= 340_000
+    assert shutter != done
+    for wav in [shutter, done] {
+        check_header(wav)
+        let norm = level(wav, peak_frame(wav)).to_f64() / 32767.0
+        assert norm >= 0.75 && norm <= 0.80
+        assert level(wav, frame_count(wav) - 1) <= 4
+        for i in 0..LEAD_IN_FRAMES { assert level(wav, i) == 0 }
+    }
+}
+
+test "shutter attacks sharply and done rings longer" {
+    let shutter = synthesize(.Shutter)
+    let peak = peak_frame(shutter)
+    assert peak >= LEAD_IN_FRAMES && peak < LEAD_IN_FRAMES + SAMPLE_RATE / 50
+    assert synthesize(.Done).len() > shutter.len()
+}
+
+test "duration of a truncated WAV is zero" {
+    assert wav_duration_us(b"RIFF"[..]) == 0
+}
+
+test "cues match the original's bytes" {
+    let shutter = synthesize(.Shutter)
+    assert shutter.len() == 30_832
+    assert std.enc.hex_str(std.crypto.sha256(shutter)) == "64349413c66ba833918afd132554e1b49698ebeec7fa6582029f3c9549c1b4ce"
+    let done = synthesize(.Done)
+    assert done.len() == 41_456 && wav_duration_us(done) == 215_687
+    assert std.enc.hex_str(std.crypto.sha256(done)) == "1570f586772ac79117b0b4a7abbb5679cf942b3830008c9c1fdd222ecea9edef"
+}

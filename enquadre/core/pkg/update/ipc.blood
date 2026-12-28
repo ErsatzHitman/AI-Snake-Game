@@ -1,0 +1,155 @@
+/// Messages between a `--settings` process and the live tray, which owns every update: one JSON
+/// line each way over `tray.sock` on Unix, `WM_COPYDATA` and a reply file on Windows.
+namespace update
+
+/// Maximum IPC request or reply payload size. A release written anew can be three times as long as
+/// its manifest: `\b` becomes `\u0008`.
+pub const MAX_IPC_BYTES: u64 = 3 * MAX_RESPONSE_BYTES + 64 * 1024
+/// `COPYDATASTRUCT::dwData` of an update request.
+pub const UPDATE_COPYDATA_TAG: u64 = 0x454E_5155
+/// `WM_COPYDATA` result when the tray accepted and started the update.
+pub const COPYDATA_ACCEPTED: u64 = 1
+/// `WM_COPYDATA` result when the tray already has an update in progress.
+pub const COPYDATA_BUSY: u64 = 2
+/// How long to look for a tray that holds its lock but doesn't answer yet.
+pub const TRAY_WAIT_MS: u64 = 1000
+/// macOS limits AF_UNIX `sun_path` to 104 bytes.
+priv const MAX_SOCKET_PATH: u64 = 95
+/// How long a relaunched tray leaves reply files for a closing `--settings` process.
+priv const FRESH_REPLY_SECS: u64 = 60
+
+priv const UNREACHABLE: str = "The running Enquadre tray could not be reached. Update from the tray menu instead."
+
+/// Whether the live tray took an update requested from `--settings`.
+@derive(Eq, Show, std.Json)
+pub enum TrayDispatch {
+    /// The live tray verified, installed, and launched the updated build; Settings should exit.
+    Completed
+    /// A live tray was detected (or handled the request) and reported an error.
+    Error { error: str }
+    /// No live tray process is running, so standalone `--settings` may install directly.
+    NoTray
+    /// The tray is reachable: send it the request.
+    Send
+    /// Look again in 50 ms.
+    Retry
+}
+
+/// What a look for the tray's socket or window found.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TraySight {
+    /// Connected, or the window is there.
+    Reached
+    NotYet
+    /// The socket is no socket, another user's, or open to others.
+    Unsafe
+    /// No path is short and private enough for a socket.
+    NoSocket
+}
+
+/// What to do after looking for the tray for `waited_ms`. `is_running` is whether something holds
+/// the tray's lock or mutex. On Unix a socket counts only while the lock is held, so check that
+/// before connecting.
+pub fn tray_dispatch(is_running: bool, sight: TraySight, waited_ms: u64) -> TrayDispatch {
+    match sight {
+        .Reached => .Send,
+        .Unsafe => .Error { error: "The Enquadre tray socket has unexpected ownership or permissions. Update from the tray menu instead." },
+        .NoSocket => if is_running { .Error { error: UNREACHABLE } } else { .NoTray },
+        .NotYet => {
+            if !is_running { return .NoTray }
+            if waited_ms >= TRAY_WAIT_MS { .Error { error: UNREACHABLE } } else { .Retry }
+        },
+    }
+}
+
+/// The error of a `WM_COPYDATA` request that got no answer (`.None`) or was turned down.
+pub fn copydata_error(result: Option<u64>) -> Option<str> {
+    let .Some(code) = result else {
+        return .Some("The running Enquadre tray did not respond. Update from the tray menu instead.")
+    }
+    if code == COPYDATA_ACCEPTED { return .None }
+    .Some(if code == COPYDATA_BUSY { "An update is already in progress." } else { "The running Enquadre tray rejected the update request." })
+}
+
+/// The tray's socket: `preferred` beside `settings.txt` if short enough, or a file in the user's
+/// runtime or private temporary folder. Pass an empty folder unless the user alone can open it.
+pub fn tray_socket(preferred: str, runtime_dir: str, private_dir: str) -> Option<str> {
+    if preferred.len <= MAX_SOCKET_PATH { return .Some(preferred.clone()) }
+    if runtime_dir.len > 0 {
+        let path = std.path.join_in(.Posix, runtime_dir, "enquadre-tray.sock")
+        if path.len <= MAX_SOCKET_PATH { return .Some(path) }
+    }
+    if private_dir.len == 0 { return .None }
+    let path = std.path.join_in(.Posix, private_dir, "tray.sock")
+    if path.len <= MAX_SOCKET_PATH { .Some(path) } else { .None }
+}
+
+/// Reply ids name files and events, so they hold only letters, digits, `-` and `_`.
+pub fn is_reply_id(id: str) -> bool {
+    let bytes: [u8] = id
+    for b in bytes {
+        let plain = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_'
+        if !plain { return false }
+    }
+    id.len > 0 && id.len <= 48
+}
+
+/// An update request for the Windows tray.
+@derive(Eq, Show, std.Json)
+pub struct TrayRequest {
+    pub reply_id: str
+    pub release: Release
+}
+
+pub fn TrayRequest.encode(r: TrayRequest) -> str {
+    let o = std.json.object()
+    o.push("release", release_value(r.release))
+    o.push("reply_id", .Str(r.reply_id.clone()))
+    o.finish().encode()
+}
+
+/// Reads a `WM_COPYDATA` request.
+pub fn TrayRequest.parse(c: Config, bytes: [u8]) -> Option<TrayRequest> {
+    if bytes.is_empty() || bytes.len() > MAX_IPC_BYTES { return .None }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .None }
+    let value = parse_json(text) catch { std.json.Bad { .. } => return .None }
+    let .Some(reply_id) = text_at(value, "reply_id") else { return .None }
+    if !is_reply_id(reply_id) { return .None }
+    let .Some(inner) = value.get_view("release") else { return .None }
+    let .Some(release) = release_of(c, inner) ?? .None else { return .None }
+    .Some(TrayRequest { reply_id, release })
+}
+
+/// Reads the line a `--settings` process wrote to the tray's socket.
+pub fn parse_socket_request(c: Config, line: [u8]) -> Option<Release> {
+    if line.len() > MAX_IPC_BYTES { return .None }
+    let text = std.text.from_utf8_slice(line) catch { std.Malformed { .. } => return .None }
+    Release.from_json(c, trimmed(text).to_owned())
+}
+
+/// The tray's answer: an empty `error` means the update is in place.
+pub fn tray_reply(error: str) -> str {
+    let o = std.json.object()
+    if error.len > 0 { o.push("error", .Str(error.clone())) }
+    o.push("ok", .Bool(error.len == 0))
+    o.finish().encode()
+}
+
+/// Reads the tray's answer; `.None` is one that never came.
+pub fn read_tray_reply(platform: Platform, reply: Option<str>) -> TrayDispatch {
+    let .Some(text) = reply else {
+        let missing = if platform == .Windows { "The Enquadre tray did not report an update result." } else { "The Enquadre tray closed before finishing the update." }
+        return .Error { error: missing }
+    }
+    let line = trimmed(text).to_owned()
+    if line.len == 0 && platform != .Windows { return .Error { error: "The Enquadre tray closed before finishing the update." } }
+    let value = parse_json(line) catch { std.json.Bad { .. } => return .Error { error: "Unexpected reply from the Enquadre tray." } }
+    if flag(value, "ok") { return .Completed }
+    .Error { error: text_at(value, "error") ?? "The update failed in the Enquadre tray." }
+}
+
+/// Whether tray startup leaves a file of the `updates` folder alone: a fresh reply that a closing
+/// `--settings` process may still read. `age_secs` is `.None` when the clock can't tell.
+pub fn keeps_leftover(name: str, age_secs: Option<u64>) -> bool {
+    std.text.starts_with(name, "reply-") && (age_secs ?? std.u64.MAX) < FRESH_REPLY_SECS
+}

@@ -1,0 +1,103 @@
+/// The keys a shortcut can hold, with their codes on macOS and X11: the ones the app can register.
+namespace config
+
+priv struct Key {
+    /// The key's one spelling in an accelerator.
+    code: str
+    /// Every upper-case spelling a settings file may use, with spaces between them.
+    names: str
+    /// Its Carbon virtual key.
+    mac: Option<u32> = .None
+    /// Its X11 keysym.
+    x11: Option<u32> = .None
+}
+
+priv const KEYS: [Key; 87] = [
+    Key { code: "Backquote", names: "BACKQUOTE `", mac: .Some(0x32), x11: .Some(0x60) }
+    Key { code: "Backslash", names: r"BACKSLASH \", mac: .Some(0x2a), x11: .Some(0x5c) }
+    Key { code: "BracketLeft", names: "BRACKETLEFT [", mac: .Some(0x21), x11: .Some(0x5b) }
+    Key { code: "BracketRight", names: "BRACKETRIGHT ]", mac: .Some(0x1e), x11: .Some(0x5d) }
+    Key { code: "Comma", names: "COMMA ,", mac: .Some(0x2b), x11: .Some(0x2c) }
+    Key { code: "Digit0", names: "DIGIT0 0", mac: .Some(0x1d), x11: .Some(0x30) }
+    Key { code: "Digit1", names: "DIGIT1 1", mac: .Some(0x12), x11: .Some(0x31) }
+    Key { code: "Digit2", names: "DIGIT2 2", mac: .Some(0x13), x11: .Some(0x32) }
+    Key { code: "Digit3", names: "DIGIT3 3", mac: .Some(0x14), x11: .Some(0x33) }
+    Key { code: "Digit4", names: "DIGIT4 4", mac: .Some(0x15), x11: .Some(0x34) }
+    Key { code: "Digit5", names: "DIGIT5 5", mac: .Some(0x17), x11: .Some(0x35) }
+    Key { code: "Digit6", names: "DIGIT6 6", mac: .Some(0x16), x11: .Some(0x36) }
+    Key { code: "Digit7", names: "DIGIT7 7", mac: .Some(0x1a), x11: .Some(0x37) }
+    Key { code: "Digit8", names: "DIGIT8 8", mac: .Some(0x1c), x11: .Some(0x38) }
+    Key { code: "Digit9", names: "DIGIT9 9", mac: .Some(0x19), x11: .Some(0x39) }
+    Key { code: "Equal", names: "EQUAL =", mac: .Some(0x18), x11: .Some(0x3d) }
+    Key { code: "KeyA", names: "KEYA A", mac: .Some(0x00), x11: .Some(0x41) }
+    Key { code: "KeyB", names: "KEYB B", mac: .Some(0x0b), x11: .Some(0x42) }
+    Key { code: "KeyC", names: "KEYC C", mac: .Some(0x08), x11: .Some(0x43) }
+    Key { code: "KeyD", names: "KEYD D", mac: .Some(0x02), x11: .Some(0x44) }
+    Key { code: "KeyE", names: "KEYE E", mac: .Some(0x0e), x11: .Some(0x45) }
+    Key { code: "KeyF", names: "KEYF F", mac: .Some(0x03), x11: .Some(0x46) }
+    Key { code: "KeyG", names: "KEYG G", mac: .Some(0x05), x11: .Some(0x47) }
+    Key { code: "KeyH", names: "KEYH H", mac: .Some(0x04), x11: .Some(0x48) }
+    Key { code: "KeyI", names: "KEYI I", mac: .Some(0x22), x11: .Some(0x49) }
+    Key { code: "KeyJ", names: "KEYJ J", mac: .Some(0x26), x11: .Some(0x4a) }
+    Key { code: "KeyK", names: "KEYK K", mac: .Some(0x28), x11: .Some(0x4b) }
+    Key { code: "KeyL", names: "KEYL L", mac: .Some(0x25), x11: .Some(0x4c) }
+    Key { code: "KeyM", names: "KEYM M", mac: .Some(0x2e), x11: .Some(0x4d) }
+    Key { code: "KeyN", names: "KEYN N", mac: .Some(0x2d), x11: .Some(0x4e) }
+    Key { code: "KeyO", names: "KEYO O", mac: .Some(0x1f), x11: .Some(0x4f) }
+    Key { code: "KeyP", names: "KEYP P", mac: .Some(0x23), x11: .Some(0x50) }
+    Key { code: "KeyQ", names: "KEYQ Q", mac: .Some(0x0c), x11: .Some(0x51) }
+    Key { code: "KeyR", names: "KEYR R", mac: .Some(0x0f), x11: .Some(0x52) }
+    Key { code: "KeyS", names: "KEYS S", mac: .Some(0x01), x11: .Some(0x53) }
+    Key { code: "KeyT", names: "KEYT T", mac: .Some(0x11), x11: .Some(0x54) }
+    Key { code: "KeyU", names: "KEYU U", mac: .Some(0x20), x11: .Some(0x55) }
+    Key { code: "KeyV", names: "KEYV V", mac: .Some(0x09), x11: .Some(0x56) }
+    Key { code: "KeyW", names: "KEYW W", mac: .Some(0x0d), x11: .Some(0x57) }
+    Key { code: "KeyX", names: "KEYX X", mac: .Some(0x07), x11: .Some(0x58) }
+    Key { code: "KeyY", names: "KEYY Y", mac: .Some(0x10), x11: .Some(0x59) }
+    Key { code: "KeyZ", names: "KEYZ Z", mac: .Some(0x06), x11: .Some(0x5a) }
+    Key { code: "Minus", names: "MINUS -", mac: .Some(0x1b), x11: .Some(0x2d) }
+    Key { code: "Period", names: "PERIOD .", mac: .Some(0x2f), x11: .Some(0x2e) }
+    Key { code: "Quote", names: "QUOTE '", mac: .Some(0x27), x11: .Some(0x27) }
+    Key { code: "Semicolon", names: "SEMICOLON ;", mac: .Some(0x29), x11: .Some(0x3b) }
+    Key { code: "Slash", names: "SLASH /", mac: .Some(0x2c), x11: .Some(0x2f) }
+    Key { code: "Backspace", names: "BACKSPACE", mac: .Some(0x33), x11: .Some(0xff08) }
+    Key { code: "Enter", names: "ENTER", mac: .Some(0x24), x11: .Some(0xff0d) }
+    Key { code: "Space", names: "SPACE", mac: .Some(0x31), x11: .Some(0x20) }
+    Key { code: "Tab", names: "TAB", mac: .Some(0x30), x11: .Some(0xff09) }
+    Key { code: "Delete", names: "DELETE", mac: .Some(0x75), x11: .Some(0xffff) }
+    Key { code: "End", names: "END", mac: .Some(0x77), x11: .Some(0xff57) }
+    Key { code: "Home", names: "HOME", mac: .Some(0x73), x11: .Some(0xff50) }
+    Key { code: "Insert", names: "INSERT", mac: .Some(0x72), x11: .Some(0xff63) }
+    Key { code: "PageDown", names: "PAGEDOWN", mac: .Some(0x79), x11: .Some(0xff56) }
+    Key { code: "PageUp", names: "PAGEUP", mac: .Some(0x74), x11: .Some(0xff55) }
+    Key { code: "PrintScreen", names: "PRINTSCREEN", x11: .Some(0xff61) }
+    Key { code: "ArrowDown", names: "ARROWDOWN DOWN", mac: .Some(0x7d), x11: .Some(0xff54) }
+    Key { code: "ArrowLeft", names: "ARROWLEFT LEFT", mac: .Some(0x7b), x11: .Some(0xff51) }
+    Key { code: "ArrowRight", names: "ARROWRIGHT RIGHT", mac: .Some(0x7c), x11: .Some(0xff53) }
+    Key { code: "ArrowUp", names: "ARROWUP UP", mac: .Some(0x7e), x11: .Some(0xff52) }
+    Key { code: "Escape", names: "ESCAPE ESC", mac: .Some(0x35), x11: .Some(0xff1b) }
+    Key { code: "F1", names: "F1", mac: .Some(0x7a), x11: .Some(0xffbe) }
+    Key { code: "F2", names: "F2", mac: .Some(0x78), x11: .Some(0xffbf) }
+    Key { code: "F3", names: "F3", mac: .Some(0x63), x11: .Some(0xffc0) }
+    Key { code: "F4", names: "F4", mac: .Some(0x76), x11: .Some(0xffc1) }
+    Key { code: "F5", names: "F5", mac: .Some(0x60), x11: .Some(0xffc2) }
+    Key { code: "F6", names: "F6", mac: .Some(0x61), x11: .Some(0xffc3) }
+    Key { code: "F7", names: "F7", mac: .Some(0x62), x11: .Some(0xffc4) }
+    Key { code: "F8", names: "F8", mac: .Some(0x64), x11: .Some(0xffc5) }
+    Key { code: "F9", names: "F9", mac: .Some(0x65), x11: .Some(0xffc6) }
+    Key { code: "F10", names: "F10", mac: .Some(0x6d), x11: .Some(0xffc7) }
+    Key { code: "F11", names: "F11", mac: .Some(0x67), x11: .Some(0xffc8) }
+    Key { code: "F12", names: "F12", mac: .Some(0x6f), x11: .Some(0xffc9) }
+    Key { code: "F13", names: "F13", mac: .Some(0x69), x11: .Some(0xffca) }
+    Key { code: "F14", names: "F14", mac: .Some(0x6b), x11: .Some(0xffcb) }
+    Key { code: "F15", names: "F15", mac: .Some(0x71), x11: .Some(0xffcc) }
+    Key { code: "F16", names: "F16", mac: .Some(0x6a), x11: .Some(0xffcd) }
+    Key { code: "F17", names: "F17", mac: .Some(0x40), x11: .Some(0xffce) }
+    Key { code: "F18", names: "F18", mac: .Some(0x4f), x11: .Some(0xffcf) }
+    Key { code: "F19", names: "F19", mac: .Some(0x50), x11: .Some(0xffd0) }
+    Key { code: "F20", names: "F20", mac: .Some(0x5a), x11: .Some(0xffd1) }
+    Key { code: "F21", names: "F21", x11: .Some(0xffd2) }
+    Key { code: "F22", names: "F22", x11: .Some(0xffd3) }
+    Key { code: "F23", names: "F23", x11: .Some(0xffd4) }
+    Key { code: "F24", names: "F24", x11: .Some(0xffd5) }
+]

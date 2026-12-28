@@ -1,0 +1,554 @@
+namespace capture
+
+/// The switches a new installation starts with.
+priv fn defaults() -> Toggles { Toggles { snap: true, loupe: true, guides: false } }
+
+priv fn snapping() -> Toggles { Toggles { snap: true, loupe: false, guides: false } }
+
+priv fn ctrl() -> Mods { Mods { shift: false, ctrl: true } }
+
+priv fn shift() -> Mods { Mods { shift: true, ctrl: false } }
+
+priv fn selector() -> Selector {
+    Selector.new(100, 80, [rect(10, 10, 50, 40), rect(0, 0, 100, 80)], .Some(rect(1, 2, 3, 4)), 3, defaults())
+}
+
+/// A selector on X11, where the pointer stops at the last pixel, under quick save.
+priv fn edge_selector(move targets: Vec<Rect>) -> Selector {
+    let s = Selector.new(320, 240, move targets, .None, 3, snapping())
+    s.instant = true
+    s.last_pixel_is_edge = true
+    s
+}
+
+test "guides follow the pointer until release without changing the crop" {
+    let s = selector()
+    assert !defaults().guides
+    s.toggles.guides = true
+    s.toggles.loupe = false
+    assert s.guides() == .None
+    s.pointer_move(at(12, 14), .None)
+    assert s.guides() == .Some((rect(0, 14, 100, 15), rect(12, 0, 13, 80)))
+    s.pointer_down(at(12, 14), .None)
+    s.pointer_move(at(100, 80), .None)
+    assert s.guides() == .Some((rect(0, 79, 100, 80), rect(99, 0, 100, 80)))
+    s.pointer_up(at(100, 80), .None)
+    assert s.guides() == .None
+    assert s.rect() == rect(12, 14, 100, 80)
+}
+
+test "drag selects and click takes the snapped window" {
+    let s = selector()
+    s.pointer_move(at(20, 20), .None)
+    assert s.hover == .Some(rect(10, 10, 50, 40))
+    s.pointer_down(at(20, 20), .None)
+    s.pointer_move(at(22, 21), .None)
+    s.pointer_up(at(22, 21), .None)
+    assert s.selected
+    assert s.rect() == rect(10, 10, 50, 40)
+
+    let s = selector()
+    s.pointer_move(at(60, 60), .None)
+    s.pointer_down(at(60, 60), .None)
+    s.pointer_move(at(90, 70), .None)
+    s.pointer_up(at(95, 75), .None)
+    assert s.rect() == rect(60, 60, 95, 75)
+}
+
+test "clicks snap without a hover event" {
+    let s = selector()
+    s.pointer_down(at(20, 20), .None)
+    s.pointer_up(at(20, 20), .None)
+    assert s.live() == .Some(rect(10, 10, 50, 40))
+
+    s.pointer_down(at(70, 60), .None)
+    s.pointer_up(at(70, 60), .None)
+    assert s.live() == .Some(rect(0, 0, 100, 80))
+}
+
+test "space translated selection keeps extent slop guard" {
+    for release_space in [false, true] {
+        let s = Selector.new(320, 240, [rect(0, 0, 320, 240)], .None, 3, snapping())
+        s.pointer_down(at(10, 10), .None)
+        s.pointer_move(at(100, 100), .None)
+        s.key(.Space, Mods.default())
+        s.pointer_move(at(12, 12), .None)
+        if release_space {
+            s.space_up()
+        }
+        s.pointer_up(at(12, 12), .None)
+        assert s.rect() == rect(0, 0, 90, 90)
+        assert s.selected
+    }
+}
+
+test "unclamped space translation keeps extent slop guard after space release" {
+    let target = rect(0, 0, 320, 240)
+    let s = Selector.new(320, 240, [target], .None, 3, snapping())
+    s.pointer_down(at(100, 100), .None)
+    s.pointer_move(at(150, 150), .None)
+    s.key(.Space, Mods.default())
+    s.pointer_move(at(102, 102), .None)
+    s.space_up()
+    assert s.offset_x.is_none() && s.offset_y.is_none()
+    s.pointer_up(at(102, 102), .None)
+    assert s.rect() == rect(52, 52, 102, 102)
+    assert s.selected
+
+    // A fresh drag within the click tolerance still snaps.
+    s.pointer_down(at(100, 100), .None)
+    s.pointer_move(at(102, 102), .None)
+    s.pointer_up(at(102, 102), .None)
+    assert s.rect() == target
+}
+
+test "drags without last pixel is edge keep the last pixel exclusive" {
+    let s = Selector.new(320, 240, [], .None, 3, Toggles.default())
+    s.pointer_down(at(0, 0), .None)
+    s.pointer_move(at(319, 239), .None)
+    s.pointer_up(at(319, 239), .None)
+    assert s.rect() == rect(0, 0, 319, 239)
+}
+
+test "a click replaces the selection on a wayland output" {
+    let s = selector()
+    s.pointer_down(at(10, 10), .None)
+    s.pointer_up(at(30, 30), .None)
+    s.retarget(120, 90, [rect(0, 0, 120, 90)], .None, 3)
+    s.pointer_down(at(20, 20), .None)
+    s.pointer_up(at(20, 20), .None)
+    assert s.live() == .Some(rect(0, 0, 120, 90))
+}
+
+test "wayland click selects the output with snapping off" {
+    let s = selector()
+    s.toggles.snap = false
+    s.instant = true
+    s.retarget(120, 90, [rect(0, 0, 120, 90)], .None, 3)
+    s.pointer_down(at(20, 20), .None)
+    assert s.pointer_up(at(20, 20), .None) == .Quick
+    assert s.rect() == rect(0, 0, 120, 90)
+}
+
+test "buttons run on release over the same button" {
+    let s = selector()
+    s.key(.Repeat, Mods.default())
+    assert s.rect() == rect(1, 2, 3, 4)
+    assert s.pointer_down(at(0, 0), .Some(.Save)) == .Redraw
+    assert s.pointer_up(at(0, 0), .Some(.Edit)) == .Redraw
+    assert s.hot == .Some(.Edit)
+    s.pointer_down(at(0, 0), .Some(.Edit))
+    s.pointer_up(at(0, 0), .None)
+    assert s.hot == .None
+    s.pointer_down(at(0, 0), .Some(.Save))
+    assert s.pointer_up(at(0, 0), .Some(.Save)) == .Done(.Save)
+    assert s.key(.Enter, Mods.default()) == .Done(.Save)
+}
+
+test "a new drag supersedes a missed button release" {
+    let s = selector()
+    s.key(.Repeat, Mods.default())
+    s.pointer_down(at(0, 0), .Some(.Copy))
+    s.pointer_down(at(10, 10), .None)
+    s.pointer_up(at(50, 50), .None)
+    assert s.selected && !s.dragging && s.pressed.is_none()
+}
+
+test "quick actions run when the selection is made" {
+    let s = selector()
+    s.instant = true
+    s.pointer_down(at(10, 10), .None)
+    assert s.pointer_up(at(30, 20), .None) == .Quick
+    let s = selector()
+    s.instant = true
+    assert s.key(.Repeat, Mods.default()) == .Quick
+    // A bare click on nothing selects nothing, so there is nothing to copy yet.
+    let s = selector()
+    s.instant = true
+    s.toggles.snap = false
+    s.pointer_down(at(10, 10), .None)
+    assert s.pointer_up(at(10, 10), .None) == .Redraw
+}
+
+test "keys nudge resize and cycle focus" {
+    let s = selector()
+    s.pointer_down(at(10, 10), .None)
+    s.pointer_up(at(30, 20), .None)
+    s.key(.Right, ctrl())
+    assert s.rect() == rect(20, 10, 40, 20)
+    s.key(.Down, shift())
+    assert s.rect() == rect(20, 10, 40, 21)
+    s.key(.Tab, shift())
+    assert s.key(.Space, Mods.default()) == .Done(.Edit)
+}
+
+test "space moves the drag without leaving the screen" {
+    let s = selector()
+    s.pointer_down(at(10, 10), .None)
+    s.pointer_move(at(30, 30), .None)
+    s.key(.Space, Mods.default())
+    s.pointer_move(at(200, 30), .None)
+    assert s.rect() == rect(80, 10, 100, 30)
+    s.space_up()
+    s.pointer_up(at(90, 35), .None)
+    assert s.rect() == rect(80, 10, 90, 35)
+}
+
+test "space drag applies final pointer position on release" {
+    for (release, expected) in [
+        (at(80, 90), rect(30, 40, 80, 90)),
+        (at(400, 10), rect(270, 0, 320, 50)),
+    ] {
+        let direct = Selector.new(320, 200, [], .None, 3, Toggles.default())
+        direct.instant = true
+        direct.pointer_down(at(50, 50), .None)
+        direct.pointer_move(at(100, 100), .None)
+        direct.key(.Space, Mods.default())
+        assert direct.pointer_up(release, .None) == .Quick
+        assert direct.rect() == expected
+
+        let with_motion = Selector.new(320, 200, [], .None, 3, Toggles.default())
+        with_motion.instant = true
+        with_motion.pointer_down(at(50, 50), .None)
+        with_motion.pointer_move(at(100, 100), .None)
+        with_motion.key(.Space, Mods.default())
+        with_motion.pointer_move(release, .None)
+        assert with_motion.pointer_up(release, .None) == .Quick
+        assert direct.rect() == with_motion.rect()
+    }
+}
+
+test "a second space press rebases after resizing against the opposite edge" {
+    let s = selector()
+    s.pointer_down(at(70, 40), .None)
+    s.pointer_move(at(30, 20), .None)
+    s.key(.Space, Mods.default())
+    s.pointer_move(at(100, 80), .None)
+    s.space_up()
+    s.pointer_move(at(20, 10), .None)
+    assert s.rect() == rect(0, 0, 100, 80)
+    s.key(.Space, Mods.default())
+    s.space_up()
+    s.pointer_up(at(21, 11), .None)
+    assert s.rect() == rect(1, 1, 100, 80)
+}
+
+test "releasing space preserves a reverse drag at the edge" {
+    for (release, expected) in [
+        (at(100, 20), rect(60, 20, 100, 40)),
+        (at(95, 20), rect(55, 20, 100, 40)),
+    ] {
+        let s = selector()
+        s.toggles.snap = false
+        s.pointer_down(at(70, 40), .None)
+        s.pointer_move(at(30, 20), .None)
+        s.key(.Space, Mods.default())
+        s.pointer_move(at(100, 20), .None)
+        s.space_up()
+        s.pointer_up(release, .None)
+        assert s.live() == .Some(expected)
+    }
+}
+
+test "repeat rejects invalid regions before quick actions" {
+    for last in [rect(10, 10, 110, 40), rect(110, 10, 120, 40), rect(10, 10, 10, 40)] {
+        let s = Selector.new(100, 80, [], .Some(last), 3, defaults())
+        s.instant = true
+        assert s.key(.Repeat, Mods.default()) == .Ignored
+        assert s.key(.Right, Mods.default()) == .Ignored
+        assert s.live() == .None
+    }
+}
+
+test "right click cancels on release when idle or selected" {
+    // A stray release without a matching press on the capture screen does not cancel.
+    let s = selector()
+    assert s.right_up() == .Ignored
+
+    // Idle hover: press arms cancel without redrawing, release cancels.
+    s.pointer_move(at(20, 20), .None)
+    assert s.right_down() == .Ignored
+    assert s.pointer_move(at(30, 30), .None) == .Ignored
+    assert s.pointer_down(at(30, 30), .None) == .Ignored
+    assert s.right_up() == .Cancel
+    assert !s.right_pressed
+
+    // Active selection: press arms cancel, non-Escape keys are ignored, release cancels.
+    let s = selector()
+    s.pointer_down(at(10, 10), .None)
+    s.pointer_up(at(30, 20), .None)
+    assert s.selected
+    assert s.right_down() == .Ignored
+    assert s.key(.Enter, Mods.default()) == .Ignored
+    assert s.key(.Action(.Copy), Mods.default()) == .Ignored
+    assert s.right_up() == .Cancel
+
+    // Escape still cancels immediately while right button is held.
+    let s = selector()
+    assert s.right_down() == .Ignored
+    assert s.key(.Escape, Mods.default()) == .Cancel
+}
+
+test "right click aborts in progress drag and action press" {
+    // Mid-drag with quick actions on: right-down drops the drag so left-up cannot quick-capture.
+    let s = selector()
+    s.instant = true
+    s.pointer_move(at(20, 20), .None)
+    s.pointer_down(at(20, 20), .None)
+    s.pointer_move(at(60, 50), .None)
+    assert s.dragging
+    assert s.right_down() == .Redraw
+    assert !s.dragging
+    assert s.live() == .None
+    assert s.pointer_up(at(60, 50), .None) == .Ignored
+    assert !s.selected
+    assert s.right_up() == .Cancel
+
+    // Pressing an action bar button: right-down clears the button press so left-up cannot act.
+    let s = selector()
+    s.key(.Repeat, Mods.default())
+    assert s.pointer_down(at(0, 0), .Some(.Copy)) == .Redraw
+    assert s.pressed == .Some(.Copy)
+    assert s.right_down() == .Redraw
+    assert s.pressed == .None
+    assert s.pointer_up(at(0, 0), .Some(.Copy)) == .Ignored
+    assert s.right_up() == .Cancel
+}
+
+test "retarget preserves right press across outputs" {
+    let s = selector()
+    assert s.right_down() == .Ignored
+    s.retarget(120, 90, [rect(0, 0, 120, 90)], .None, 3)
+    assert s.right_pressed
+    assert s.right_up() == .Cancel
+}
+
+test "lost capture clears right press" {
+    let s = selector()
+    assert s.right_down() == .Ignored
+    s.lost_capture()
+    assert !s.right_pressed
+    assert s.right_up() == .Ignored
+}
+
+test "a lost drag leaves no highlight behind" {
+    let s = Selector.new(200, 100, [rect(0, 0, 50, 50)], .None, 3, Toggles { snap: true, loupe: false, guides: false })
+    s.pointer_move(at(10, 10), .None)
+    s.pointer_down(at(10, 10), .None)
+    s.pointer_move(at(150, 80), .None)
+    s.lost_capture()
+    assert s.live() is .None
+}
+
+test "pick color samples hovered pixel only before selection" {
+    let s = selector()
+    // Before any pointer move, cursor is off-screen so C is ignored.
+    assert s.key(.PickColor, Mods.default()) == .Ignored
+    s.pointer_move(at(25, 30), .None)
+    assert s.key(.PickColor, Mods.default()) == .PickColor(at(25, 30))
+    // While dragging or once selected, C does not interrupt the selection.
+    s.pointer_down(at(10, 10), .None)
+    assert s.key(.PickColor, Mods.default()) == .Ignored
+    s.pointer_up(at(40, 30), .None)
+    assert s.selected
+    assert s.key(.PickColor, Mods.default()) == .Ignored
+}
+
+test "drag includes only the edges it reaches" {
+    for (start, end, expected) in [
+        (at(0, 0), at(319, 239), rect(0, 0, 320, 240)),
+        (at(319, 239), at(10, 20), rect(10, 20, 320, 240)),
+        (at(10, 20), at(319, 100), rect(10, 20, 320, 100)),
+        (at(10, 20), at(100, 239), rect(10, 20, 100, 240)),
+        (at(10, 20), at(318, 238), rect(10, 20, 318, 238)),
+    ] {
+        let s = edge_selector([])
+        s.pointer_down(start, .None)
+        s.pointer_move(end, .None)
+        assert s.live() == .Some(expected)
+        assert s.pointer_up(end, .None) == .Quick
+        assert s.rect() == expected
+    }
+}
+
+test "clicks at the edge use the press location and pointer distance" {
+    let target = rect(290, 205, 320, 240)
+    for (start, end, expected) in [
+        (at(319, 239), at(319, 239), target),
+        (at(316, 236), at(319, 239), target),
+        (at(319, 239), at(316, 236), target),
+        (at(315, 235), at(319, 239), rect(315, 235, 320, 240)),
+    ] {
+        let s = edge_selector([target])
+        s.pointer_down(start, .None)
+        assert s.pointer_up(end, .None) == .Quick
+        assert s.rect() == expected
+    }
+}
+
+test "space without motion keeps edge clicks within slop" {
+    let target = rect(290, 205, 320, 240)
+    for (start, end) in [(at(316, 236), at(319, 239)), (at(319, 239), at(316, 236))] {
+        for release_space in [true, false] {
+            let s = edge_selector([target])
+            s.pointer_down(start, .None)
+            s.pointer_move(end, .None)
+            s.key(.Space, Mods.default())
+            if release_space {
+                s.space_up()
+            }
+            s.pointer_up(end, .None)
+            assert s.live() == .Some(target)
+        }
+    }
+}
+
+test "clamped reverse drag tracks one pixel of pointer motion" {
+    for (release_space, expected) in [(true, rect(279, 219, 320, 240)), (false, rect(279, 219, 319, 239))] {
+        let s = edge_selector([])
+        s.pointer_down(at(70, 40), .None)
+        s.pointer_move(at(30, 20), .None)
+        s.key(.Space, Mods.default())
+        s.pointer_move(at(319, 239), .None)
+        assert s.rect() == rect(280, 220, 320, 240)
+        if release_space {
+            s.space_up()
+        }
+        s.pointer_up(at(318, 238), .None)
+        assert s.live() == .Some(expected)
+    }
+}
+
+test "a reverse drag one pixel wide survives release at the edge" {
+    for (corner, edge, expected) in [
+        (at(69, 20), at(319, 100), rect(319, 100, 320, 120)),
+        (at(30, 39), at(110, 239), rect(110, 239, 150, 240)),
+    ] {
+        let s = edge_selector([])
+        s.pointer_down(at(70, 40), .None)
+        s.pointer_move(corner, .None)
+        s.key(.Space, Mods.default())
+        s.pointer_move(edge, .None)
+        assert s.live() == .Some(expected)
+        s.space_up()
+        assert s.pointer_up(edge, .None) == .Quick
+        assert s.rect() == expected
+    }
+}
+
+test "a space drag to the edge and back returns to the original region" {
+    let s = edge_selector([])
+    s.pointer_down(at(10, 10), .None)
+    s.pointer_move(at(30, 30), .None)
+    s.key(.Space, Mods.default())
+    s.pointer_move(at(319, 239), .None)
+    assert s.live() == .Some(rect(300, 220, 320, 240))
+    s.pointer_move(at(30, 30), .None)
+    assert s.live() == .Some(rect(10, 10, 30, 30))
+    s.space_up()
+    s.pointer_up(at(30, 30), .None)
+    assert s.rect() == rect(10, 10, 30, 30)
+}
+
+test "space moves the selection to the edge without resizing it" {
+    let s = edge_selector([])
+    s.pointer_down(at(10, 10), .None)
+    s.pointer_move(at(30, 30), .None)
+    s.key(.Space, Mods.default())
+    s.pointer_move(at(319, 30), .None)
+    assert s.rect() == rect(300, 10, 320, 30)
+    s.space_up()
+    s.pointer_up(at(319, 30), .None)
+    assert s.rect() == rect(300, 10, 320, 30)
+}
+
+test "action shortcuts require a selection and ignore button focus" {
+    for action in ACTIONS {
+        let s = selector()
+        assert s.key(.Action(action), Mods.default()) == .Ignored
+        s.key(.Repeat, Mods.default())
+        s.key(.Tab, Mods.default())
+        assert s.key(.Action(action), Mods.default()) == .Done(action)
+    }
+}
+
+test "tab runs through the buttons both ways" {
+    let s = selector()
+    assert s.key(.Tab, Mods.default()) == .Ignored
+    s.key(.Repeat, Mods.default())
+    assert s.key(.Space, Mods.default()) == .Ignored
+    for want in [Action.Copy, .Save, .Edit, .Copy] {
+        assert s.key(.Tab, Mods.default()) == .Redraw
+        assert s.focus == .Some(want)
+    }
+    s.focus = .None
+    for want in [Action.Edit, .Save, .Copy, .Edit] {
+        s.key(.Tab, shift())
+        assert s.focus == .Some(want)
+    }
+}
+
+test "arrows stop at the screen edges" {
+    let s = selector()
+    s.key(.Repeat, Mods.default())
+    s.key(.Left, ctrl())
+    s.key(.Up, ctrl())
+    assert s.rect() == rect(0, 0, 2, 2)
+    let both = Mods { shift: true, ctrl: true }
+    s.key(.Left, both)
+    s.key(.Up, both)
+    assert s.rect() == rect(0, 0, 1, 1)
+    for _ in 0..12 {
+        s.key(.Right, both)
+        s.key(.Down, both)
+    }
+    assert s.rect() == rect(0, 0, 100, 80)
+    assert s.key(.Down, ctrl()) == .Redraw
+    assert s.rect() == rect(0, 0, 100, 80)
+}
+
+test "the snap key updates the highlight under the pointer" {
+    let s = selector()
+    s.pointer_move(at(20, 20), .None)
+    s.key(.Snap, Mods.default())
+    assert s.live() == .None && !s.toggles.snap
+    assert s.pointer_move(at(21, 20), .None) == .Cursor
+    assert s.pointer_move(at(21, 20), .None) == .Ignored
+    s.key(.Snap, Mods.default())
+    assert s.live() == .Some(rect(10, 10, 50, 40))
+    s.key(.Magnifier, Mods.default())
+    s.key(.Guides, Mods.default())
+    assert s.toggles == Toggles { snap: true, loupe: false, guides: true }
+}
+
+test "no order of events leaves the image or finishes without a selection" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let s = selector()
+    s.last_pixel_is_edge = seed % 2 == 0
+    s.instant = seed % 3 == 0
+    let keys: Vec<Key> = [
+        .Enter, .Action(.Save), .Space, .Tab, .Left, .Right, .Up, .Down, .Magnifier, .Guides, .Snap, .Repeat, .PickColor,
+    ]
+    for _ in 0..4000 {
+        let p = at(r.range_i32(-20, 120), r.range_i32(-20, 100))
+        let button: Option<Action> = if s.selected && r.below(4) == 0 { .Some(ACTIONS[r.below(3)]) } else { .None }
+        let response = match r.below(12) {
+            0 | 1 => s.pointer_down(p, button)
+            2 | 3 => s.pointer_up(p, button)
+            4 | 5 | 6 | 7 => s.pointer_move(p, button)
+            8 | 9 | 10 => s.key(keys[r.below(keys.len())], Mods { shift: r.below(2) == 0, ctrl: r.below(2) == 0 })
+            _ => {
+                s.space_up()
+                Response.Ignored
+            }
+        }
+        if s.live() is .Some(live) { assert live.clip(rect(0, 0, 100, 80)) == live }
+        assert !(s.selected && s.dragging)
+        assert !s.selected || !s.rect().is_empty()
+        match response {
+            .Done(_) | .Quick => assert s.selected
+            .PickColor(p) => assert rect(0, 0, 100, 80).contains(p)
+            _ => {}
+        }
+    }
+}

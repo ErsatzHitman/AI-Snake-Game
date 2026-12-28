@@ -1,0 +1,18 @@
+cask "enquadre" do
+  arch arm: "arm64", intel: "x64"
+
+  version "@VERSION@"
+  sha256 arm:   "@SHA256_MACOS_ARM64@",
+         intel: "@SHA256_MACOS_X64@"
+
+  url "@REPOSITORY_URL@/releases/download/v#{version}/enquadre-#{version}-macos-#{arch}.dmg"
+  name "Enquadre"
+  desc "Offline screenshot tool: select, annotate, copy"
+  homepage "@WEBSITE_URL@"
+
+  depends_on macos: ">= :sonoma"
+
+  app "Enquadre.app"
+
+  zap trash: "~/Library/Application Support/Enquadre"
+end

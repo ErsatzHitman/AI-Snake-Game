@@ -1,0 +1,550 @@
+/// Frame backdrops: mesh gradient presets, drop shadows and rounded corners.
+namespace render
+
+/// One mesh blob: center and radii as fractions of the canvas, color, opacity.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Blob {
+    pub x: f32
+    pub y: f32
+    pub rx: f32
+    pub ry: f32
+    pub color: u32
+    pub opacity: f32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Preset {
+    pub label: str
+    pub base: u32
+    pub blobs: Vec<Blob>
+}
+
+/// edit.here's frame backgrounds.
+pub fn presets() -> Vec<Preset> { [
+    Preset {
+        label: "Dusk"
+        base: 0x212759
+        blobs: [
+            Blob { x: 0.06, y: 0.06, rx: 0.88, ry: 0.74, color: 0x5c78ee, opacity: 0.88 }
+            Blob { x: 0.94, y: 0.16, rx: 0.86, ry: 0.78, color: 0xc95ca4, opacity: 0.84 }
+            Blob { x: 0.96, y: 0.9, rx: 0.82, ry: 0.74, color: 0xf5a382, opacity: 0.84 }
+            Blob { x: 0.06, y: 0.94, rx: 0.76, ry: 0.68, color: 0x3f358f, opacity: 0.74 }
+        ]
+    }
+    Preset {
+        label: "Azure"
+        base: 0x1a4280
+        blobs: [
+            Blob { x: 0.06, y: 0.1, rx: 0.9, ry: 0.74, color: 0x4da3f5, opacity: 0.9 }
+            Blob { x: 0.12, y: 0.96, rx: 0.84, ry: 0.7, color: 0x5cd2e8, opacity: 0.8 }
+            Blob { x: 0.94, y: 0.06, rx: 0.78, ry: 0.68, color: 0xb4ccff, opacity: 0.78 }
+            Blob { x: 0.94, y: 0.94, rx: 0.76, ry: 0.72, color: 0x1d3878, opacity: 0.72 }
+        ]
+    }
+    Preset {
+        label: "Lagoon"
+        base: 0x0f3a44
+        blobs: [
+            Blob { x: 0.06, y: 0.08, rx: 0.86, ry: 0.72, color: 0x2e82bc, opacity: 0.82 }
+            Blob { x: 0.94, y: 0.12, rx: 0.88, ry: 0.76, color: 0x2bc4b2, opacity: 0.86 }
+            Blob { x: 0.1, y: 0.94, rx: 0.84, ry: 0.7, color: 0x65d9b0, opacity: 0.8 }
+            Blob { x: 0.94, y: 0.94, rx: 0.72, ry: 0.7, color: 0x0c2f3b, opacity: 0.72 }
+        ]
+    }
+    Preset {
+        label: "Canopy"
+        base: 0x173c30
+        blobs: [
+            Blob { x: 0.06, y: 0.12, rx: 0.88, ry: 0.76, color: 0x5ca678, opacity: 0.88 }
+            Blob { x: 0.96, y: 0.06, rx: 0.86, ry: 0.7, color: 0xdbe094, opacity: 0.76 }
+            Blob { x: 0.92, y: 0.92, rx: 0.82, ry: 0.74, color: 0x1f6f65, opacity: 0.82 }
+            Blob { x: 0.1, y: 0.94, rx: 0.78, ry: 0.66, color: 0x438a5e, opacity: 0.76 }
+        ]
+    }
+    Preset {
+        label: "Solstice"
+        base: 0x54213d
+        blobs: [
+            Blob { x: 0.06, y: 0.94, rx: 0.84, ry: 0.74, color: 0x7b2d68, opacity: 0.84 }
+            Blob { x: 0.96, y: 0.74, rx: 0.88, ry: 0.8, color: 0xe85d75, opacity: 0.86 }
+            Blob { x: 0.06, y: 0.08, rx: 0.88, ry: 0.76, color: 0xf79552, opacity: 0.9 }
+            Blob { x: 0.62, y: 0.04, rx: 0.78, ry: 0.6, color: 0xffcf94, opacity: 0.72 }
+        ]
+    }
+    Preset {
+        label: "Orchid"
+        base: 0x2c1238
+        blobs: [
+            Blob { x: 0.06, y: 0.1, rx: 0.86, ry: 0.76, color: 0x823ec4, opacity: 0.86 }
+            Blob { x: 0.94, y: 0.18, rx: 0.88, ry: 0.78, color: 0xdf4f8e, opacity: 0.88 }
+            Blob { x: 0.96, y: 0.9, rx: 0.82, ry: 0.72, color: 0xf59ebc, opacity: 0.8 }
+            Blob { x: 0.08, y: 0.94, rx: 0.78, ry: 0.7, color: 0x4f1e6b, opacity: 0.8 }
+        ]
+    }
+    Preset {
+        label: "Midnight"
+        base: 0x0a0f20
+        blobs: [
+            Blob { x: 0.1, y: 0.08, rx: 0.88, ry: 0.74, color: 0x233e7a, opacity: 0.88 }
+            Blob { x: 0.92, y: 0.88, rx: 0.82, ry: 0.74, color: 0x372c6b, opacity: 0.82 }
+            Blob { x: 0.9, y: 0.1, rx: 0.72, ry: 0.6, color: 0x3d5c99, opacity: 0.58 }
+        ]
+    }
+    Preset {
+        label: "Graphite"
+        base: 0x111318
+        blobs: [
+            Blob { x: 0.22, y: 0.04, rx: 0.9, ry: 0.68, color: 0x37404f, opacity: 0.84 }
+            Blob { x: 0.92, y: 0.92, rx: 0.8, ry: 0.72, color: 0x282e3b, opacity: 0.8 }
+            Blob { x: 0.86, y: 0.1, rx: 0.68, ry: 0.58, color: 0x465063, opacity: 0.48 }
+        ]
+    }
+    Preset {
+        label: "Mist"
+        base: 0xd6e0ee
+        blobs: [
+            Blob { x: 0.08, y: 0.92, rx: 0.86, ry: 0.74, color: 0xb3ccf0, opacity: 0.86 }
+            Blob { x: 0.94, y: 0.16, rx: 0.84, ry: 0.74, color: 0xcfcfeb, opacity: 0.82 }
+            Blob { x: 0.1, y: 0.06, rx: 0.78, ry: 0.64, color: 0xeff4fa, opacity: 0.78 }
+            Blob { x: 0.92, y: 0.94, rx: 0.74, ry: 0.68, color: 0xbbc8de, opacity: 0.72 }
+        ]
+    }
+    Preset {
+        label: "Linen"
+        base: 0xe0d7ca
+        blobs: [
+            Blob { x: 0.08, y: 0.92, rx: 0.86, ry: 0.74, color: 0xe3c4b8, opacity: 0.84 }
+            Blob { x: 0.94, y: 0.12, rx: 0.84, ry: 0.72, color: 0xeed0b2, opacity: 0.84 }
+            Blob { x: 0.1, y: 0.08, rx: 0.76, ry: 0.64, color: 0xf4ede2, opacity: 0.8 }
+            Blob { x: 0.92, y: 0.94, rx: 0.74, ry: 0.68, color: 0xccbba6, opacity: 0.72 }
+        ]
+    }
+] }
+
+/// The size, shape and settings a backdrop was drawn for.
+@derive(Copy, Eq)
+priv struct BackdropKey {
+    w: u32
+    h: u32
+    padding: u32
+    radius: f32
+    frame: model.Frame
+    skip_center: bool
+}
+
+/// `pixels` with a frame's backdrop around and behind it. `mixed` is what [[paint_shapes]] still has
+/// to draw before the corners are cut: shapes whose pixels there depend on both scenes.
+///
+/// This runs on every repaint while a frame is on, so it works in whole rows: opaque image rows
+/// and the padding around them are plain copies, and only the corner squares need coverage math.
+priv fn framed(
+    mut r: Renderer,
+    content: view image.Image,
+    doc: model.Document,
+    padding: u32,
+    radius: f32,
+    scene: Scene,
+    mixed: (u64, u64),
+    offset: model.Pt,
+) -> image.Image {
+    let w = content.w
+    let h = content.h
+    // Blur and pixelation can sample covered pixels when painting the outside of a rounded edge.
+    let samples_backdrop = radius > 0.0 && doc.shapes.view_of().any({ s => samples_neighbors(s) })
+    let skip_center = !samples_backdrop && is_opaque(content.pixels)
+    let key = BackdropKey { w: w + 2 * padding, h: h + 2 * padding, padding, radius, frame: doc.frame, skip_center }
+    let cached = if r.backdrop is .Some(b) { b.key == key } else { false }
+    if !cached {
+        let corner = std.num.min(std.num.min(radius.ceil().to_u32() + 1, w / 2), h / 2)
+        let hidden: Option<model.PixelRect> = if skip_center {
+            .Some(model.PixelRect {
+                x0: padding + corner
+                y0: padding + corner
+                x1: padding + w - corner
+                y1: padding + h - corner
+            })
+        } else {
+            .None
+        }
+        r.backdrop = .None
+        r.backdrop = .Some(Backdrop { key, image: backdrop(key.w, key.h, padding, radius, doc.frame, hidden) })
+    }
+    let .Some(behind) = std.mem.take(mut r.backdrop) else { return blank(key.w, key.h) }
+
+    let out = image.Image { w: key.w, h: key.h, pixels: behind.image.pixels.clone() }
+    lay(mut out, content, padding)
+    // Padding has zero image coverage. Paint the backdrop on its own too, since filtering the
+    // rectangular image can spread hidden corner colors past its edges.
+    let outside: Option<image.Image> = .None
+    if mixed.0 < mixed.1 {
+        paint_shapes(scene, mut r, mut out, doc, mixed.0, mixed.1, offset)
+        for i in mixed.0..mixed.1 {
+            if frame_content(doc.shapes[i]) { continue }
+            let target = std.mem.take(mut outside) ?? image.Image { w: key.w, h: key.h, pixels: behind.image.pixels.clone() }
+            paint_shapes(scene, mut r, mut target, doc, i, i + 1, offset)
+            outside = .Some(move target)
+        }
+    }
+    if outside is .Some(painted) {
+        copy_padding(mut out, painted, padding, w, h)
+        cut_corners(mut out, painted, padding, w, h, radius)
+    } else {
+        cut_corners(mut out, behind.image, padding, w, h, radius)
+    }
+    r.backdrop = .Some(move behind)
+    out
+}
+
+priv fn is_opaque(pixels: [u8]) -> bool {
+    let all: u32 = 0xffffffff
+    let at: u64 = 0
+    while at + 32 <= pixels.len() {
+        // Stop soon after the first clear pixel without testing every one.
+        let some = std.simd.u32x8.load(pixels, at)
+        for v in some.to_array() { all = all & v }
+        if all >> 24 != 255 { return false }
+        at += 32
+    }
+    while at + 4 <= pixels.len() {
+        if pixels[at + 3] != 255 { return false }
+        at += 4
+    }
+    true
+}
+
+/// Lays `content` over `out` at `padding` on both axes.
+priv fn lay(mut out: image.Image, content: view image.Image, padding: u32) {
+    let row = content.w.to_u64() * 4
+    let stride = out.w.to_u64() * 4
+    for y in 0..content.h.to_u64() {
+        let from = content.pixels.view_of()[y * row..(y + 1) * row]
+        let start = (y + padding.to_u64()) * stride + padding.to_u64() * 4
+        let to = out.pixels.slice_mut(start, start + row)
+        if is_opaque(from) {
+            std.slice.copy_bytes(mut to, from)
+        } else {
+            let at: u64 = 0
+            while at < row {
+                over(mut to, at, std.bytes.load_u32_le(from, at), 1.0)
+                at += 4
+            }
+        }
+    }
+}
+
+/// Copies everything outside the `w` x `h` image at `padding` from `painted`.
+priv fn copy_padding(mut out: image.Image, painted: view image.Image, padding: u32, w: u32, h: u32) {
+    if padding == 0 { return }
+    let stride = out.w.to_u64() * 4
+    let left = padding.to_u64() * 4
+    let right = left + w.to_u64() * 4
+    for y in 0..out.h {
+        let start = y.to_u64() * stride
+        let from = painted.pixels.view_of()[start..start + stride]
+        let to = out.pixels.slice_mut(start, start + stride)
+        if y >= padding && y < padding + h {
+            std.slice.copy_bytes(mut to[..left], from[..left])
+            std.slice.copy_bytes(mut to[right..], from[right..])
+        } else {
+            std.slice.copy_bytes(mut to, from)
+        }
+    }
+}
+
+/// Rounds the image's corners. Each edge pixel straddles two scenes; this mixes their
+/// premultiplied colors exactly once.
+priv fn cut_corners(mut out: image.Image, outside: view image.Image, padding: u32, w: u32, h: u32, radius: f32) {
+    let corner = radius.ceil().to_u32()
+    let rect = model.Rect { x: padding.to_f32(), y: padding.to_f32(), w: w.to_f32(), h: h.to_f32() }
+    let stride = out.w.to_u64()
+    let dst = out.pixels.view_of_mut()
+    let src = outside.pixels.view_of()
+    for (top, bottom) in corner_spans(corner, h) {
+        for y in top..bottom {
+            for (left, right) in corner_spans(corner, w) {
+                for x in left..right {
+                    let ox = x + padding
+                    let oy = y + padding
+                    let coverage = rounded_coverage(rect, radius, ox.to_f32() + 0.5, oy.to_f32() + 0.5)
+                    if coverage == 1.0 { continue }
+                    let at = (oy.to_u64() * stride + ox.to_u64()) * 4
+                    let ink = std.bytes.load_u32_le(dst, at)
+                    let under = std.bytes.load_u32_le(src, at)
+                    std.bytes.store_u32_le_slice(mut dst, at, mixed_edge(ink, under, coverage))
+                }
+            }
+        }
+    }
+}
+
+/// The first and last `corner` of `n` pixels, meeting in the middle.
+priv fn corner_spans(corner: u32, n: u32) -> [(u32, u32); 2] {
+    let last = if corner < n { n - corner } else { 0 }
+    [(0, std.num.min(corner, n / 2)), (std.num.max(last, n / 2), n)]
+}
+
+priv fn mixed_edge(ink: u32, under: u32, coverage: f32) -> u32 {
+    let a = (ink >> 24).to_f32() * coverage
+    let b = (under >> 24).to_f32() * (1.0 - coverage)
+    let alpha = a + b
+    if alpha == 0.0 { return 0 }
+    rgba(
+        nearest((a * (ink & 255).to_f32() + b * (under & 255).to_f32()) / alpha),
+        nearest((a * ((ink >> 8) & 255).to_f32() + b * ((under >> 8) & 255).to_f32()) / alpha),
+        nearest((a * ((ink >> 16) & 255).to_f32() + b * ((under >> 16) & 255).to_f32()) / alpha),
+        nearest(alpha),
+    )
+}
+
+/// Coverage of a rounded rect at a pixel center, antialiased over one pixel at the corners.
+priv fn rounded_coverage(r: model.Rect, radius: f32, x: f32, y: f32) -> f32 {
+    if r.contains(model.pt(x, y), 0.0) { corner_coverage(r, radius, x, y) } else { 0.0 }
+}
+
+/// How much of pixel `i` lies between two coordinates.
+priv fn overlap(i: u32, from: f32, to: f32) -> f32 { (to.min(i.to_f32() + 1.0) - from.max(i.to_f32())).max(0.0) }
+
+/// [[rounded_coverage]] of a point that is known to be in the rect.
+priv fn corner_coverage(r: model.Rect, radius: f32, x: f32, y: f32) -> f32 {
+    let left = r.x + radius
+    let right = r.right() - radius
+    let top = r.y + radius
+    let bottom = r.bottom() - radius
+    if radius == 0.0 || x >= left && x <= right || y >= top && y <= bottom { return 1.0 }
+    let distance = (x - x.max(left).min(right)).hypot(y - y.max(top).min(bottom))
+    (radius - distance + 0.5).max(0.0).min(1.0)
+}
+
+/// How many output pixels each pixel of the drawn backdrop covers. The contact shadow is sampled
+/// at about one pixel per 32 pixels of padding.
+pub fn backdrop_step(padding: u32) -> u32 { std.num.clamp(padding / 32, 1, 4) }
+
+@derive(Copy, Eq, Show)
+pub struct Shadow {
+    pub blur: f32
+    pub offset: f32
+    pub opacity: f32
+}
+
+/// Ambient lift, then a tight contact shadow (edit.here's two layers), at `scale` texture pixels
+/// per output pixel. They round on the finished backdrop's grid first, so a drag looks the same.
+pub fn shadow_layers(padding: u32, scale: f32) -> [Shadow; 2] {
+    let step = backdrop_step(padding).to_f32()
+    let p = padding.to_f32() / step
+    let unit = step * scale
+    [
+        Shadow { blur: (p * 0.6).round().max(1.0) * unit, offset: (p * 0.2).round() * unit, opacity: 0.3 }
+        Shadow { blur: (p * 0.08).round().max(1.0) * unit, offset: (p * 0.03).round().max(1.0) * unit, opacity: 0.2 }
+    ]
+}
+
+/// The backdrop is smooth (soft gradients and blurred shadows), so it is drawn at up to a
+/// quarter of the output size and scaled up. Every padding, radius or background change in the
+/// frame tray rebuilds it, so full size would be slow on a large capture. `hidden` may be left
+/// blank: the image covers it.
+priv fn backdrop(w: u32, h: u32, padding: u32, radius: f32, frame: model.Frame, hidden: Option<model.PixelRect>) -> image.Image {
+    let step = backdrop_step(padding)
+    let content = model.Size { w: (w - 2 * padding).to_f32(), h: (h - 2 * padding).to_f32() }
+    if step == 1 { return backdrop_at(w, h, content, padding, radius, 1.0, frame, hidden) }
+    let k = step.to_f32()
+    // One low-resolution pixel of margin, since bilinear samples reach one pixel inward.
+    let low: Option<model.PixelRect> = if hidden is .Some(a) {
+        .Some(model.PixelRect {
+            x0: a.x0 / step + 1
+            y0: a.y0 / step + 1
+            x1: std.num.max(a.x1 / step, 1) - 1
+            y1: std.num.max(a.y1 / step, 1) - 1
+        })
+    } else {
+        .None
+    }
+    let small = model.Size { w: content.w / k, h: content.h / k }
+    upscale(backdrop_at(share(w, step), share(h, step), small, padding, radius, 1.0 / k, frame, low), w, h, k, hidden)
+}
+
+/// Two source positions as byte offsets, and the weight of the second from 0 to 256.
+@derive(Copy)
+priv struct Sample {
+    a: u64
+    b: u64
+    t: u32
+}
+
+priv fn samples(n: u32, len: u32, k: f32, stride: u64) -> Vec<Sample> {
+    [
+        {
+            let s = ((i.to_f32() + 0.5) / k - 0.5).max(0.0).min((len - 1).to_f32())
+            let a = s.floor().to_u64()
+            Sample {
+                a: a * stride
+                b: std.num.min(a + 1, len.to_u64() - 1) * stride
+                t: ((s - a.to_f32()) * 256.0).round().to_u32()
+            }
+        }
+        for i in 0..n
+    ]
+}
+
+/// Bilinear upscale of `low` to `w` x `h`, `k` output pixels per input pixel. Weights are 8-bit
+/// fixed point: this touches every output pixel each time a frame setting changes.
+priv fn upscale(low: view image.Image, w: u32, h: u32, k: f32, hidden: Option<model.PixelRect>) -> image.Image {
+    let columns = samples(w, low.w, k, 4)
+    let rows = samples(h, low.h, k, low.w.to_u64() * 4)
+    let out = blank(w, h)
+    let area = hidden ?? model.PixelRect { x0: 0, y0: 0, x1: 0, y1: 0 }
+    let stride = low.w.to_u64() * 4
+    let row = w.to_u64() * 4
+    for y in 0..h {
+        let s = rows[y.to_u64()]
+        let top = low.pixels.view_of()[s.a..s.a + stride]
+        let bottom = low.pixels.view_of()[s.b..s.b + stride]
+        let dst = out.pixels.slice_mut(y.to_u64() * row, (y.to_u64() + 1) * row)
+        if y >= area.y0 && y < area.y1 {
+            upscale_span(top, bottom, mut dst, columns, 0, area.x0, s.t)
+            upscale_span(top, bottom, mut dst, columns, area.x1, w, s.t)
+        } else {
+            upscale_span(top, bottom, mut dst, columns, 0, w, s.t)
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn upscale_span(top: [u8], bottom: [u8], mut dst: [u8], columns: [Sample], from: u32, to: u32, ty: u32) {
+    let down = std.simd.u32x4.splat(ty)
+    let up = std.simd.u32x4.splat(256 - ty)
+    let half = std.simd.u32x4.splat(1 << 15)
+    for x in from.to_u64()..to.to_u64() {
+        let s = columns[x]
+        let right = std.simd.u32x4.splat(s.t)
+        let left = std.simd.u32x4.splat(256 - s.t)
+        let upper = lanes(std.bytes.load_u32_le(top, s.a)) * left + lanes(std.bytes.load_u32_le(top, s.b)) * right
+        let lower = lanes(std.bytes.load_u32_le(bottom, s.a)) * left + lanes(std.bytes.load_u32_le(bottom, s.b)) * right
+        let c = ((upper * up + lower * down + half) >> std.simd.u32x4.splat(16)).to_array()
+        std.bytes.store_u32_le_slice(mut dst, x * 4, c[0] | (c[1] << 8) | (c[2] << 16) | (c[3] << 24))
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn lanes(p: u32) -> simd<u32, 4> {
+    (std.simd.u32x4.splat(p) >> std.simd.u32x4.from_array([0, 8, 16, 24])) & std.simd.u32x4.splat(255)
+}
+
+/// A small separate backdrop for dragging the frame's sliders, for an output of `w` x `h`. The
+/// host scales it up. `None` for a size without pixels.
+pub fn preview_backdrop(w: u32, h: u32, frame: model.Frame) -> Option<image.Image> {
+    if w == 0 || h == 0 || !is_sane(frame) { return .None }
+    let scale = (160.0 / std.num.max(w, h).to_f32()).min(1.0)
+    let padding = frame.padding.round()
+    let radius = frame.radius.min(std.num.min(w, h).to_f32() * 0.5 - padding)
+    let across = (w.to_f32() * scale).ceil().to_u32()
+    let down = (h.to_f32() * scale).ceil().to_u32()
+    // The host stretches it over the output, so the content keeps its distance to every side.
+    let content = model.Size { w: across.to_f32() - 2.0 * padding * scale, h: down.to_f32() - 2.0 * padding * scale }
+    .Some(backdrop_at(across, down, content, padding.to_u32(), radius, scale, frame, .None))
+}
+
+priv fn is_sane(frame: model.Frame) -> bool {
+    frame.padding >= 0.0 && frame.padding <= 65536.0 && frame.radius >= 0.0 && frame.radius <= 65536.0
+}
+
+/// `content` is the size of the image on this backdrop, not always in whole pixels.
+priv fn backdrop_at(w: u32, h: u32, content: model.Size, padding: u32, radius: f32, scale: f32, frame: model.Frame, hidden: Option<model.PixelRect>) -> image.Image {
+    let out = blank(w, h)
+    let area = hidden ?? model.PixelRect { x0: 0, y0: 0, x1: 0, y1: 0 }
+    match frame.background {
+        .None => {}
+        .Solid { color } => {
+            for y in 0..h { fill_span(mut out, y, 0, w, opaque(color)) }
+        }
+        .Gradient { from, to, angle } => gradient(mut out, model.rgb(from), model.rgb(to), angle, area)
+        .Preset { index } => {
+            let all = presets()
+            mesh(mut out, all[std.num.min(index, all.len() - 1)], area)
+        }
+    }
+    if !frame.shadow || padding == 0 { return out }
+    let p = padding.to_f32() * scale
+    let round = radius * scale
+    let rect = model.Rect { x: p, y: p, w: content.w, h: content.h }
+    for layer in shadow_layers(padding, scale) {
+        let mask: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64(), 0)
+        let shifted = rect.offset(model.pt(0.0, layer.offset))
+        let columns = [overlap(x, shifted.x, shifted.right()) for x in 0..w]
+        let at: u64 = 0
+        for y in 0..h {
+            let row = overlap(y, shifted.y, shifted.bottom())
+            for x in 0..w {
+                let share = columns[x.to_u64()] * row
+                if share > 0.0 { mask[at] = (share * corner_coverage(shifted, round, x.to_f32() + 0.5, y.to_f32() + 0.5) * 255.0).to_u8() }
+                at += 1
+            }
+        }
+        // CSS blur radii are about two standard deviations.
+        fast_blur(mut mask, w.to_u64(), h.to_u64(), 1, layer.blur / 2.0)
+        let dst = out.pixels.view_of_mut()
+        for i in 0..mask.len() {
+            let alpha = mask[i].to_f32() / 255.0 * layer.opacity
+            if alpha > 0.0 { over(mut dst, i * 4, 0xff000000, alpha) }
+        }
+    }
+    out
+}
+
+priv fn gradient(mut out: image.Image, from: model.Rgb, to: model.Rgb, angle: u16, hidden: model.PixelRect) {
+    let turn = angle.to_f32() * (std.f32.PI / 180.0)
+    let dx = turn.sin()
+    let dy = turn.cos()
+    let w = (out.w - 1).to_f32()
+    let h = (out.h - 1).to_f32()
+    let span = (w * dx.abs() + h * dy.abs()).max(std.f32.EPSILON)
+    let start = [from.r.to_f32(), from.g.to_f32(), from.b.to_f32()]
+    let end = [to.r.to_f32(), to.g.to_f32(), to.b.to_f32()]
+    let stride = out.w.to_u64()
+    let dst = out.pixels.view_of_mut()
+    for y in 0..out.h {
+        let covered = y >= hidden.y0 && y < hidden.y1
+        for x in 0..out.w {
+            if covered && x >= hidden.x0 && x < hidden.x1 { continue }
+            let t = 0.5 + ((x.to_f32() - w / 2.0) * dx - (y.to_f32() - h / 2.0) * dy) / span
+            let ink = rgba(
+                nearest(start[0] * (1.0 - t) + end[0] * t),
+                nearest(start[1] * (1.0 - t) + end[1] * t),
+                nearest(start[2] * (1.0 - t) + end[2] * t),
+                255,
+            )
+            std.bytes.store_u32_le_slice(mut dst, (y.to_u64() * stride + x.to_u64()) * 4, ink)
+        }
+    }
+}
+
+priv fn mesh(mut out: image.Image, preset: Preset, hidden: model.PixelRect) {
+    let base = model.rgb(preset.base)
+    let fw = out.w.to_f32()
+    let fh = out.h.to_f32()
+    let stride = out.w.to_u64()
+    let dst = out.pixels.view_of_mut()
+    for y in 0..out.h {
+        let covered = y >= hidden.y0 && y < hidden.y1
+        let py = y.to_f32() + 0.5
+        for x in 0..out.w {
+            if covered && x >= hidden.x0 && x < hidden.x1 { continue }
+            let px = x.to_f32() + 0.5
+            let c = base
+            for b in preset.blobs {
+                let t = ((px - b.x * fw) / (b.rx * fw)).hypot((py - b.y * fh) / (b.ry * fh))
+                if t < 1.0 {
+                    // One minus smoothstep, edit.here's blob falloff.
+                    let alpha = (1.0 - t * t * (3.0 - 2.0 * t)) * b.opacity
+                    let ink = model.rgb(b.color)
+                    c = model.Rgb { r: blend(c.r, ink.r, alpha), g: blend(c.g, ink.g, alpha), b: blend(c.b, ink.b, alpha) }
+                }
+            }
+            std.bytes.store_u32_le_slice(mut dst, (y.to_u64() * stride + x.to_u64()) * 4, opaque(c))
+        }
+    }
+}
+
+@inline
+priv fn blend(under: u8, ink: u8, alpha: f32) -> u8 { nearest(under.to_f32() * (1.0 - alpha) + ink.to_f32() * alpha) }

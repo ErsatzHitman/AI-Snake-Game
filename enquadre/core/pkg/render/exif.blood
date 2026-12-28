@@ -1,0 +1,68 @@
+/// How a photo was held, which cameras write down instead of turning its pixels.
+namespace render
+
+/// `out` upright, going by the Exif notes in the `file` it was read from.
+priv fn upright(file: [u8], move out: image.Image) -> image.Image {
+    let (turns, flip): (u8, bool) = match exif_orientation(file) {
+        2 => (0, true)
+        3 => (2, false)
+        4 => (2, true)
+        5 => (3, true)
+        6 => (1, false)
+        7 => (1, true)
+        8 => (3, false)
+        _ => return out
+    }
+    oriented(out.w, out.h, out.pixels, turns, flip)
+}
+
+/// The orientation from 1 to 8 in a JPEG, PNG or WebP file, or 0 without one.
+priv fn exif_orientation(file: [u8]) -> u32 {
+    if file.starts_with(b"\xff\xd8") {
+        let at: u64 = 2
+        while jpeg_segment(file, mut at) is .Some((code, from, end)) {
+            if code == 0xda { break }
+            let body = file[from..end]
+            if code == 0xe1 && body.starts_with(b"Exif\x00\x00") { return tiff_orientation(body[6..]) }
+        }
+    } else if file.starts_with(b"\x89PNG") {
+        let at: u64 = 8
+        while at + 12 <= file.len() {
+            let end = at + 8 + word(file, at).to_u64()
+            if end > file.len() { return 0 }
+            if std.bytes.eq(file[at + 4..at + 8], b"eXIf") { return tiff_orientation(file[at + 8..end]) }
+            at = end + 4
+        }
+    } else if is_webp(file) {
+        let at: u64 = 12
+        while at + 8 <= file.len() {
+            let len = std.bytes.load_u32_le(file, at + 4).to_u64()
+            let end = at + 8 + len
+            if end > file.len() { return 0 }
+            if std.bytes.eq(file[at..at + 4], b"EXIF") {
+                let body = file[at + 8..end]
+                return tiff_orientation(if body.starts_with(b"Exif\x00\x00") { body[6..] } else { body })
+            }
+            at = end + (len & 1)
+        }
+    }
+    0
+}
+
+/// The orientation in the first list of a TIFF structure, which either byte order may have.
+priv fn tiff_orientation(data: [u8]) -> u32 {
+    if data.len() < 8 { return 0 }
+    let little = data.starts_with(b"II")
+    if !little && !data.starts_with(b"MM") { return 0 }
+    let list = (if little { std.bytes.load_u32_le(data, 4) } else { word(data, 4) }).to_u64()
+    for i in 0..tiff_short(data, little, list).to_u64() {
+        let entry = list + 2 + i * 12
+        if tiff_short(data, little, entry) == 0x0112 && tiff_short(data, little, entry + 2) == 3 { return tiff_short(data, little, entry + 8) }
+    }
+    0
+}
+
+priv fn tiff_short(data: [u8], little: bool, at: u64) -> u32 {
+    let v = half(data, at)
+    if little { (v >> 8) | ((v & 255) << 8) } else { v }
+}

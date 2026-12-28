@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>@APP_ID@</id>
+  <name>Enquadre</name>
+  <summary>Capture, annotate, and copy screenshots</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <developer id="@APP_ID@">
+    <name>Enquadre port contributors</name>
+  </developer>
+  <description>
+    <p>
+      Enquadre is an offline screenshot tool that lives in the tray. Press a key, drag across a
+      region or click a window, then copy it, save it, or open it in the editor to add arrows,
+      text, redaction, numbered steps and a background frame.
+    </p>
+    <p>This build is a port of Enquadre by Microck to Blood and Rune.</p>
+  </description>
+  <launchable type="desktop-id">@APP_ID@.desktop</launchable>
+  <url type="homepage">@WEBSITE_URL@</url>
+  <url type="bugtracker">@REPOSITORY_URL@/issues</url>
+  <url type="vcs-browser">@REPOSITORY_URL@</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-28"/>
+  </releases>
+</component>

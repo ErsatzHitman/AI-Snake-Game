@@ -1,0 +1,78 @@
+/// The capture screen: a frozen screenshot under a selection, its guides, magnifier, size badge and
+/// action bar. One [[Session]] runs it on every platform; the app shows the frame it draws, passes
+/// it input and acts on the [[Reply]].
+///
+/// This file: whole-pixel geometry. `selector.blood`: what the pointer and keys do. `keys.blood`:
+/// which keys those are. `chrome.blood`: the action bar's layout. `sprite.blood`: its pieces as
+/// pixels, with the labels of `outline.blood`. `frame.blood`: the picture. `session.blood`: all of
+/// it together, over one or more outputs. `targets.blood`, `outputs.blood`, `countdown.blood` and
+/// `files.blood`: what happens before and after.
+namespace capture
+
+/// A pixel of the captured image, from its top-left corner.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct Point {
+    pub x: i32
+    pub y: i32
+}
+
+pub fn at(x: i32, y: i32) -> Point { Point { x, y } }
+
+/// Pixels from `left` and `top` up to, but not including, `right` and `bottom`.
+@derive(Copy, Eq, Hash, Show, std.Default, std.Json)
+pub struct Rect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+pub fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect { Rect { left, top, right, bottom } }
+
+/// The width of a rect whose sides are within the screen's limits (see [[MAX_SIDE]]).
+pub fn Rect.width(r: Rect) -> i32 { r.right - r.left }
+
+pub fn Rect.height(r: Rect) -> i32 { r.bottom - r.top }
+
+pub fn Rect.is_empty(r: Rect) -> bool { r.left >= r.right || r.top >= r.bottom }
+
+/// The top and left edges count, the bottom and right ones don't.
+pub fn Rect.contains(r: Rect, p: Point) -> bool { p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom }
+
+/// What both rects cover, which may be empty.
+pub fn Rect.clip(r: Rect, to: Rect) -> Rect {
+    rect(
+        std.num.max(r.left, to.left),
+        std.num.max(r.top, to.top),
+        std.num.min(r.right, to.right),
+        std.num.min(r.bottom, to.bottom),
+    )
+}
+
+/// The smallest rect that covers both.
+pub fn Rect.union(r: Rect, o: Rect) -> Rect {
+    rect(
+        std.num.min(r.left, o.left),
+        std.num.min(r.top, o.top),
+        std.num.max(r.right, o.right),
+        std.num.max(r.bottom, o.bottom),
+    )
+}
+
+pub fn Rect.offset(r: Rect, x: i32, y: i32) -> Rect { rect(r.left + x, r.top + y, r.right + x, r.bottom + y) }
+
+/// Whether the region is real and inside a `width` x `height` image. A remembered region may not
+/// be: the output's mode can change between captures.
+pub fn Rect.fits(r: Rect, width: i32, height: i32) -> bool {
+    !r.is_empty() && r.left >= 0 && r.top >= 0 && r.right <= width && r.bottom <= height
+}
+
+/// The longest side of a captured image. It keeps every sum of coordinates far from overflow.
+pub const MAX_SIDE: i32 = 65535
+/// The most pixels of a captured image: 1 GiB of RGBA.
+pub const MAX_PIXELS: u64 = 268_435_456
+
+pub fn is_image_size(width: i32, height: i32) -> bool {
+    width > 0 && height > 0 && width <= MAX_SIDE && height <= MAX_SIDE &&
+        width.to_u64() * height.to_u64() <= MAX_PIXELS
+}

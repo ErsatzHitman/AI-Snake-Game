@@ -1,0 +1,307 @@
+namespace capture
+
+priv fn pattern(width: i32, height: i32) -> Vec<u8> {
+    [(i * 13 % 251).to_u8() for i in 0..(width * height * 4).to_u64()]
+}
+
+priv fn dimmed(v: u8, dim: u32) -> u8 { (v.to_u32() * dim / 255).to_u8() }
+
+test "background copy preserves pixels and dirty bounds" {
+    let (width, height): (i32, i32) = (19, 11)
+    let original = pattern(width, height)
+    for i in 0..original.len() / 4 { original[i * 4 + 3] = 255 }
+    let full = rect(0, 0, width, height)
+    for dim in [DIM, DIM_LIGHT] {
+        for (area, clear) in [
+            (full, full),
+            (full, rect(0, 3, width, 8)),
+            (full, rect(2, 1, 15, 8)),
+            (full, rect(0, 0, 0, 0)),
+            (rect(0, 2, width, 9), rect(0, 4, width, 7)),
+            (rect(3, 2, 12, 8), rect(3, 2, 12, 8)),
+            (rect(3, 2, 12, 8), rect(5, 3, 9, 6)),
+            (rect(3, 2, 12, 8), rect(-5, -3, 9, 60)),
+            (rect(3, 2, 12, 8), rect(0, 0, 0, 0)),
+        ] {
+            let out = Vec.filled<u8>(original.len(), 253)
+            paint_background(original, mut out, width, area, clear, dim)
+            for y in 0..height {
+                for x in 0..width {
+                    for c in 0i32..4 {
+                        let i = ((y * width + x) * 4 + c).to_u64()
+                        let want: u8 = if !area.contains(at(x, y)) {
+                            253
+                        } else if c == 3 || clear.contains(at(x, y)) {
+                            original[i]
+                        } else {
+                            dimmed(original[i], dim)
+                        }
+                        assert out[i] == want
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "dimming matches each channel including the last pixel" {
+    for dim in [0u32, DIM, DIM_LIGHT, 255u32] {
+        let pixels: Vec<u8> = []
+        for v in 0u32..256 {
+            for c in [v, 255 - v, 0u32, 255u32] { pixels.push(c.to_u8()) }
+        }
+        for c in [17u8, 51u8, 128u8, 255u8] { pixels.push(c) }
+        let out = Vec.filled<u8>(pixels.len(), 7)
+        dim_row(pixels, mut out, dim)
+        for i in 0..out.len() { assert out[i] == if i % 4 == 3 { 255 } else { dimmed(pixels[i], dim) } }
+    }
+    assert [dimmed(v, DIM) for v in [255u8, 128u8, 30u8, 20u8, 10u8]] == [166, 83, 19, 13, 6]
+}
+
+test "blending clips and covers like source-over" {
+    let sprite = Sprite { width: 3, height: 1, inset: 1, rgba: [10, 20, 30, 40, 200, 100, 50, 255, 0, 0, 0, 0] }
+    let place = sprite.rect_at(at(1, 0))
+    assert place == rect(0, -1, 3, 0)
+    for v in [0u8, 1u8, 77u8, 254u8, 255u8] {
+        let out = Vec.filled<u8>(16, v)
+        blend(mut out, 4, rect(0, 0, 4, 1), rect(-1, 0, 2, 1), sprite)
+        assert [out[i] for i in 0..5u64] == [200, 100, 50, 255, v]
+        let out = Vec.filled<u8>(16, v)
+        blend(mut out, 4, rect(0, 0, 4, 1), rect(2, 0, 5, 1), sprite)
+        let under = v.to_u32() * 215 / 255
+        assert [out[i] for i in 7..12u64] == [v, (10 + under).to_u8(), (20 + under).to_u8(), (30 + under).to_u8(), 255]
+    }
+}
+
+priv fn output(width: i32, height: i32, monitors: [Monitor]) -> Output {
+    let full = rect(0, 0, width, height)
+    Output.new(pattern(width, height), width, height, monitors, [rect(30, 40, 130, 120), full], .Some(rect(5, 5, 60, 60)), DIM)
+}
+
+priv fn one(width: i32, height: i32, scale: f32) -> Vec<Monitor> {
+    let full = rect(0, 0, width, height)
+    [Monitor { area: full, work: full, scale }]
+}
+
+priv fn selecting(o: Output, toggles: Toggles) -> Selector {
+    Selector.new(o.width, o.height, o.targets.clone(), o.last, 3, toggles)
+}
+
+priv fn rgba_at(out: [u8], width: i32, x: i32, y: i32) -> u32 {
+    std.bytes.load_u32_le(out, (y * width + x).to_u64() * 4)
+}
+
+test "the frame shows the screenshot as is inside the highlight and dimmed outside" {
+    let o = output(400, 300, one(400, 300, 1.0))
+    let s = selecting(o, Toggles { snap: true, loupe: false, guides: false })
+    let out = Vec.filled<u8>(o.image.len(), 1)
+    s.pointer_move(at(60, 80), .None)
+    assert o.render(s, true, .Labeled, mut out, true) == [rect(0, 0, 400, 300)]
+    assert rgba_at(out, 400, 30, 40) == std.bytes.load_u32_le(o.image, byte_at(o, 30, 40))
+    assert rgba_at(out, 400, 129, 119) == std.bytes.load_u32_le(o.image, byte_at(o, 129, 119))
+    for (x, y) in [(29i32, 40i32), (30i32, 39i32), (130i32, 119i32), (129i32, 120i32), (29i32, 39i32), (130i32, 120i32)] {
+        assert rgba_at(out, 400, x, y) == ACCENT
+    }
+    let i = byte_at(o, 300, 200)
+    assert out[i] == dimmed(o.image[i], DIM) && out[i + 3] == 255
+    // The size sits above the corner: 24 px, a gap of 6 and the outline.
+    assert o.painted.badge == .Some(rect(30, 9, 30 + badge(1.0, "100 × 80").width, 33))
+}
+
+test "the badge goes inside at the top and stays on the screen" {
+    let o = output(400, 300, one(400, 300, 1.0))
+    let s = selecting(o, Toggles.default())
+    let out = Vec.filled<u8>(o.image.len(), 1)
+    s.pointer_down(at(380, 10), .None)
+    s.pointer_move(at(400, 200), .None)
+    o.render(s, true, .Labeled, mut out, true)
+    let width = badge(1.0, "20 × 190").width
+    assert o.painted.badge == .Some(rect(400 - width, 16, 400, 40))
+}
+
+test "guides run through the pointer" {
+    let o = output(400, 300, one(400, 300, 1.0))
+    let s = selecting(o, Toggles { snap: false, loupe: false, guides: true })
+    let out = Vec.filled<u8>(o.image.len(), 1)
+    o.render(s, true, .Labeled, mut out, true)
+    s.pointer_move(at(50, 60), .None)
+    assert o.render(s, true, .Labeled, mut out, false) == [rect(0, 60, 400, 61), rect(50, 0, 51, 300)]
+    s.pointer_move(at(50, 70), .None)
+    // Only the row moved.
+    assert o.render(s, true, .Labeled, mut out, false) == [rect(0, 60, 400, 61), rect(0, 70, 400, 71)]
+    assert rgba_at(out, 400, 7, 70) == ACCENT && rgba_at(out, 400, 7, 60) != ACCENT
+    assert o.render(s, true, .Labeled, mut out, false).len() == 0
+}
+
+test "the magnifier shows the pixels around the pointer and flips near the edges" {
+    let o = output(400, 400, one(400, 400, 1.0))
+    let s = selecting(o, Toggles { snap: false, loupe: true, guides: false })
+    let out = Vec.filled<u8>(o.image.len(), 1)
+    s.pointer_move(at(100, 100), .None)
+    o.render(s, true, .Labeled, mut out, true)
+    // 8 px cells from 20 px right and below: this one is 3 left and 2 above the center.
+    let (x, y): (i32, i32) = (120 + 4 * 8 + 4, 120 + 5 * 8 + 4)
+    assert rgba_at(out, 400, x, y) == std.bytes.load_u32_le(o.image, byte_at(o, 97, 98))
+    assert rgba_at(out, 400, 120, 120) == ACCENT && rgba_at(out, 400, 121, 121) == LOUPE_LINE
+    let marker = rgba_at(out, 400, 120 + 56, 120 + 56)
+    assert marker == if marker_on(o.color_at(at(100, 100))).r == 0 { BLACK } else { 0xFFFF_FFFF }
+    s.pointer_move(at(390, 395), .None)
+    o.render(s, true, .Labeled, mut out, false)
+    let .Some(l) = o.painted.loupe else { assert false; return }
+    assert (l.x, l.y) == (390 - 20 - 120, 395 - 20 - 120 - 48)
+    // Outside the screenshot is black.
+    assert rgba_at(out, 400, l.x + 14 * 8 + 2, l.y + 14 * 8 + 2) == BLACK
+}
+
+test "the magnifier stays on the last pixel when a drag passes the edge" {
+    let o = output(400, 400, one(400, 400, 1.0))
+    let s = selecting(o, Toggles { snap: false, loupe: true, guides: false })
+    let out = Vec.filled<u8>(o.image.len(), 1)
+    s.pointer_move(at(400, 400), .None)
+    o.render(s, true, .Labeled, mut out, true)
+    let .Some(l) = o.painted.loupe else { assert false; return }
+    assert rgba_at(out, 400, l.x + 60, l.y + 60) == std.bytes.load_u32_le(o.image, byte_at(o, 399, 399))
+}
+
+test "each piece has the scale of its display" {
+    let monitors = [
+        Monitor { area: rect(0, 0, 300, 400), work: rect(0, 0, 300, 360), scale: 1.0 },
+        Monitor { area: rect(300, 0, 900, 400), work: rect(300, 0, 900, 400), scale: 2.0 },
+    ]
+    let o = output(900, 400, monitors)
+    assert o.monitor_at(at(299, 0)).scale == 1.0 && o.monitor_at(at(300, 0)).scale == 2.0
+    assert o.monitor_at(at(5000, -80)).scale == 2.0 && o.monitor_at(at(-5000, 0)).scale == 1.0
+    // The exclusive corner is on the next display; the selection still ends on the first.
+    let bar = o.bar_layout(rect(10, 10, 300, 350), .IconOnly)
+    assert bar.frame == rect(180, 302, 300, 342)
+    let bar = o.bar_layout(rect(10, 10, 301, 100), .IconOnly)
+    assert bar.frame == rect(300, 116, 540, 196)
+}
+
+/// Two displays of 480 by 600 side by side, the second `down` lower.
+priv fn beside(down: i32, scale: f32) -> Output {
+    let monitors: Vec<Monitor> = []
+    for area in [rect(0, 0, 480, 600), rect(480, down, 960, 600 + down)] { monitors.push(Monitor { area, work: area, scale }) }
+    output(960, 600 + down, monitors)
+}
+
+test "the badge and the magnifier stay on their display" {
+    let o = beside(31, 1.0)
+    let s = selecting(o, Toggles { snap: false, loupe: true, guides: false })
+    let out = Vec.filled<u8>(o.image.len(), 1)
+    s.pointer_down(at(480, 31), .None)
+    s.pointer_move(at(540, 91), .None)
+    o.render(s, true, .Labeled, mut out, true)
+    let .Some(badge) = o.painted.badge else { assert false; return }
+    assert (badge.left, badge.top) == (480, 37)
+    for scale in [1.0f32, 1.05, 1.3] {
+        let o = beside(0, scale)
+        let out = Vec.filled<u8>(o.image.len(), 1)
+        for x in [300i32, 339, 340, 479] {
+            let s = selecting(o, Toggles { snap: false, loupe: true, guides: false })
+            s.pointer_move(at(x, 599), .None)
+            o.render(s, true, .Labeled, mut out, true)
+            let .Some(l) = o.painted.loupe else { assert false; return }
+            let place = rect(l.x, l.y, l.x + 15 * l.cell, l.y + 15 * l.cell).union(l.label)
+            assert place.right <= 480 && place.bottom <= 600 && !place.contains(at(x, 599))
+        }
+    }
+}
+
+test "bad displays fall back to the whole image" {
+    let huge = rect(-2147483648, -2147483648, 2147483647, 2147483647)
+    let o = output(50, 40, [Monitor { area: rect(90, 90, 95, 95), work: huge, scale: 1.0 }])
+    assert o.monitors == one(50, 40, 1.0)
+    let o = output(50, 40, [Monitor { area: huge, work: rect(9, 9, 2, 2), scale: 0.0 / 0.0 }])
+    assert o.monitors == one(50, 40, 1.0)
+}
+
+test "the prompt shows at the top of the pointer's display" {
+    let o = output(600, 300, one(600, 300, 1.0))
+    let s = selecting(o, Toggles.default())
+    let out = Vec.filled<u8>(o.image.len(), 1)
+    let blank = Vec.filled<u8>(o.image.len(), 1)
+    o.render(s, true, .Labeled, mut out, true)
+    o.render(s, true, .Labeled, mut blank, true)
+    o.show_prompt(at(10, 10))
+    let place = rect(208, 24, 392, 58)
+    assert o.render(s, true, .Labeled, mut out, false) == [place]
+    assert out != blank
+    o.hide_prompt()
+    assert o.render(s, true, .Labeled, mut out, false) == [place]
+    assert out == blank
+}
+
+test "a bar button change redraws only the bar" {
+    let o = output(500, 400, one(500, 400, 1.0))
+    let s = selecting(o, defaults())
+    let out = Vec.filled<u8>(o.image.len(), 1)
+    s.key(.Repeat, Mods.default())
+    o.render(s, true, .Labeled, mut out, true)
+    s.key(.Tab, Mods.default())
+    let bar = o.bar_layout(s.rect(), .Labeled).frame
+    let shadowed = rect(bar.left - 12, bar.top - 12, bar.right + 12, bar.bottom + 12)
+    assert o.render(s, true, .Labeled, mut out, false) == [shadowed.clip(rect(0, 0, 500, 400))]
+}
+
+test "moving a corner leaves the inside of the selection alone" {
+    let o = output(500, 400, one(500, 400, 1.0))
+    let s = selecting(o, Toggles.default())
+    let out = Vec.filled<u8>(o.image.len(), 1)
+    s.pointer_down(at(20, 100), .None)
+    s.pointer_move(at(300, 300), .None)
+    o.render(s, true, .Labeled, mut out, true)
+    s.pointer_move(at(303, 302), .None)
+    for r in o.render(s, true, .Labeled, mut out, false) { assert r.clip(rect(20, 100, 300, 300)).is_empty() }
+}
+
+// Whatever happened, a frame drawn over the last one is the same as one drawn from nothing, and only
+// the rects it names changed.
+test "drawing over the last frame gives the whole frame" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (w, h) = (r.range_i32(40, 420), r.range_i32(40, 420))
+    let split = w / 2
+    let monitors: Vec<Monitor> = if seed % 3 == 0 {
+        [
+            Monitor { area: rect(0, 0, split, h), work: rect(0, 0, split, h - 20), scale: 1.0 },
+            Monitor { area: rect(split, 0, w, h), work: rect(split, 10, w, h), scale: 1.5 },
+        ]
+    } else {
+        one(w, h, [1.0f32, 1.25f32, 2.0f32][seed % 3])
+    }
+    let o = output(w, h, monitors)
+    let again = output(w, h, monitors)
+    let s = selecting(o, Toggles { snap: true, loupe: seed % 2 == 0, guides: seed % 4 < 2 })
+    let out = Vec.filled<u8>(o.image.len(), 9)
+    let whole = Vec.filled<u8>(o.image.len(), 8)
+    o.render(s, true, .Labeled, mut out, true)
+    for _ in 0..40 {
+        let p = at(r.range_i32(-10, w + 10), r.range_i32(-10, h + 10))
+        // Mostly small steps, as a pointer makes.
+        if r.below(4) > 0 { p = at(s.cursor.x + r.range_i32(-6, 7), s.cursor.y + r.range_i32(-6, 7)) }
+        let button = if s.selected { o.bar_layout(s.rect(), .Labeled).button_at(p) } else { Option<Action>.None }
+        match r.below(12) {
+            0 | 1 => { s.pointer_down(p, button) }
+            2 => { s.pointer_up(p, button) }
+            3 => { s.key(.Repeat, Mods.default()) }
+            4 => { s.key(.Tab, Mods.default()) }
+            5 => { s.key([Key.Right, .Up, .Guides, .Magnifier, .Snap][r.below(5)], Mods { shift: r.below(2) == 0, ctrl: false }) }
+            6 => { if r.below(2) == 0 { o.show_prompt(s.cursor); again.show_prompt(s.cursor) } else { o.hide_prompt(); again.hide_prompt() } }
+            _ => { s.pointer_move(p, button) }
+        }
+        let active = r.below(10) > 0
+        let before = out.clone()
+        let changed = o.render(s, active, .Labeled, mut out, false)
+        again.render(s, active, .Labeled, mut whole, true)
+        assert out == whole
+        for c in changed { assert !c.is_empty() && c.fits(w, h) }
+        // Outside the named rects nothing changed.
+        for c in changed {
+            for y in c.top..c.bottom {
+                let (a, b) = (byte_at(o, c.left, y), byte_at(o, c.left, y) + c.width().to_u64() * 4)
+                std.slice.copy_bytes(mut before[a..b], out[a..b])
+            }
+        }
+        assert before == out
+    }
+}

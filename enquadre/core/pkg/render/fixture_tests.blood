@@ -1,0 +1,134 @@
+/// Pictures, shapes and a small font that the other tests share.
+namespace render
+
+/// Inter SemiBold (SIL Open Font License, see assets/fonts) cut down to " ,.HiAtherWodlTé12345", with
+/// two character maps and three kerning pairs of its own: To, WA and AW.
+priv fn small_font() -> Vec<u8> {
+    let parts = [
+        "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"
+        "ZgYfAiYADwAAAAcAGQFWAAAAAQCpBO0CMAYfAAMAABMTMwOpi/zKBO0BMv7OAAAAAAABAAAABABC7UnBk18PPPUABwgAAAAAAONd"
+        "lDIAAAAA412Ue/nU/VsUqgjjAAAAAwACAAEAAAAAAAEAAAfA/hIAABV0+dT2cxSqCAAAAAAAAAAAAAAAAAAAAAAaBUABSAIEAAAC"
+        "jQB7AloApAKNAKYDYgBeBPwAfgUXAGsFVABrBOYAaQXSADIF9wCWBUgAUwgpADIE/gBZBLsAWQTmAIoCGAB1AhgAigAAAH8CGACK"
+        "BN8AWQMtAIoC0wAUBLsAWQAAAKkAAAABAAAAIAABAAMAAAAAAAAACgAN/4gADAAV/0wADQAK/4gAAAAAAAAA2AAAANgAAADsAAAB"
+        "DAAAATwAAAFoAAABxAAAAkwAAAKQAAADAAAAA0wAAAOAAAADqAAABCAAAASQAAAE/AAABUQAAAVcAAAFeAAABagAAAXIAAAGMAAA"
+        "BmwAAAa8AAAG1AAABvQAAQAAABoAhAAKAGgABwACAFIAkwCNAAABDg4MAAcAAQ=="
+    ]
+    let text: str = ""
+    for part in parts { text.push(part) }
+    let .Ok(bytes) = try std.enc.base64_decode_vec(text, .Standard) else { return [] }
+    bytes
+}
+
+priv fn renderer() -> Renderer fails { std.NotFound } {
+    let .Some(r) = Renderer.new(small_font()) else { fail std.NotFound {} }
+    r
+}
+
+priv fn solid(w: u32, h: u32) -> image.Image { filled(w, h, 0xffc8c8c8) }
+
+priv fn filled(w: u32, h: u32, ink: u32) -> image.Image {
+    let out = blank(w, h)
+    for y in 0..h { fill_span(mut out, y, 0, w, ink) }
+    out
+}
+
+/// A picture without two equal pixels near each other.
+priv fn picture(w: u32, h: u32) -> image.Image {
+    let out = blank(w, h)
+    for y in 0..h {
+        for x in 0..w { fill_span(mut out, y, x, x + 1, rgba((x * 5).to_u8(), (y * 7).to_u8(), (x ^ y).to_u8(), 255)) }
+    }
+    out
+}
+
+priv fn at(img: image.Image, x: u32, y: u32) -> u32 {
+    std.bytes.load_u32_le(img.pixels, (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4)
+}
+
+priv fn box(x: f32, y: f32, w: f32, h: f32) -> model.Rect { model.Rect { x, y, w, h } }
+
+const GRAY: u32 = 0xffc8c8c8
+const RED: u32 = 0xff0000ff
+const BLACK: u32 = 0xff000000
+const WHITE: u32 = 0xffffffff
+
+priv fn shape(kind: model.Kind, hex: u32, size: f32) -> model.Shape {
+    model.Shape { kind: kind.clone(), crop_with_source: false, color: model.rgb(hex), size }
+}
+
+priv fn no_frame() -> model.Frame {
+    model.Frame { enabled: false, background: .None, padding: 0.0, radius: 0.0, shadow: false }
+}
+
+priv fn frame_of(background: model.Background, padding: f32, radius: f32, shadow: bool) -> model.Frame {
+    model.Frame { enabled: true, background, padding, radius, shadow }
+}
+
+priv fn document(shapes: [model.Shape], frame: model.Frame) -> model.Document {
+    let d = model.Document.new(1, 1)
+    d.shapes = shapes.to_vec()
+    d.frame = frame
+    d
+}
+
+/// Composes like the editor does: the whole capture, turned, or the document's crop.
+priv fn output(mut r: Renderer, source: image.Image, doc: model.Document) -> image.Image fails { std.NotFound } {
+    let whole = model.Rect.whole(doc.orient(source.w, source.h).size())
+    let layout = model.Layout {
+        visible: doc.crop ?? whole
+        source_clip: doc.source_clip
+        padding: if doc.frame.enabled { doc.frame.padding } else { 0.0 }
+    }
+    let .Some(out) = r.compose(source.pixels, source.w, source.h, doc, layout, doc.frame.enabled) else {
+        fail std.NotFound {}
+    }
+    out
+}
+
+/// Draws one shape straight onto `img`.
+priv fn draw_single(mut img: image.Image, one: model.Shape) fails { std.NotFound } {
+    let bounds = model.Rect.whole(model.Size { w: img.w.to_f32(), h: img.h.to_f32() })
+    let around = PaintContext { scale: 1.0, bounds, long_edge: bounds.w.max(bounds.h), turns: 0, flip: false }
+    let r = renderer()?
+    draw(mut r, mut img, one, around, [])
+}
+
+/// 64-bit FNV-1a, to compare whole images with ones the original rendered.
+@overflow(wrap)
+priv fn hash(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    h
+}

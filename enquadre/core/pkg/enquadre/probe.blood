@@ -1,0 +1,32 @@
+/// The smallest stateful export: the pattern every other `abi_*.blood` file follows. Handles are
+/// shared boxes: any thread may use one, a call at a time, and a second call meanwhile is refused.
+namespace enquadre
+
+struct Probe {
+    trail: Vec<model.Pt>
+}
+
+@export("enq_probe_new")
+pub fn probe_new() -> u64 { std.hot.box_new_shared<Probe>(Probe { trail: [] }) }
+
+@export("enq_probe_free")
+pub fn probe_free(handle: u64) -> bool { std.hot.try_box_drop<Probe>(handle) }
+
+/// Takes a JSON point and emits the whole trail as JSON. Returns false for a bad handle or bad JSON.
+@export("enq_probe_push")
+pub fn probe_push(
+    handle: u64,
+    json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(p) = std.hot.try_box_take<Probe>(handle) else { return false }
+    defer { std.hot.box_put<Probe>(handle, move p) }
+    let text = std.text.from_utf8_slice(json) catch { std.Malformed { .. } => return false }
+    let .Some(point) = (try std.json.decode<model.Pt>(text)).ok() else { return false }
+    p.trail.push(point)
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(p.trail))) }
+    }
+    true
+}

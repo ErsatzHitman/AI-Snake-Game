@@ -1,0 +1,68 @@
+namespace render
+
+priv fn page() -> model.PixelRect { model.PixelRect { x0: 0, y0: 0, x1: 90, y1: 70 } }
+
+priv fn everything(m: Mask) -> model.Rect {
+    box(m.x0.to_f32(), m.y0.to_f32(), m.width.to_f32(), m.height.to_f32())
+}
+
+test "sampling only the shape's area and skipping its hole changes nothing" {
+    let from = model.pt(41.3, 33.8)
+    for width in [1.0f32, 6.0, 17.5] {
+        for i in 0u32..12 {
+            let turn = i.to_f32() * 0.5235988
+            let to = model.pt(from.x + 27.0 * turn.cos(), from.y + 23.0 * turn.sin())
+            let corners = model.arrow_head_corners(from, to, width, 1.0).corners
+            let area = model.Rect.spanning(corners[0], corners[1]).union(model.Rect.spanning(corners[0], corners[2]))
+            let fast = mask_over(area, page())
+            let slow = mask_over(area, page())
+            fast.fill(area, .None, { p => model.in_triangle(p, corners) })
+            slow.fill(everything(slow), .None, { p => model.in_triangle(p, corners) })
+            assert fast.data == slow.data
+
+            let rect = model.Rect.spanning(from, to)
+            let half = width / 2.0
+            let outer = rect.grow(half)
+            let inner = box(rect.x + half, rect.y + half, rect.w - width, rect.h - width)
+            let hollow = inner.w > 0.0 && inner.h > 0.0
+            let fast = mask_over(outer, page())
+            let slow = mask_over(outer, page())
+            fast.fill(outer, if hollow { .Some(inner) } else { .None }, { p => outer.contains(p, 0.0) && !(hollow && inner.contains(p, 0.0)) })
+            slow.fill(everything(slow), .None, { p => outer.contains(p, 0.0) && !(hollow && inner.contains(p, 0.0)) })
+            assert fast.data == slow.data
+        }
+    }
+}
+
+test "a capsule covers every pixel near its segment" {
+    let a = model.pt(12.4, 9.0)
+    for b in [model.pt(70.2, 55.5), model.pt(12.4, 60.0), model.pt(66.0, 9.0), a] {
+        let mask = mask_over(box(0.0, 0.0, 90.0, 70.0), page())
+        mask.capsule(a, b, 5.3)
+        for y in 0u32..70 {
+            for x in 0u32..90 {
+                let d = model.distance(model.pt(x.to_f32() + 0.5, y.to_f32() + 0.5), a, b)
+                assert mask.data[(y * 90 + x).to_u64()] == (5.8 - d).max(0.0).min(1.0)
+            }
+        }
+    }
+}
+
+test "overlapping strokes keep the larger coverage" {
+    let mask = mask_over(box(2.0, 2.0, 1.0, 1.0), page())
+    mask.add(2, 2, 0.25)
+    mask.add(2, 2, 0.75)
+    mask.add(2, 2, 0.5)
+    mask.add(3, 2, 9.0)
+    mask.add(-5, 2, 1.0)
+    let i = ((2 - mask.y0) * mask.width + 2 - mask.x0).to_u64()
+    assert mask.data[i] == 0.75 && mask.data[i + 1] == 1.0
+}
+
+test "masks far away are empty" {
+    for v in [3.0e38f32, -3.0e38, 1.0e12] {
+        assert mask_over(box(v, v, 5.0, 5.0), page()).data.is_empty()
+    }
+    let all = mask_over(box(-3.0e38, -3.0e38, 3.4e38, 3.4e38), page())
+    assert all.width * all.height == 6300
+}

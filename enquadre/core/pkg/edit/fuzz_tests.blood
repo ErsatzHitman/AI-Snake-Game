@@ -1,0 +1,124 @@
+/// Long random sessions, checked after every command.
+namespace edit
+
+priv struct Dice { state: u64 }
+
+/// A number below `n`, from a fixed sequence per seed.
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state ^= d.state << 13
+    d.state ^= d.state >> 7
+    d.state ^= d.state << 17
+    d.state % n
+}
+
+priv fn Dice.unit(mut d: Dice) -> f32 { d.below(1001).to_f32() / 1000.0 }
+
+priv fn Dice.flag(mut d: Dice) -> bool { d.below(2) == 0 }
+
+/// Mostly on the stage, sometimes far outside.
+priv fn Dice.point(mut d: Dice) -> model.Pt {
+    if d.below(12) == 0 { return model.pt((d.unit() - 0.5) * 1e8, (d.unit() - 0.5) * 1e8) }
+    model.pt(d.unit() * 1000.0, d.unit() * 800.0)
+}
+
+const FUZZ_KEYS: [str; 38] = [
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "s", "n", "i", "v", "x", "c", "z", "y", "d", "]", "[", "f", "r"
+    "a", "?", "=", "-", "enter", "escape", "delete", "backspace", "tab", "left", "right", "up", "down", "home", "end"
+]
+
+priv fn Dice.action(mut d: Dice) -> Action {
+    let sliders: [Slider; 6] = [.Size, .Strength, .Padding, .Radius, .Hue, .Shade]
+    match d.below(30) {
+        0 => .Tool(TOOLS[d.below(12)].tool)
+        1 => .Shape(SHAPES[d.below(3)].shape)
+        2 => .CopyText
+        3 => .ReadText(if d.flag() { .System } else { .Paddle })
+        4 | 5 => .Undo
+        6 => .Redo
+        7 => .Save
+        8 => .FormatMenu
+        9 => .SetFormat(FORMATS[d.below(3)].format)
+        10 => .Zoom(if d.flag() { 1 } else { -1 })
+        11 => .Fit
+        12 => .Rotate
+        13 => .Flip
+        14 => .Reset
+        15 => .Color(d.below(0x1000000).to_u32())
+        16 => .EditFill(d.flag())
+        17 => .ClearFill
+        18 => .Picker
+        19 => .SampleColor
+        20 => .Style(REDACT_STYLES[d.below(3)].style)
+        21 => .GradientStop(d.below(4))
+        22 => .Aspect(d.below(6))
+        23 => .Background(.Gradient { from: 1, to: 2, angle: d.below(65536).to_u16() })
+        24 => .Background(.Preset(d.below(12)))
+        25 => .FrameOn
+        26 => .Forward
+        27 => .Duplicate
+        28 => .Delete
+        _ => .Adjust { slider: sliders[d.below(6)], delta: d.below(9).to_i64() - 4 }
+    }
+}
+
+priv fn Dice.command(mut d: Dice) -> Command {
+    let sliders: [Slider; 6] = [.Size, .Strength, .Padding, .Radius, .Hue, .Shade]
+    let texts: [str; 5] = ["a", "日本", "😀", "x\ny", ""]
+    match d.below(24) {
+        0 | 1 | 2 | 3 | 4 => .Press { at: d.point(), clicks: d.below(3).to_u32() }
+        5 | 6 | 7 | 8 | 9 => .Move { at: d.point(), held: if d.below(6) == 0 { .None } else { .Left }, shift: d.flag() }
+        10 | 11 | 12 => .Release(d.point())
+        13 => .Slide { slider: sliders[d.below(6)], at: d.point(), bounds: model.Rect { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 } }
+        14 => .Wheel { dx: d.unit() * 90.0 - 45.0, dy: d.unit() * 90.0 - 45.0, ctrl: d.below(4) == 0 }
+        15 | 16 => .Key { key: FUZZ_KEYS[d.below(38)].clone(), ctrl: d.below(3) == 0, shift: d.below(3) == 0, alt: d.below(9) == 0, text: .Some("a") }
+        17 => .InsertText { text: texts[d.below(5)].clone(), range: if d.flag() { .None } else { .Some(Span { start: d.below(9), end: d.below(9) }) } }
+        18 => .MarkText { text: texts[d.below(5)].clone(), range: .None, selected: if d.flag() { .None } else { .Some(Span { start: d.below(4), end: d.below(4) }) } }
+        19 => if d.flag() { .UnmarkText } else { .PressHex }
+        20 => .Viewport { width: d.unit() * 2000.0, height: d.unit() * 1500.0, scale: d.unit() * 3.0 }
+        _ => .Act(d.action())
+    }
+}
+
+priv fn check(s: Session, v: View) {
+    assert v.selected == s.selected
+    if s.typing is .Some(edit) {
+        let .Some(text) = text_at(s, edit.index) else { assert false; return }
+        assert clamp_range(text, edit.selected) == edit.selected
+        if edit.marked is .Some(m) { assert clamp_range(text, m) == m }
+    }
+    assert v.width > 0 && v.height > 0
+    assert v.width.to_u64() * v.height.to_u64() <= 66_000_000
+    assert v.image.w > 0.0 && v.image.h > 0.0
+    for shape in s.editor.doc.shapes {
+        if shape.kind is .Image { layer, .. } { assert s.editor.layer(layer).is_some() }
+    }
+    // Numbers that JSON can't hold would come back as something else.
+    let .Ok(back) = try std.json.decode<View>(std.json.encode(v)) else { assert false; return }
+    assert back == v
+}
+
+priv fn wander(seed: u64, steps: u64) {
+    let d = Dice { state: seed * 0x9E3779B9 + 1 }
+    let settings = defaults()
+    settings.paddle = .Some(false)
+    settings.exports = 4
+    let s = Session.new(400, 300, "", settings, 0)
+    let pixels: Vec<u8> = Vec.filled(30 * 20 * 4, 200)
+    let now: u64 = 0
+    for i in 0..steps {
+        now += d.below(2000)
+        if i % 40 == 39 {
+            s.add_layer(now, 30, 20, pixels, if d.flag() { .None } else { .Some(d.point()) })
+        }
+        check(s, run_at(mut s, now, d.command()))
+    }
+    // Everything can be undone.
+    run(mut s, .Discard(.Cancel))
+    run(mut s, .DismissOcr)
+    for _ in 0..s.editor.history.len() + 1 { act(mut s, .Undo) }
+    assert s.editor.doc == model.Document.new(400, 300) && !s.editor.can_undo()
+}
+
+test "random sessions keep the editor whole" {
+    for seed in 1..41 { wander(seed, 400) }
+}

@@ -1,0 +1,59 @@
+namespace update
+
+priv const PAGE: str = "https://github.com/example/enquadre/releases"
+
+priv fn site() -> Config {
+    Config {
+        manifest_url: "https://enquadre.example/latest.json"
+        releases_url: PAGE
+        public_key: "RWQziiX0sWvZUbwdB26ZukvTWt5kLMhjO/fNGjBa5Vh4ZZ+9+MqBRo8P"
+        bundle_id: "dev.example.enquadre"
+    }
+}
+
+priv fn no_site() -> Config { Config { manifest_url: "", releases_url: "", public_key: "", bundle_id: "" } }
+
+test "an empty configuration turns updates off" {
+    let off = no_site()
+    assert !off.is_enabled() && off.key() is .None && off.releases() is .None
+    assert off.safe_release_url("https://github.com/Microck/enquadre/releases") == ""
+    assert !off.is_download_url("https://github.com/Microck/enquadre/releases/download/v1/x")
+    // It takes both the manifest and the releases page, over https.
+    assert site().is_enabled()
+    assert !Config { manifest_url: "", ..site() }.is_enabled()
+    assert !Config { releases_url: " ", ..site() }.is_enabled()
+    assert !Config { manifest_url: "http://enquadre.example/latest.json", ..site() }.is_enabled()
+    assert !Config { releases_url: "ftp://github.com/x", ..site() }.is_enabled()
+    assert !Config { manifest_url: "https://enquadre.example%/latest.json", ..site() }.is_enabled()
+}
+
+test "https addresses split into host and path" {
+    assert https_address("https://a.example/latest.json?x=1") == .Some(Address { host: "a.example", path: "/latest.json?x=1" })
+    assert https_address("https://a.example") == .Some(Address { host: "a.example", path: "/" })
+    for bad in ["", "https://", "https:///x", "http://a/x", "https://u@a/x", "https://a:8443/x", "https://a/x y", "https://a/\\x", "https://a/x#y", "https://a?x", "https://a/\u{85}"] {
+        assert https_address(bad) is .None
+    }
+}
+
+test "the key may come as its file" {
+    let line = "RWQziiX0sWvZUbwdB26ZukvTWt5kLMhjO/fNGjBa5Vh4ZZ+9+MqBRo8P"
+    assert Config { public_key: "# note\r\n\nuntrusted comment: minisign public key\n  $line \n", ..site() }.key() == .Some(line)
+    assert Config { public_key: "# add the key here\n", ..site() }.key() is .None
+}
+
+test "release links stay inside the releases page" {
+    let c = site()
+    for bad in ["https://evil.example/phish", "$PAGE/tag/../../other/repo", "$PAGE/%2e%2e/issues", "$PAGE/tag/v0.2.0%2f..", "$PAGE/tag\\..\\evil", "$PAGE/", "$PAGE/tag/v1 ", "$PAGE/%5C", "${PAGE}x/tag", ""] {
+        assert c.safe_release_url(bad) == PAGE
+    }
+    for good in [PAGE, "$PAGE/tag/v0.2.0", "$PAGE/tag/v0.2.0?a=../%2e#.."] { assert c.safe_release_url(good) == good }
+    assert Config { releases_url: " $PAGE// ", ..site() }.safe_release_url("nope") == PAGE
+}
+
+test "validates download urls strictly" {
+    let c = site()
+    assert c.is_download_url("$PAGE/download/v0.2.0/enquadre-0.2.0-macos-arm64.dmg")
+    for bad in ["https://evil.example/enquadre.dmg", "$PAGE/tag/v0.2.0", "$PAGE/download/", "$PAGE/download/../../other/file", "$PAGE/download/v0.2.0/%2e%2e/x", "$PAGE/download/v0.2.0/a?foo=1", "$PAGE/download/v0.2.0/a#frag", "$PAGE/download/v0.2.0//a", "$PAGE/download/v0.2.0/a\n"] {
+        assert !c.is_download_url(bad)
+    }
+}

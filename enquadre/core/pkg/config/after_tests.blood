@@ -1,0 +1,120 @@
+namespace config
+
+test "finds links bare and in JSON" {
+    assert link_in("https://x.dev/a.png\n") == .Some("https://x.dev/a.png")
+    assert link_in(r#"{"files":["https:\/\/img.example.com\/Ab3.png"],"ok":true}"#) == .Some("https://img.example.com/Ab3.png")
+    assert link_in("uploaded") is .None && link_in("") is .None
+}
+
+test "keeps the first link and its commas" {
+    assert link_in("http://example.com/a,b.png https://example.com/help") == .Some("http://example.com/a,b.png")
+    assert link_in("ok https://b/1 http://a/2") == .Some("https://b/1")
+    assert link_in("<a href='http://é.example/ü'>") == .Some("http://é.example/ü")
+    assert link_in("see http://\u{a0}x") is .None
+    assert link_in("xhttp://a\u{3000}b") == .Some("http://a")
+}
+
+/// What a command becomes for a file with a harmless name.
+priv fn after_name(command: str) -> str {
+    match shell_line(.Linux, command, "/tmp/a b.png") {
+        .Ok(line) => if line.program == "sh" && line.flag == "-c" { line.line } else { "another shell" }
+        .Err(name) => "asks for $name"
+    }
+}
+
+test "the image replaces its placeholder or goes last" {
+    assert after_name("curl -F file=@{file} x") == r#"curl -F file=@"/tmp/a b.png" x"#
+    assert after_name("echo") == r#"echo "/tmp/a b.png""#
+    assert after_name("cmp {file} {file}") == r#"cmp "/tmp/a b.png" "/tmp/a b.png""#
+    let windows = ShellLine { program: "cmd", flag: "/C", line: r#"curl -F "a=@C:\é\b 1.png" "C:\é\b 1.png""# }
+    assert shell_line(.Windows, r#"curl -F "a=@{file}" {file}"#, r"C:\é\b 1.png") == .Ok(windows)
+}
+
+test "a path between the command's own quotes gets no others" {
+    assert after_name(r#"echo "@{file};type=a""#) == r#"echo "@/tmp/a b.png;type=a""#
+    assert after_name("echo '@{file}' {file}") == r#"echo '@/tmp/a b.png' "/tmp/a b.png""#
+    assert after_name(r#"echo "$(cat {file}) {file}""#) == r#"echo "$(cat "/tmp/a b.png") /tmp/a b.png""#
+    assert after_name(r#"echo "`cat {file}` {file}""#) == r#"echo "`cat "/tmp/a b.png"` /tmp/a b.png""#
+    assert after_name(r#"sh -c 'cat "{file}"'"#) == r#"sh -c 'cat "/tmp/a b.png"'"#
+    assert after_name(r"echo $'it\'s {file}' {file}") == r#"echo $'it\'s /tmp/a b.png' "/tmp/a b.png""#
+    assert after_name(r#"echo "`cat \"{file}\"` {file}""#) == r#"echo "`cat \"/tmp/a b.png\"` /tmp/a b.png""#
+    assert after_name(r#"echo "\$({file}" \$'{file}'"#) == r#"echo "\$(/tmp/a b.png" \$'/tmp/a b.png'"#
+    assert after_name(r#"echo \" 'é日' "{file}é""#) == r#"echo \" 'é日' "/tmp/a b.pngé""#
+}
+
+priv fn other_name(platform: Platform, path: str) -> str {
+    match shell_line(platform, "echo", path) {
+        .Ok(_) => "none"
+        .Err(name) => name
+    }
+}
+
+test "a name that a shell could misread is not put in a command" {
+    for platform in [Platform.Linux, .Macos] {
+        assert other_name(platform, "/a/it's.png") == "it_s.png"
+        assert other_name(platform, "/a/shot (2).png") == "shot _2_.png"
+        assert other_name(platform, r"/a/$(id)`x`;y&z|.png") == "__id__x__y_z_.png"
+        assert other_name(platform, "/a/b\n.png") == "b_.png"
+        // The folder counts too.
+        assert other_name(platform, "/o'brien/a.png") == "a.png"
+        assert other_name(platform, "/a/\u{fffd}é.png") == "_é.png"
+        assert other_name(platform, "/a/x,é日=“b”.png") == "x_é日__b_.png"
+        // An option, and a program with an argument.
+        assert other_name(platform, "-x") == "-x" && other_name(platform, "touch x") == "touch x"
+        assert other_name(platform, "./touch x") == "none"
+        assert other_name(platform, "/;/") == "file" && other_name(platform, "/;/..") == "file"
+        for c in r#"~{*}?[]!#%"<>^\"#.chars() { assert other_name(platform, "/a${std.text.from_scalar(c)}") == "a_" }
+    }
+    assert other_name(.Windows, r"C:\100%\a&b.png") == "a_b.png"
+    // Windows makes a real quote of this one for some programs.
+    assert other_name(.Windows, "C:\\a\u{ff02}.png") == "a_.png"
+}
+
+test "a link ends where colors and escapes begin" {
+    assert link_in("\u{1b}[32mhttps://a.b/c\u{1b}[0m\n") == .Some("https://a.b/c")
+    assert link_in(r#""{\"url\":\"https:\/\/a.b\/c\"}""#) == .Some("https://a.b/c")
+    assert link_in("http:// and https:// work: https://a.b/c") == .Some("https://a.b/c")
+    assert link_in("https://") is .None
+}
+
+test "a failed command reports its first error line" {
+    assert command_outcome(true, "https://a.b/c", "warning") == .Ok(.Some("https://a.b/c"))
+    assert command_outcome(true, "", "") == .Ok(.None)
+    assert command_outcome(false, "https://a.b/c", " curl: (6) no host \nmore") == .Err("curl: (6) no host")
+    assert command_outcome(false, "", "") == .Err("the command failed")
+    assert command_outcome(false, "", "\nmore") == .Err("more")
+    assert command_outcome(false, "", "\n \r\n") == .Err("the command failed")
+}
+
+test "failure message states what failed and what to check" {
+    assert command_failed("upload failed") == "After-capture command failed: upload failed. Check the After capture command in Settings."
+    assert command_failed(" curl timed out... ") == "After-capture command failed: curl timed out. Check the After capture command in Settings."
+    assert command_failed("   ") == "After-capture command failed. Check the After capture command in Settings."
+    assert command_failed("...") == command_failed("")
+    // Progress dots, removed in one go.
+    assert command_failed(".".repeat(400_000)) == command_failed("")
+}
+
+test "a typed command is one line" {
+    assert command_setting("  curl x ") == .Ok(.Some("curl x"))
+    assert command_setting(" \t") == .Ok(.None)
+    for typed in ["a\nb", "a\r", "\n"] {
+        assert command_setting(typed) == .Err("Paste a single-line command. The current command was not changed.")
+    }
+    assert Settings {}.command() is .None && Settings { after: .Some("  ") }.command() is .None
+    assert Settings { after: .Some(" x ") }.command() == .Some(" x ")
+}
+
+test "a link is read however the JSON writes it" {
+    assert link_in(r#"{"url":"https://a.b/c?d=1\u0026e=2"}"#) == .Some("https://a.b/c?d=1&e=2")
+    assert link_in(r#""{\"url\":\"https:\\\/\\\/a.b\\\/\\uD83D\\uDE00\"}""#) == .Some("https://a.b/\u{1f600}")
+    assert link_in(r#"["https://a.b/\u00e9", 1]"#) == .Some("https://a.b/é")
+    // Half a character, and no number at all.
+    assert link_in(r#""https://a.b/\ud83d-\u12""#) == .Some("https://a.b/\u{fffd}-")
+}
+
+test "a failure is told without the terminal's codes" {
+    assert command_outcome(false, "", "\u{1b}[31m\n\u{1b}[1merror:\u{1b}[0m no\troute\u{7}") == .Err("error: no route")
+    assert command_outcome(false, "", "\u{1b}]0;title\u{7}\u{1b}(Bno route") == .Err("no route")
+    assert command_outcome(false, "", "\u{1b}[31m") == .Err("the command failed")
+}

@@ -1,0 +1,167 @@
+namespace render
+
+test "covers tells the bundled letters from the rest" {
+    let t = renderer()?.text
+    assert t.covers("Hello, World")
+    assert t.covers("")
+    assert !t.covers("\u{65e5}\u{672c}\u{8a9e}")
+    assert !t.covers("Hello \u{65e5}")
+}
+
+test "both kinds of character map are read" {
+    let f = renderer()?.text.font
+    assert f.glyph('o') != 0
+    // Only the 32-bit map has this one, and it points at the o.
+    assert f.glyph(0x1f600) == f.glyph('o')
+    assert f.glyph('z') == 0
+    assert f.glyph(0x10ffff) == 0
+}
+
+test "text geometry matches the original's" {
+    let t = renderer()?.text
+    let text = "Hi To\nWA \u{e9}."
+    assert t.size(text, 20.0) == model.Size { w: 47.126717, h: 50.0 }
+    assert t.size(text, 13.7) == model.Size { w: 32.2818, h: 34.25 }
+    let offsets: [u64] = [0, 2, 5, 6, 8, 9, 10, 99]
+    let big = [
+        model.pt(0.0, 0.0), model.pt(16.650524, 0.0), model.pt(40.33898, 0.0), model.pt(0.0, 25.0)
+        model.pt(27.917675, 25.0), model.pt(32.082325, 25.0), model.pt(32.082325, 25.0), model.pt(47.126717, 25.0)
+    ]
+    for i in 0..offsets.len() { assert t.offset(text, offsets[i], 20.0) == big[i] }
+    assert t.range_rects(text, 1, 11, 20.0) == [box(12.324455, 0.0, 28.014526, 25.0), box(0.0, 25.0, 41.85634, 25.0)]
+    assert t.range_rects(text, 1, 11, 13.7) == [box(8.442252, 0.0, 19.189953, 17.125), box(0.0, 17.125, 28.67159, 17.125)]
+    let points = [
+        model.pt(0.0, 0.0), model.pt(9.0, 3.0), model.pt(31.0, 3.0), model.pt(400.0, 3.0)
+        model.pt(7.0, 30.0), model.pt(14.0, 30.0), model.pt(28.0, 900.0), model.pt(-4.0, -9.0)
+    ]
+    assert [t.index_at(text, p, 20.0) for p in points] == [0, 1, 4, 5, 6, 7, 8, 0]
+    assert [t.index_at(text, p, 13.7) for p in points] == [0, 1, 5, 5, 7, 7, 11, 0]
+}
+
+test "kerning pulls pairs together" {
+    let t = renderer()?.text
+    let apart = t.size("T", 20.0).w + t.size("o", 20.0).w
+    assert t.size("To", 20.0).w < apart - 1.0
+    assert (t.size("Hi", 20.0).w - t.size("H", 20.0).w - t.size("i", 20.0).w).abs() < 0.001
+}
+
+test "geometry handles multiline offsets and ranges" {
+    let t = renderer()?.text
+    let text = "Hello\nWorld"
+    assert t.offset(text, 0, 24.0) == model.pt(0.0, 0.0)
+    assert t.offset(text, 5, 24.0).x > 0.0
+    assert t.offset(text, 5, 24.0).y == 0.0
+    assert t.offset(text, 6, 24.0) == model.pt(0.0, 24.0 * LINE_HEIGHT)
+    let caret = t.range_rects(text, 2, 2, 24.0)
+    assert caret.len() == 1 && caret[0].w == 0.0 && caret[0].h == 30.0
+    let span = t.range_rects(text, 2, 9, 24.0)
+    assert span.len() == 2 && span[0].w > 0.0 && span[1].w > 0.0
+    assert t.index_at(text, model.pt(0.0, 0.0), 24.0) == 0
+    assert t.index_at(text, model.pt(1000.0, 0.0), 24.0) == 5
+    assert t.index_at(text, model.pt(0.0, 31.0), 24.0) == 6
+    assert t.index_at(text, model.pt(1000.0, 31.0), 24.0) == 11
+    // A backward range is a caret at its start, and offsets inside a character move to its front.
+    assert t.range_rects(text, 9, 2, 24.0) == [box(t.offset(text, 9, 24.0).x, 30.0, 0.0, 30.0)]
+    assert t.offset("\u{e9}", 1, 24.0).x == 0.0
+}
+
+test "a caret found at a point gives the point back" (seed: u64) {
+    let t = renderer()?.text
+    let text = "The Wide\n\nHeron, 12345"
+    let index = text.floor_char_boundary(seed % (text.len() + 1))
+    let p = t.offset(text, index, 31.0)
+    assert t.index_at(text, p, 31.0) == index
+}
+
+test "text has ink and size" {
+    let t = renderer()?.text
+    let size = t.size("Hi\nthere", 20.0)
+    assert size.w > 30.0 && size.h == 50.0
+    let img = solid(120, 80)
+    draw_single(mut img, shape(.Text { at: model.pt(4.0, 4.0), text: "Hi", background: .None }, 0xff0000, 4.0))?
+    assert has_ink(img.pixels, RED)
+}
+
+priv fn has_ink(pixels: [u8], ink: u32) -> bool {
+    let i: u64 = 0
+    while i < pixels.len() {
+        if std.bytes.load_u32_le(pixels, i) == ink { return true }
+        i += 4
+    }
+    false
+}
+
+priv fn glyph(index: u64, x: f32, color: bool, pixels: [u8]) -> HostGlyph {
+    HostGlyph { index, x, y: 0.0, left: 1, top: -2, width: 2, height: 1, color, rtl: false, pixels: pixels.to_vec() }
+}
+
+test "host lines replace the box for missing glyphs" {
+    let r = renderer()?
+    let line = "\u{65e5}\u{672c}"
+    let text = "Hi\n${line}\n${line}"
+    let asked = r.text.missing(text, 20.0)
+    assert asked.len() == 1
+    assert asked[0].line == line && asked[0].size == 20.0
+    // The em square is smaller than the ascent and descent that the size counts.
+    assert (asked[0].em - 20.0 * 2048.0 / 2478.0).abs() < 0.001
+    let boxes = solid(60, 80)
+    draw(mut r, mut boxes, shape(.Text { at: model.pt(2.0, 2.0), text: line.clone(), background: .None }, 0xff0000, 4.0), whole_context(), [])
+    assert has_ink(boxes.pixels, RED)
+
+    assert r.text.provide(HostLine {
+        line: line.clone()
+        size: 20.0
+        width: 30.0
+        glyphs: [glyph(0, 0.0, false, [255, 0]), glyph(3, 15.0, true, [1, 2, 3, 255, 9, 9, 9, 0])]
+    })
+    assert r.text.missing(text, 20.0).is_empty()
+    assert r.text.missing(text, 21.0).len() == 1
+    assert r.text.size(line, 20.0) == model.Size { w: 30.0, h: 25.0 }
+    assert r.text.offset(line, 3, 20.0).x == 15.0
+    assert r.text.offset(line, 6, 20.0).x == 30.0
+    assert [r.text.index_at(line, model.pt(x, 0.0), 20.0) for x in [-5.0f32, 7.0, 8.0, 22.0, 23.0]] == [0, 0, 3, 3, 6]
+
+    let img = solid(60, 80)
+    draw(mut r, mut img, shape(.Text { at: model.pt(2.0, 2.0), text: line.clone(), background: .None }, 0xff0000, 4.0), whole_context(), [])
+    // Coverage takes the text's color, an emoji keeps its own, and clear pixels change nothing.
+    let baseline = (2.0f32 + (25.0 - 20.0) / 2.0 + 20.0 * 1984.0 / 2478.0).floor().to_u32()
+    assert at(img, 3, baseline - 2) == RED
+    assert at(img, 4, baseline - 2) == GRAY
+    assert at(img, 18, baseline - 2) == 0xff030201
+    assert at(img, 19, baseline - 2) == GRAY
+}
+
+priv fn whole_context() -> PaintContext {
+    PaintContext { scale: 1.0, bounds: box(0.0, 0.0, 60.0, 80.0), long_edge: 80.0, turns: 0, flip: false }
+}
+
+test "an empty host line keeps the box and is not asked for again" {
+    let r = renderer()?
+    let width = r.text.size("\u{65e5}", 20.0).w
+    assert r.text.provide(HostLine { line: "\u{65e5}", size: 20.0, width: 0.0, glyphs: [] })
+    assert r.text.missing("\u{65e5}", 20.0).is_empty()
+    assert r.text.size("\u{65e5}", 20.0).w == width
+}
+
+test "host lines must match their bitmaps" {
+    let r = renderer()?
+    assert !r.text.provide(HostLine { line: "x", size: 20.0, width: 3.0, glyphs: [glyph(0, 0.0, false, [1])] })
+    assert !r.text.provide(HostLine { line: "x", size: 20.0, width: 3.0, glyphs: [glyph(0, 0.0, true, [1, 2])] })
+    assert !r.text.provide(HostLine { line: "x", size: 0.0, width: 3.0, glyphs: [] })
+    let json = "{\"line\":\"x\",\"size\":9.0,\"width\":4.0,\"glyphs\":[{\"index\":0,\"x\":0.0,\"y\":0.0,\"left\":0,\"top\":0,\"width\":2,\"height\":2,\"color\":true,\"rtl\":false}]}"
+    assert HostLine.read(json, Vec.filled<u8>(16, 7)) is .Some(_)
+    assert HostLine.read(json, Vec.filled<u8>(15, 7)) is .None
+    assert HostLine.read(json, Vec.filled<u8>(17, 7)) is .None
+    assert HostLine.read("{}", []) is .None
+}
+
+test "damaged fonts are refused or drawn without a trap" (seed: u64) {
+    assert Renderer.new([]) is .None
+    let file = small_font()
+    let rng = std.rand.seeded(seed)
+    for _ in 0..12 { file[rng.below(file.len())] = rng.next().to_u8() }
+    file.truncate(rng.below(file.len() + 1))
+    let .Some(r) = Renderer.new(move file) else { return }
+    let img = solid(80, 40)
+    draw(mut r, mut img, shape(.Text { at: model.pt(2.0, 2.0), text: "Whit\u{e9} To.", background: .None }, 0xff0000, 3.0), whole_context(), [])
+}

@@ -1,0 +1,65 @@
+/// The order and spacing of queued cues. The caller owns the thread, the clock (microseconds since
+/// any fixed moment) and the playback.
+namespace media
+
+/// Minimum gap between a shutter click and an immediately following Done chime (for example
+/// in Quick Copy mode) so the two cues read cleanly instead of cutting off or colliding.
+pub const SHUTTER_DONE_GAP_US: u64 = 100_000
+/// The longest a flush before exit waits for the queue, and then for the last cue to end.
+pub const FLUSH_LIMIT_US: u64 = 600_000
+/// Cues waiting to play; a new one pushes out the oldest.
+pub const QUEUE_LIMIT: u64 = 4
+
+pub struct Queue {
+    pending: Vec<Cue> = []
+    busy: bool = false
+    playing_until: Option<u64> = .None
+    last_shutter: Option<u64> = .None
+}
+
+/// The next cue to play, after `wait_us` microseconds.
+@derive(Copy, Eq, Show)
+pub struct Turn {
+    pub cue: Cue
+    pub wait_us: u64
+}
+
+pub fn Queue.new() -> Queue { Queue {} }
+
+pub fn Queue.push(mut q: Queue, cue: Cue) {
+    q.pending.push(cue)
+    if q.pending.len() > QUEUE_LIMIT { q.pending = q.pending.view_of()[1..].to_vec() }
+}
+
+/// Takes the oldest cue and marks the player busy until [[Queue.finish]].
+pub fn Queue.next(mut q: Queue, now: u64) -> Option<Turn> {
+    let .Some(cue) = (try q.pending.remove(0)).ok() else { return .None }
+    q.busy = true
+    let wait_us: u64 = 0
+    if cue == .Done && q.last_shutter is .Some(started) {
+        wait_us = SHUTTER_DONE_GAP_US.saturating_sub(now.saturating_sub(started))
+    }
+    .Some(Turn { cue, wait_us })
+}
+
+/// The player handed over `cue` between `started` and `now`. `playing_us` is how long it goes on
+/// playing in the background, or `.None` when the player waited for its end.
+pub fn Queue.finish(mut q: Queue, cue: Cue, started: u64, now: u64, playing_us: Option<u64>) {
+    if cue == .Shutter { q.last_shutter = .Some(started) }
+    q.busy = false
+    q.playing_until = match playing_us {
+        .Some(us) => .Some(now.saturating_add(us)),
+        .None => .None,
+    }
+}
+
+/// Whether nothing is queued or being handed to the player.
+pub fn Queue.is_idle(q: Queue) -> bool { !q.busy && q.pending.is_empty() }
+
+/// Once idle (or after [[FLUSH_LIMIT_US]]), how much longer to wait for the last cue to end. A
+/// second call answers 0.
+pub fn Queue.flush(mut q: Queue, now: u64) -> u64 {
+    let .Some(until) = q.playing_until else { return 0 }
+    q.playing_until = .None
+    std.num.min(until.saturating_sub(now), FLUSH_LIMIT_US)
+}

@@ -1,0 +1,205 @@
+/// The command line: what this process is started as, and the command that starts a capture.
+///
+/// Arguments are read in three passes, as `main` always did: `--debug`, then `--wait-pid`, then
+/// the role. Each stops looking at `--`, so a file name may start with dashes.
+namespace config
+
+/// Text from the command line: argument `index` from byte `from` on. The answer names arguments
+/// instead of repeating them, so a path that isn't UTF-8 stays as the system gave it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Argument {
+    pub index: u64
+    pub from: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DebugFlag {
+    Off
+    /// `--debug`: the default log in the app folder.
+    Default
+    /// `--debug=<path>`
+    Path { path: Argument }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Command {
+    Tray
+    File { path: Argument }
+    /// `--capture`, or with `--copy` / `--save` for the quick shortcuts (Wayland binds these in
+    /// the desktop's keyboard settings).
+    Capture { trigger: Trigger }
+    Countdown { seconds: u8 }
+    Save
+    Editor
+    /// An editor prepared before the capture it will show.
+    CaptureEditor
+    Open
+    HoldClipboard
+    Settings
+    Welcome
+    /// The editor with Copy and Save writing to a file, for scripted checks. Without an output
+    /// it writes `enquadre-out.png`.
+    Preview { input: Argument, output: Option<Argument> }
+    /// `--preview` without an image.
+    PreviewUsage
+    Version
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Launch {
+    pub debug: DebugFlag
+    /// The process to wait for first, when relaunching after an in-place update.
+    pub wait_pid: Option<u32>
+    pub command: Command
+    /// The process's name in the debug log.
+    pub role: str
+}
+
+/// Reads the arguments after the program's name.
+pub fn launch(platform: Platform, args: Vec<str>) -> Launch {
+    let (debug, rest) = extract_debug(args)
+    let (wait_pid, rest) = extract_wait_pid(args, rest)
+    let command = command_of(platform, args, rest)
+    Launch { debug, wait_pid, command, role: role_of(command) }
+}
+
+/// Strips `--debug` and `--debug=<path>`, and returns the indices of all other arguments.
+///
+/// `--debug` intentionally never consumes a following argument, so `Enquadre --debug shot.png`
+/// opens `shot.png` instead of writing logs over the image.
+priv fn extract_debug(args: Vec<str>) -> (DebugFlag, Vec<u64>) {
+    let flag: DebugFlag = .Off
+    let rest: Vec<u64> = []
+    let literal = false
+    for i in 0..args.len() {
+        if !literal && args[i].starts_with("--debug") {
+            if args[i] == "--debug" || args[i] == "--debug=" {
+                flag = .Default
+                continue
+            }
+            if args[i].starts_with("--debug=") {
+                flag = .Path(Argument { index: i, from: 8 })
+                continue
+            }
+        }
+        if args[i] == "--" { literal = true }
+        rest.push(i)
+    }
+    (flag, rest)
+}
+
+/// Extracts `--wait-pid <pid>` and `--wait-pid=<pid>` from the arguments `kept` names. The first
+/// form swallows a value that isn't a process id; the second is then left as a file name.
+priv fn extract_wait_pid(args: Vec<str>, kept: Vec<u64>) -> (Option<u32>, Vec<u64>) {
+    let pid: Option<u32> = .None
+    let rest: Vec<u64> = []
+    let literal = false
+    let i: u64 = 0
+    while i < kept.len() {
+        let arg = args[kept[i]].clone()
+        i += 1
+        if !literal && arg == "--wait-pid" {
+            if i < kept.len() {
+                if parse_u32(args[kept[i]]) is .Some(value) { pid = .Some(value) }
+                i += 1
+            }
+            continue
+        }
+        if !literal && arg.starts_with("--wait-pid=") {
+            if parse_u32(arg[11..]) is .Some(value) {
+                pid = .Some(value)
+                continue
+            }
+        }
+        if arg == "--" { literal = true }
+        rest.push(kept[i - 1])
+    }
+    (pid, rest)
+}
+
+priv fn command_of(platform: Platform, args: Vec<str>, rest: Vec<u64>) -> Command {
+    let .Some(first) = rest.get_cloned(0) else { return .Tray }
+    let file: Command = .File(Argument { index: first })
+    let second = rest.get_cloned(1)
+    let name = args[first].clone()
+    let next = if second is .Some(i) { args[i].clone() } else { "" }
+    match name {
+        "--" => if second is .Some(index) { .File(Argument { index }) } else { .Tray }
+        "--editor" => .Editor
+        "--capture-editor" => .CaptureEditor
+        "--settings" => .Settings
+        "--welcome" => .Welcome
+        "--version" => .Version
+        "--capture" => .Capture(match next {
+            "--copy" => .Copy
+            "--save" => .Save
+            _ => .Main
+        })
+        "--countdown" => .Countdown(parse_u8(next) ?? 3)
+        "--save" => .Save
+        "--open" => .Open
+        "--hold-clipboard" if platform is .Linux => .HoldClipboard
+        "--preview" => {
+            let .Some(index) = second else { return .PreviewUsage }
+            let output: Option<Argument> = if rest.get_cloned(2) is .Some(index) { .Some(Argument { index }) } else { .None }
+            .Preview { input: Argument { index }, output }
+        }
+        _ => file
+    }
+}
+
+priv fn role_of(command: Command) -> str {
+    match command {
+        .Tray => "tray"
+        .File(_) => "file"
+        .Capture(_) => "capture"
+        .Countdown(_) => "countdown"
+        .Save => "save"
+        .Editor | .CaptureEditor => "editor"
+        .Open => "open"
+        .HoldClipboard => "hold-clipboard"
+        .Settings => "settings"
+        .Welcome => "welcome"
+        .Preview { .. } | .PreviewUsage => "preview"
+        .Version => "version"
+    }
+}
+
+/// Where this installation runs from, on Linux.
+@derive(Eq, Show, std.Json)
+pub struct Installation {
+    /// `FLATPAK_ID`. Inside a Flatpak the binary's path only exists in the sandbox.
+    pub flatpak: Option<str> = .None
+    /// `APPIMAGE`, the file whose mounted copy is running.
+    pub appimage: Option<str> = .None
+    pub executable: Option<str> = .None
+}
+
+/// The command to bind in the desktop's shortcut settings, pointing at this installation.
+pub fn desktop_command(at: Installation, trigger: Trigger) -> Option<str> {
+    if at.flatpak is .Some(id) { return .Some(capture_command("flatpak run ${shell_word(id)}", trigger)) }
+    let path = at.appimage.clone() ?? (at.executable.clone()?)
+    .Some(capture_command(shell_word(path), trigger))
+}
+
+/// `launcher` (a shell command that starts Enquadre) with the capture arguments for `trigger`.
+priv fn capture_command(launcher: str, trigger: Trigger) -> str {
+    match trigger {
+        .Main => "$launcher --capture"
+        .Copy => "$launcher --capture --copy"
+        .Save => "$launcher --capture --save"
+    }
+}
+
+/// `path` as one shell word.
+priv fn shell_word(path: str) -> str {
+    if path.is_empty() { return quote(path) }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '/' && c != '-' { return quote(path) }
+    }
+    path.clone()
+}
+
+/// `text` in single quotes for a POSIX shell.
+priv fn quote(text: str) -> str { "'${text.replace("'", r"'\''")}'" }

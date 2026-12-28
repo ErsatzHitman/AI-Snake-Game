@@ -1,0 +1,79 @@
+/// The windows and displays a click on the capture screen selects, front to back: the first target
+/// under the pointer wins.
+namespace capture
+
+/// The windows of one display, in image pixels from its corner. `windows` and `display` share the
+/// window system's coordinates, `scale` image pixels to each. Slivers up to 8 wide or high are left
+/// out; the whole display comes last.
+pub fn display_targets(windows: [Rect], display: Rect, scale: f32) -> Vec<Rect> {
+    if !is_desktop(display) { return [] }
+    let k = display_scale(scale)
+    let out: Vec<Rect> = []
+    for w in windows {
+        let r = w.clip(display)
+        if r.is_empty() || r.width() <= 8 || r.height() <= 8 { continue }
+        let r = r.offset(-display.left, -display.top)
+        out.push(rect(scaled_by(r.left, k), scaled_by(r.top, k), scaled_by(r.right, k), scaled_by(r.bottom, k)))
+    }
+    out.push(rect(0, 0, scaled_by(display.width(), k), scaled_by(display.height(), k)))
+    out
+}
+
+priv fn scaled_by(v: i32, k: f32) -> i32 { (v.to_f32() * k).to_i32() }
+
+/// Whether the corners and sides of a desktop's rect are within what window systems have.
+priv fn is_desktop(r: Rect) -> bool {
+    let far = 0x1000_0000
+    !r.is_empty() && r.left > -far && r.top > -far && r.right < far && r.bottom < far
+}
+
+/// A window of a tree listed in order: each window is followed by its children, front to back,
+/// which are one deeper.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TreeWindow {
+    pub area: Rect
+    /// 0 for a top-level window.
+    pub depth: u32
+}
+
+/// The windows of a whole desktop with their child windows (a browser's page area, an editor's
+/// panes), then its displays, in pixels from the desktop's corner. Children come before their
+/// parents, so the innermost window under the pointer wins, clipped to them. Those below 48 px are
+/// left out with all inside them: they are rarely what anyone wants to capture and would make
+/// snapping jumpy.
+pub fn desktop_targets(windows: [TreeWindow], displays: [Rect], desktop: Rect) -> Vec<Rect> {
+    if !is_desktop(desktop) { return [] }
+    let found: Vec<Rect> = []
+    // The windows around the current one, outermost first.
+    let open: Vec<Rect> = []
+    let i: u64 = 0
+    while i < windows.len() {
+        let depth = std.num.min(windows[i].depth.to_u64(), open.len())
+        while open.len() > depth { close_window(mut open, mut found) }
+        let area = windows[i].area
+        let keep = if depth == 0 {
+            !area.is_empty()
+        } else {
+            let parent = open[depth - 1]
+            area = area.clip(parent)
+            // A child that only repeats its parent's area (Chromium's full-window "Intermediate D3D
+            // Window") would shadow the smaller panes beside it.
+            area.right.to_i64() - area.left.to_i64() >= 48 && area.bottom.to_i64() - area.top.to_i64() >= 48 && area != parent
+        }
+        let own = windows[i].depth
+        i += 1
+        if keep {
+            open.push(area)
+        } else {
+            while i < windows.len() && windows[i].depth > own { i += 1 }
+        }
+    }
+    while open.len() > 0 { close_window(mut open, mut found) }
+    for d in displays { found.push(d) }
+    [r.clip(desktop).offset(-desktop.left, -desktop.top) for r in found if !r.clip(desktop).is_empty()]
+}
+
+priv fn close_window(mut open: Vec<Rect>, mut found: Vec<Rect>) {
+    found.push(open[open.len() - 1])
+    open.truncate(open.len() - 1)
+}

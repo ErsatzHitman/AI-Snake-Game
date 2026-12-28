@@ -1,0 +1,157 @@
+namespace capture
+
+priv fn plain() -> BarState { BarState { hover: .None, focus: .None, pressed: .None } }
+
+priv fn bar(scale: f32, buttons: Buttons, state: BarState) -> Sprite {
+    bar_over(bar_base(scale, buttons), scale, buttons, state)
+}
+
+priv fn pixel(s: Sprite, x: i32, y: i32) -> [u8] {
+    let i = (y * s.width + x).to_u64() * 4
+    s.rgba[i..i + 4]
+}
+
+test "bar over cached panel matches one pass" {
+    let (w, h) = bar_size(.Labeled)
+    for state in [
+        plain(),
+        BarState { hover: .Some(.Save), focus: .Some(.Copy), pressed: .None },
+        BarState { hover: .Some(.Edit), focus: .None, pressed: .Some(.Edit) },
+    ] {
+        let composed = bar(2.0, .Labeled, state)
+        let one = panel(w, h, 12.0, 2.0, true, bar_buttons(.Labeled, state))
+        assert (composed.width, composed.height, composed.inset) == (one.width, one.height, one.inset)
+        let worst: i32 = 0
+        for i in 0..one.rgba.len() {
+            worst = std.num.max(worst, (composed.rgba[i].to_i32() - one.rgba[i].to_i32()).abs())
+        }
+        assert worst <= 2
+    }
+}
+
+// Each button's icon-and-label ink should sit visually centered: the gaps to the button's edges may
+// differ by the optical allowance, not by a mismeasured label.
+test "button content looks centered" {
+    let k: f32 = 2.0
+    for buttons in [Buttons.Labeled, .IconOnly] {
+        let s = bar(k, buttons, plain())
+        for span in button_spans(buttons) {
+            let left = (span.x * k).to_i32() + s.inset
+            let right = ((span.x + span.width) * k).to_i32() + s.inset
+            let first = right
+            let last = left
+            for x in left..right {
+                for y in 0..s.height {
+                    let p = pixel(s, x, y)
+                    if p[3] == 255 && p[0] > 200 && p[1] > 200 {
+                        first = std.num.min(first, x)
+                        last = std.num.max(last, x)
+                    }
+                }
+            }
+            assert first < last
+            let gap = ((first - left) - (right - 1 - last)).to_f32() / k
+            assert gap.abs() <= 2.0
+        }
+    }
+}
+
+test "bar renders at scale" {
+    let s = bar(1.5, .Labeled, BarState { hover: .Some(.Save), focus: .Some(.Copy), pressed: .None })
+    let (w, h) = bar_size(.Labeled)
+    assert s.inset == 18
+    assert s.content_width() == (w * 1.5).ceil().to_i32() && s.content_height() == (h * 1.5).ceil().to_i32()
+    // Text and icons put light pixels on the dark panel.
+    let light = false
+    for i in 0..s.rgba.len() / 4 {
+        if s.rgba[i * 4] > 230 && s.rgba[i * 4 + 3] == 255 { light = true }
+    }
+    assert light
+}
+
+test "loupe badge renders swatch" {
+    let s = loupe_badge(1.0, at(1240, 680), model.rgb(0x22cc44))
+    assert (s.width, s.height, s.inset) == (120, 42, 0)
+    let swatch = pixel(s, 13, 12)
+    assert swatch[1] > 180 && swatch[0] < 60 && swatch[2] < 90
+    // The hex digits put bright pixels on the upper row.
+    let bright = false
+    for y in 0i32..22 {
+        for x in 24i32..90 {
+            let p = pixel(s, x, y)
+            if p[0] > 220 && p[1] > 220 && p[2] > 220 { bright = true }
+        }
+    }
+    assert bright
+    // Long coordinates widen it.
+    assert loupe_badge(1.0, at(10240, 10680), model.rgb(0)).width == 120
+    assert loupe_badge(1.0, at(-100000, -100000), model.rgb(0)).width == 132
+}
+
+test "the shadow fades out inside the margin" {
+    let s = countdown(1.0, 3)
+    assert (s.width, s.height, s.inset) == (64, 64, 12)
+    // Deeper under the panel than over it, and light at the sprite's border.
+    let (over, under) = (pixel(s, 32, 9)[3], pixel(s, 32, 54)[3])
+    assert under > over && over > 0
+    assert pixel(s, 0, 0)[3] < 6 && pixel(s, 63, 0)[3] < 6
+    // Left and right match.
+    for y in 0i32..64 {
+        for x in 0i32..12 { assert (pixel(s, x, y)[3].to_i32() - pixel(s, 63 - x, y)[3].to_i32()).abs() <= 1 }
+    }
+}
+
+test "every sprite is premultiplied" {
+    for k in [0.5f32, 1.0f32, 1.25f32, 3.0f32] {
+        for s in [
+            bar(k, .Labeled, BarState { hover: .Some(.Edit), focus: .Some(.Save), pressed: .None }),
+            badge(k, size_text(934, 583)),
+            countdown(k, 10),
+            activation_prompt(k),
+            logo(48, model.rgb(0xe07a95)),
+        ] {
+            assert s.rgba.len() == (s.width * s.height * 4).to_u64()
+            for i in 0..s.rgba.len() / 4 {
+                let a = s.rgba[i * 4 + 3]
+                assert s.rgba[i * 4] <= a && s.rgba[i * 4 + 1] <= a && s.rgba[i * 4 + 2] <= a
+            }
+        }
+    }
+}
+
+test "panel sizes" {
+    assert badge(1.0, "934 × 583").width == 81
+    assert badge(2.0, "934 × 583").height == 48
+    assert activation_prompt(1.0).width == 184
+    assert logo(16, model.rgb(0)).width == 16
+    assert logo(0, model.rgb(0)).width == 1
+}
+
+test "size text" { assert size_text(1920, 1080) == "1920 × 1080" }
+
+test "linear light and back keeps the ends" {
+    let (linear, encoded) = (linear_table(), encoded_table())
+    assert linear[0] == 0 && linear[255] == 255 && linear[128] == 55 && linear[46] == 7
+    assert encoded[0] == 0 && encoded[255] == 255 && encoded[1] == 13 && encoded[55] == 128
+}
+
+test "a blurred dot spreads evenly and keeps its weight" {
+    let plane = Vec.filled<u8>(41 * 41, 0)
+    for y in 18..23 {
+        for x in 18..23 { plane[y * 41 + x] = 255 }
+    }
+    blur(mut plane, 41, 41, 3.0)
+    let sum: u32 = 0
+    for v in plane { sum += v.to_u32() }
+    assert sum > 5800 && sum < 7000
+    for y in 0..41u64 {
+        for x in 0..41u64 {
+            assert (plane[y * 41 + x].to_i32() - plane[(40 - y) * 41 + 40 - x].to_i32()).abs() <= 1
+        }
+    }
+}
+
+test "straight alpha brings the color back" {
+    let s = Sprite { width: 3, height: 1, inset: 0, rgba: [64, 32, 0, 128, 0, 0, 0, 0, 9, 8, 7, 255] }
+    assert s.straight() == [128, 64, 0, 128, 0, 0, 0, 0, 9, 8, 7, 255]
+}

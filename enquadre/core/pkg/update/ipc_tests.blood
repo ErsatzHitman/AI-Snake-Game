@@ -1,0 +1,85 @@
+namespace update
+
+test "reply ids can't name another path" {
+    for good in ["1234-1", "a_B-9", "012345678901234567890123456789012345678901234567"] { assert is_reply_id(good) }
+    for bad in ["", "../evil", "a.b", "a b", "é", "0123456789012345678901234567890123456789012345678"] { assert !is_reply_id(bad) }
+}
+
+test "Windows requests round-trip and bad ones are refused" {
+    let request = TrayRequest { reply_id: "1234-1", release: plain_release("0.2.0", "$PAGE/tag/v0.2.0") }
+    let bytes = request.encode()
+    assert TrayRequest.parse(site(), std.bytes.of_str(bytes)) == .Some(request.clone())
+    let evil = TrayRequest { reply_id: "../evil", ..request }
+    assert TrayRequest.parse(site(), std.bytes.of_str(evil.encode())) is .None
+    for bad in ["", "[]", "{}", r#"{"reply_id":"a"}"#, r#"{"reply_id":"a","release":{}}"#, r#"{"reply_id":"a","release":7}"#] {
+        assert TrayRequest.parse(site(), std.bytes.of_str(bad)) is .None
+    }
+    let long = Vec.filled<u8>(MAX_IPC_BYTES + 1, ' ')
+    assert TrayRequest.parse(site(), long) is .None
+    assert parse_socket_request(site(), long) is .None
+}
+
+test "socket requests are one line of JSON" {
+    let release = plain_release("0.2.0", "$PAGE/tag/v0.2.0")
+    let line = "${release.to_json()}\n"
+    assert parse_socket_request(site(), std.bytes.of_str(line)) == .Some(release)
+    assert parse_socket_request(site(), b"\n"[..]) is .None
+    assert parse_socket_request(site(), b"\xff"[..]) is .None
+}
+
+test "the tray's answer" {
+    assert tray_reply("") == "{\"ok\":true}"
+    assert tray_reply("No \"room\"") == "{\"error\":\"No \\\"room\\\"\",\"ok\":false}"
+    assert read_tray_reply(.Linux, .Some("${tray_reply("")}\n")) == .Completed
+    assert read_tray_reply(.Linux, .Some(tray_reply("Busy."))) == .Error { error: "Busy." }
+    assert read_tray_reply(.Windows, .Some("{}")) == .Error { error: "The update failed in the Enquadre tray." }
+    assert read_tray_reply(.Windows, .Some("[]")) == .Error { error: "The update failed in the Enquadre tray." }
+    assert read_tray_reply(.Windows, .Some("")) == .Error { error: "Unexpected reply from the Enquadre tray." }
+    assert read_tray_reply(.Windows, .None) == .Error { error: "The Enquadre tray did not report an update result." }
+    assert read_tray_reply(.MacOs, .Some(" \n")) == .Error { error: "The Enquadre tray closed before finishing the update." }
+    assert read_tray_reply(.MacOs, .None) == .Error { error: "The Enquadre tray closed before finishing the update." }
+}
+
+test "settings installs alone only when no tray runs" {
+    // A stale socket without a held lock doesn't matter.
+    assert tray_dispatch(false, .NotYet, 0) == .NoTray
+    assert tray_dispatch(false, .NoSocket, 0) == .NoTray
+    // A held lock without a reachable socket must never fall back to a standalone install.
+    assert tray_dispatch(true, .NotYet, 999) == .Retry
+    assert tray_dispatch(true, .NotYet, 1000) == .Error { error: UNREACHABLE }
+    assert tray_dispatch(true, .NoSocket, 0) == .Error { error: UNREACHABLE }
+    assert tray_dispatch(true, .Unsafe, 0) is .Error { .. }
+    assert tray_dispatch(true, .Reached, 0) == .Send
+}
+
+test "copydata results" {
+    assert copydata_error(.Some(COPYDATA_ACCEPTED)) is .None
+    assert copydata_error(.Some(COPYDATA_BUSY)) == .Some("An update is already in progress.")
+    assert copydata_error(.Some(0)) == .Some("The running Enquadre tray rejected the update request.")
+    assert copydata_error(.None) == .Some("The running Enquadre tray did not respond. Update from the tray menu instead.")
+}
+
+test "the socket goes where its path is short and private" {
+    let long = std.text.repeat("x", 96)
+    assert tray_socket(long[..95].clone(), "/run/user/1", "") == .Some(long[..95].clone())
+    assert tray_socket(long, "/run/user/1", "") == .Some("/run/user/1/enquadre-tray.sock")
+    assert tray_socket(long, "", "/tmp/enquadre-1") == .Some("/tmp/enquadre-1/tray.sock")
+    assert tray_socket(long, long, "/tmp/enquadre-1") == .Some("/tmp/enquadre-1/tray.sock")
+    assert tray_socket(long, "", "") is .None && tray_socket(long, "", long) is .None
+}
+
+test "cleanup leaves fresh replies" {
+    assert keeps_leftover("reply-1-1.json", .Some(59))
+    assert !keeps_leftover("reply-1-1.json", .Some(60)) && !keeps_leftover("reply-1-1.json", .None)
+    assert !keeps_leftover("setup-1.tmp", .Some(0))
+}
+
+test "the longest manifest reaches the tray" {
+    let release = Release {
+        manifest: .Some(SignedManifest { sha256sums: std.text.repeat("\x08", MAX_RESPONSE_BYTES / 2), sha256sums_sig: "s", assets: [ReleaseAsset { name: "a", url: "$PAGE/download/v0.2.0/a", size: 1 }] })
+        ..plain_release("0.2.0", "$PAGE/tag/v0.2.0")
+    }
+    assert parse_socket_request(site(), std.bytes.of_str(release.to_json())) is .Some(got) && got == release
+    let request = TrayRequest { reply_id: std.text.repeat("9", 48), release }
+    assert TrayRequest.parse(site(), std.bytes.of_str(request.encode())) is .Some(got) && got == request
+}

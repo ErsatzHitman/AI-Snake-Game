@@ -1,0 +1,89 @@
+namespace update
+
+/// A SemVer 2.0.0 version (major.minor.patch with optional `-prerelease`).
+@derive(Eq, Show, std.Json)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub prerelease: Option<str>
+}
+
+priv fn has_leading_zero(part: str) -> bool { part.len > 1 && part.byte(0) == '0' && is_digits(part) }
+
+priv fn numeric_part(part: str) -> Option<u64> {
+    if part.len == 0 || has_leading_zero(part) || !is_digits(part) { return .None }
+    (try std.num.parse_u64(part)).ok()
+}
+
+/// Parses a version tag such as `"0.1.2"`, `"v0.1.3"`, `"v1.0.0-rc.1"`, or `"0.2.0+meta"`.
+pub fn Version.parse(raw: str) -> Option<Version> {
+    let tag: view str = trimmed(raw)
+    let from: u64 = if tag.len > 0 && (tag.byte(0) == 'v' || tag.byte(0) == 'V') { 1 } else { 0 }
+    let text = tag[from..std.text.find(tag, "+") ?? tag.len]
+    let prerelease: Option<str> = .None
+    let dash = std.text.find(text, "-") ?? text.len
+    if dash < text.len {
+        let pre = text[dash + 1..].clone()
+        for part in std.text.split(pre, ".") { if part.len == 0 || has_leading_zero(part) { return .None } }
+        prerelease = .Some(pre)
+    }
+    let core = text[..dash].clone()
+    let parts = std.text.split(core, ".")
+    if parts.len() != 3 { return .None }
+    let .Some(major) = numeric_part(parts[0]) else { return .None }
+    let .Some(minor) = numeric_part(parts[1]) else { return .None }
+    let .Some(patch) = numeric_part(parts[2]) else { return .None }
+    .Some(Version { major, minor, patch, prerelease })
+}
+
+pub fn Version.text(v: Version) -> str {
+    match v.prerelease {
+        .Some(pre) => "${v.major}.${v.minor}.${v.patch}-$pre",
+        .None => "${v.major}.${v.minor}.${v.patch}",
+    }
+}
+
+priv fn order_of(a: u64, b: u64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+pub fn Version.order(a: Version, b: Version) -> std.Ordering {
+    let major = order_of(a.major, b.major)
+    if major != .Equal { return major }
+    let minor = order_of(a.minor, b.minor)
+    if minor != .Equal { return minor }
+    let patch = order_of(a.patch, b.patch)
+    if patch != .Equal { return patch }
+    match (a.prerelease, b.prerelease) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Greater,
+        (.Some(_), .None) => .Less,
+        (.Some(x), .Some(y)) => order_prereleases(x, y),
+    }
+}
+
+/// Compares two prerelease identifiers. Numbers have no leading zeros and may exceed 64 bits, so
+/// the longer one is larger.
+priv fn order_identifiers(a: str, b: str) -> std.Ordering {
+    match (is_digits(a), is_digits(b)) {
+        (true, false) => .Less,
+        (false, true) => .Greater,
+        (true, true) => if a.len == b.len { std.text.cmp(a, b) } else { order_of(a.len, b.len) },
+        (false, false) => std.text.cmp(a, b),
+    }
+}
+
+/// SemVer 2.0.0 prerelease comparison: dot-separated identifiers, numeric < alphanumeric.
+priv fn order_prereleases(a: str, b: str) -> std.Ordering {
+    let xs = std.text.split(a, ".")
+    let ys = std.text.split(b, ".")
+    for i in 0..std.num.min(xs.len(), ys.len()) {
+        let order = order_identifiers(xs[i], ys[i])
+        if order != .Equal { return order }
+    }
+    order_of(xs.len(), ys.len())
+}
+
+/// True when `candidate` is a newer stable release than `current`.
+pub fn is_stable_update(current: Version, candidate: Version) -> bool {
+    candidate.prerelease is .None && candidate.order(current) == .Greater
+}

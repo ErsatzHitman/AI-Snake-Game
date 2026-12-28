@@ -1,0 +1,268 @@
+/// Shapes: what they are, where they reach, and how handles resize them.
+namespace model
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// The color of `0xRRGGBB`. Higher bits are ignored.
+pub fn rgb(hex: u32) -> Rgb { Rgb { r: (hex >> 16).to_u8(), g: (hex >> 8).to_u8(), b: hex.to_u8() } }
+
+/// The color as `0xRRGGBB`.
+pub fn Rgb.hex(c: Rgb) -> u32 { (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32() }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RedactStyle {
+    Pixelate
+    Blur
+    Black
+}
+
+/// Fills and text backgrounds are `0xRRGGBB`.
+@derive(Eq, Show, std.Json)
+pub enum Kind {
+    Pen { points: Vec<Pt> }
+    Arrow { a: Pt, b: Pt }
+    Line { a: Pt, b: Pt }
+    /// An outline with an optional solid RGB fill.
+    Rectangle { rect: Rect, fill: Option<u32> }
+    Circle { rect: Rect, fill: Option<u32> }
+    /// Translucent box that keeps text readable (the ShareX highlight).
+    Highlight { rect: Rect }
+    /// Text with its top-left corner at the point. Text stays upright when the image rotates.
+    Text { at: Pt, text: str, background: Option<u32> }
+    /// Redaction box, style, strength (0..1), and whether to redact outside the box.
+    Redact { rect: Rect, style: RedactStyle, strength: f32, outside: bool }
+    /// Dims everything outside the box.
+    Spotlight { rect: Rect }
+    /// A numbered step marker: a filled disc with its number, centered on the point.
+    Step { at: Pt, number: u32 }
+    /// A pasted or dropped picture stretched over the box. `layer` names its pixels, which the
+    /// editor keeps in a table, in source orientation like the capture, so the layer turns and
+    /// flips with the image. Undo steps and duplicates share an id, and equal ids are equal pixels.
+    Image { rect: Rect, layer: u64 }
+}
+
+/// An image layer's side is at most this many times the oriented image's.
+pub const LAYER_MAX: f32 = 2.0
+
+/// Text height relative to the stroke size, as in edit.here.
+pub const TEXT_SIZE_FACTOR: f32 = 5.0
+
+@derive(Eq, Show, std.Json)
+pub struct Shape {
+    pub kind: Kind
+    /// A manual crop clips existing text and pictures until they are repositioned.
+    pub crop_with_source: bool
+    pub color: Rgb
+    /// Stroke width in pixels. Text uses `size * TEXT_SIZE_FACTOR` as its font size.
+    pub size: f32
+}
+
+/// Where a new `width` x `height` layer goes on an image of size `image`: around the drop point
+/// at native size, subject to the same limit as resizing, on whole pixels.
+pub fn layer_rect(width: u32, height: u32, image: Size, center: Pt) -> Rect {
+    let w = std.num.max(width, 1).to_f32()
+    let h = std.num.max(height, 1).to_f32()
+    let scale = (LAYER_MAX * image.w / w).min(LAYER_MAX * image.h / h).min(1.0)
+    let w = (w * scale).round().max(1.0)
+    let h = (h * scale).round().max(1.0)
+    Rect { x: (center.x - w / 2.0).round(), y: (center.y - h / 2.0).round(), w, h }
+}
+
+/// The same shape with every point passed through `f`. Rects map by two opposite corners, which
+/// is exact for the quarter turns and flips used here.
+pub fn Shape.map(s: Shape, f: Pt -> Pt) -> Shape {
+    let kind: Kind = match s.kind {
+        .Pen(points) => .Pen([f(p) for p in points])
+        .Arrow { a, b } => .Arrow { a: f(a), b: f(b) }
+        .Line { a, b } => .Line { a: f(a), b: f(b) }
+        .Rectangle { rect, fill } => .Rectangle { rect: map_rect(rect, f), fill }
+        .Circle { rect, fill } => .Circle { rect: map_rect(rect, f), fill }
+        .Highlight(rect) => .Highlight(map_rect(rect, f))
+        .Text { at, text, background } => .Text { at: f(at), text: text.clone(), background }
+        .Redact { rect, style, strength, outside } => .Redact { rect: map_rect(rect, f), style, strength, outside }
+        .Spotlight(rect) => .Spotlight(map_rect(rect, f))
+        .Step { at, number } => .Step { at: f(at), number }
+        .Image { rect, layer } => .Image { rect: map_rect(rect, f), layer }
+    }
+    Shape { kind, crop_with_source: s.crop_with_source, color: s.color, size: s.size }
+}
+
+priv fn map_rect(r: Rect, f: Pt -> Pt) -> Rect { Rect.spanning(f(r.origin()), f(pt(r.right(), r.bottom()))) }
+
+pub fn Shape.font_size(s: Shape) -> f32 { s.size * TEXT_SIZE_FACTOR }
+
+/// A step marker's radius: it grows with the stroke size so markers match the arrows.
+pub fn Shape.step_radius(s: Shape, scale: f32) -> f32 { 7.0 * scale + s.size * 2.0 }
+
+/// The box this shape resizes by: rect shapes and image layers. Arrows and lines resize by their ends.
+pub fn Shape.rect(s: Shape) -> Option<Rect> {
+    match s.kind {
+        .Rectangle { rect, .. } | .Circle { rect, .. } => .Some(rect)
+        .Highlight(rect) | .Spotlight(rect) => .Some(rect)
+        .Redact { rect, .. } | .Image { rect, .. } => .Some(rect)
+        .Pen(_) | .Arrow { .. } | .Line { .. } | .Text { .. } | .Step { .. } => .None
+    }
+}
+
+/// Replaces the box of a shape that has one (see [[Shape.rect]]); other shapes stay as they are.
+pub fn Shape.set_rect(mut s: Shape, rect: Rect) {
+    let kind: Kind = match s.kind {
+        .Rectangle { fill, .. } => .Rectangle { rect, fill }
+        .Circle { fill, .. } => .Circle { rect, fill }
+        .Highlight(_) => .Highlight(rect)
+        .Redact { style, strength, outside, .. } => .Redact { rect, style, strength, outside }
+        .Spotlight(_) => .Spotlight(rect)
+        .Image { layer, .. } => .Image { rect, layer }
+        .Pen(_) | .Arrow { .. } | .Line { .. } | .Text { .. } | .Step { .. } => return
+    }
+    s.kind = kind
+}
+
+/// Bounds including stroke width, in the shape's own space.
+///
+/// Fonts belong to the `render` package, which depends on this one, so the caller lends its text
+/// measure: `measure(text, font_size)` is the size of the text's line box, `render.text_size` in
+/// the app. It runs once for a [[Kind.Text]] and never for another shape.
+///
+/// A pen stroke without points has nothing to bound and answers an empty rect.
+pub fn Shape.bounds(s: Shape, measure: (str, f32) -> Size) -> Rect {
+    let pad = s.size / 2.0
+    match s.kind {
+        .Pen(points) => {
+            if points.is_empty() { return Rect.spanning(pt(0.0, 0.0), pt(0.0, 0.0)) }
+            let all = Rect.spanning(points[0], points[0])
+            for p in points { all = all.union(Rect.spanning(p, p)) }
+            all.grow(pad)
+        }
+        .Arrow { a, b } => {
+            let (_, head) = arrow_head(s.size, 1.0)
+            // The head has a border of its own.
+            Rect.spanning(a, b).grow(head + arrow_head_edge(s.size, 1.0))
+        }
+        .Text { at, text, background } => {
+            let font = s.font_size()
+            let size = measure(text, font)
+            // The line box already includes vertical leading. Pad the sides without moving the caret.
+            let pad: f32 = if background.is_some() { font * 0.2 } else { 0.0 }
+            Rect { x: at.x - pad, y: at.y, w: size.w.max(font * 0.3) + 2.0 * pad, h: size.h }
+        }
+        .Line { a, b } => Rect.spanning(a, b).grow(pad)
+        .Rectangle { rect, .. } | .Circle { rect, .. } => rect.grow(pad)
+        .Highlight(rect) | .Spotlight(rect) => rect
+        .Redact { rect, .. } | .Image { rect, .. } => rect
+        .Step { at, .. } => {
+            let r = s.step_radius(1.0)
+            Rect { x: at.x - r, y: at.y - r, w: 2.0 * r, h: 2.0 * r }
+        }
+    }
+}
+
+/// Whether `p` touches the shape, within `tolerance` pixels. `measure` is as in [[Shape.bounds]].
+pub fn Shape.hit(s: Shape, p: Pt, tolerance: f32, measure: (str, f32) -> Size) -> bool {
+    let reach = s.size / 2.0 + tolerance
+    match s.kind {
+        .Pen(points) => {
+            if points.len() == 1 { return distance(p, points[0], points[0]) <= reach }
+            for i in 1..points.len() {
+                if distance(p, points[i - 1], points[i]) <= reach { return true }
+            }
+            false
+        }
+        .Arrow { a, b } => distance(p, a, b) <= reach || hit_arrow_head(p, a, b, s.size, tolerance)
+        .Line { a, b } => distance(p, a, b) <= reach
+        .Circle { rect, fill } => {
+            let edge = p.sub(rect.center()).length() - rect.w / 2.0
+            edge <= reach && (fill.is_some() || edge >= -reach)
+        }
+        .Rectangle { rect, fill } => {
+            // A small box is all stroke: nothing is left inside.
+            let open = rect.w.min(rect.h) > 2.0 * reach && rect.contains(p, -reach)
+            rect.contains(p, reach) && (fill.is_some() || !open)
+        }
+        .Text { .. } => s.bounds(measure).contains(p, tolerance)
+        .Step { at, .. } => distance(p, at, at) <= s.step_radius(1.0) + tolerance
+        .Highlight(rect) | .Spotlight(rect) => rect.contains(p, tolerance)
+        .Redact { rect, .. } | .Image { rect, .. } => rect.contains(p, tolerance)
+    }
+}
+
+/// Whether a just-drawn shape is big enough to keep.
+pub fn Shape.is_visible(s: Shape) -> bool {
+    match s.kind {
+        .Pen(_) | .Step { .. } => true
+        .Arrow { a, b } | .Line { a, b } => a.sub(b).length() >= 2.0
+        .Text { text, .. } => !is_blank(text)
+        .Rectangle { rect, .. } | .Circle { rect, .. } => is_box(rect)
+        .Highlight(rect) | .Spotlight(rect) => is_box(rect)
+        .Redact { rect, .. } | .Image { rect, .. } => is_box(rect)
+    }
+}
+
+priv fn is_box(r: Rect) -> bool { r.w >= 2.0 && r.h >= 2.0 }
+
+/// Whether `text` holds nothing but Unicode white space.
+priv fn is_blank(text: str) -> bool {
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+/// Resize handles: the box corners, or the two ends of a line or arrow. Text and pen strokes only move.
+pub fn Shape.handles(s: Shape) -> Vec<Pt> {
+    if s.kind is .Arrow { a, b } | .Line { a, b } { return [a, b] }
+    let .Some(r) = s.rect() else { return [] }
+    [p for p in r.corners()]
+}
+
+/// Moves handle `index` (from [[Shape.handles]]) from its drag-start corner `from` to `p`, keeping
+/// a box's opposite corner `fixed`. Image layers keep their bitmap aspect ratio, so a picture never
+/// stretches, and stay within [[LAYER_MAX]] times `orient.size()`.
+///
+/// `bitmap` is the width and height of the layer's stored pixels, from the editor's table. Only
+/// a [[Kind.Image]] reads it; pass `(0, 0)` for another shape.
+pub fn Shape.drag_handle(mut s: Shape, index: u64, fixed: Pt, from: Pt, p: Pt, orient: Orient, bitmap: (u32, u32)) {
+    let kind: Kind = match s.kind {
+        .Arrow { a, b } => if index == 0 { .Arrow { a: p, b } } else { .Arrow { a, b: p } }
+        .Line { a, b } => if index == 0 { .Line { a: p, b } } else { .Line { a, b: p } }
+        .Circle { fill, .. } => .Circle { rect: Rect.square(fixed, p), fill }
+        .Image { layer, .. } => .Image { rect: resized_layer(fixed, from, p, orient, bitmap), layer }
+        .Pen(_) | .Text { .. } | .Step { .. } => return
+        .Rectangle { .. } | .Highlight(_) | .Redact { .. } | .Spotlight(_) => {
+            s.set_rect(Rect.spanning(fixed, p))
+            return
+        }
+    }
+    s.kind = kind
+}
+
+priv fn resized_layer(fixed: Pt, from: Pt, p: Pt, orient: Orient, bitmap: (u32, u32)) -> Rect {
+    // Derive the ratio from the source bitmap (swapped on odd quarter turns) so whole-pixel
+    // snapping on commit cannot drift the aspect ratio across resizes. Scale relative to the
+    // grabbed corner's starting box so a dimension clamped to 1 px on commit cannot cause a jump
+    // on the next drag; the 4 px floor keeps the ratio from collapsing at zero size, and the cap
+    // comes last so neither side can pass LAYER_MAX times the image.
+    let (bw, bh) = bitmap
+    let odd = orient.turns % 2 == 1
+    let lw: u32 = if odd { bh } else { bw }
+    let lh: u32 = if odd { bw } else { bh }
+    let aspect = std.num.max(lw, 1).to_f32() / std.num.max(lh, 1).to_f32()
+    let image = orient.size()
+    let d = p.sub(fixed)
+    let start = pt((from.x - fixed.x).abs(), (from.y - fixed.y).abs())
+    let raw_w: f32 = if start.x > 0.0 && start.y > 0.0 {
+        let base_w = start.x.min(start.y * aspect)
+        base_w * (d.x.abs() / start.x).max(d.y.abs() / start.y)
+    } else {
+        d.x.abs().max(d.y.abs() * aspect)
+    }
+    let widest = (LAYER_MAX * image.w).min(LAYER_MAX * image.h * aspect)
+    let w = raw_w.max(4.0).min(widest)
+    let h = w / aspect
+    Rect.spanning(fixed, pt(fixed.x + w.copysign(d.x), fixed.y + h.copysign(d.y)))
+}

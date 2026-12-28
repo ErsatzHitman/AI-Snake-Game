@@ -1,0 +1,73 @@
+namespace model
+
+test "rects span two corners in any order" {
+    let r = Rect { x: 1.0, y: 2.0, w: 3.0, h: 4.0 }
+    assert Rect.spanning(pt(1.0, 2.0), pt(4.0, 6.0)) == r
+    assert Rect.spanning(pt(4.0, 2.0), pt(1.0, 6.0)) == r
+    assert r.corners() == [pt(1.0, 2.0), pt(4.0, 2.0), pt(4.0, 6.0), pt(1.0, 6.0)]
+    assert r.center() == pt(2.5, 4.0)
+    assert r.offset(pt(-1.0, 1.0)) == Rect { x: 0.0, y: 3.0, w: 3.0, h: 4.0 }
+    assert r.union(Rect { x: 0.0, y: 5.0, w: 1.0, h: 9.0 }) == Rect { x: 0.0, y: 2.0, w: 4.0, h: 12.0 }
+}
+
+test "squares follow the longer distance in the pointer's direction" {
+    assert Rect.square(pt(10.0, 10.0), pt(13.0, 18.0)) == Rect { x: 10.0, y: 10.0, w: 8.0, h: 8.0 }
+    assert Rect.square(pt(10.0, 10.0), pt(4.0, 11.0)) == Rect { x: 4.0, y: 10.0, w: 6.0, h: 6.0 }
+    // A pointer level with the corner still picks a side: the sign of +0.0.
+    assert Rect.square(pt(10.0, 10.0), pt(4.0, 10.0)) == Rect { x: 4.0, y: 10.0, w: 6.0, h: 6.0 }
+}
+
+test "contains counts the edges and the pad" {
+    let r = Rect { x: 10.0, y: 10.0, w: 5.0, h: 5.0 }
+    assert r.contains(pt(10.0, 15.0), 0.0)
+    assert !r.contains(pt(9.5, 12.0), 0.0)
+    assert r.contains(pt(9.5, 12.0), 0.5)
+    assert !r.contains(pt(std.f32.NAN, 12.0), 0.5)
+}
+
+test "pixels round half away from zero, clamp and survive any float" {
+    let r = Rect { x: 0.5, y: -3.0, w: 2.0, h: 100.0 }
+    assert r.pixels(40, 30) == PixelRect { x0: 1, y0: 0, x1: 3, y1: 30 }
+    let far = Rect { x: 1e30, y: -1e30, w: 1e30, h: 0.0 }
+    assert far.pixels(40, 30) == PixelRect { x0: 40, y0: 0, x1: 40, y1: 0 }
+    let odd = Rect { x: std.f32.NAN, y: std.f32.INFINITY, w: 1.0, h: 1.0 }
+    assert odd.pixels(40, 30) == PixelRect { x0: 0, y0: 30, x1: 0, y1: 30 }
+    assert far.pixels(std.u32.MAX, 0) == PixelRect { x0: std.u32.MAX, y0: 0, x1: std.u32.MAX, y1: 0 }
+}
+
+test "grow moves every side out" {
+    let r = Rect { x: 0.0, y: 0.0, w: 10.0, h: 3.0 }
+    assert r.grow(2.0) == Rect { x: -2.0, y: -2.0, w: 14.0, h: 7.0 }
+}
+
+test "distance is to the segment, not its line" {
+    let a = pt(0.0, 0.0)
+    let b = pt(10.0, 0.0)
+    assert distance(pt(5.0, 3.0), a, b) == 3.0
+    assert distance(pt(13.0, 4.0), a, b) == 5.0
+    assert distance(pt(-3.0, 4.0), a, b) == 5.0
+    assert distance(pt(3.0, 4.0), a, a) == 5.0
+}
+
+test "arrowheads shrink with short arrows and keep their shape" {
+    assert arrow_head(1.0, 1.0) == (10.0, 6.0)
+    assert arrow_head(10.0, 1.0) == (40.0, 24.0)
+    let long = arrow_head_corners(pt(0.0, 0.0), pt(100.0, 0.0), 5.0, 1.0)
+    assert long.length == 20.0
+    assert long.corners == [pt(100.0, 0.0), pt(80.0, 12.0), pt(80.0, -12.0)]
+    let short = arrow_head_corners(pt(0.0, 0.0), pt(10.0, 0.0), 5.0, 1.0)
+    assert (short.length - 6.0).abs() < 1e-5
+    assert (short.corners[1].y - 3.6).abs() < 1e-5
+}
+
+test "points in the arrowhead's triangle and border hit" {
+    let from = pt(20.0, 60.0)
+    let to = pt(175.0, 60.0)
+    assert hit_arrow_head(pt(150.0, 60.0), from, to, 12.0, 0.0)
+    assert hit_arrow_head(to, from, to, 12.0, 0.0)
+    // The border strokes 2 px past the tip.
+    assert hit_arrow_head(pt(176.9, 60.0), from, to, 12.0, 0.0)
+    assert !hit_arrow_head(pt(177.5, 60.0), from, to, 12.0, 0.0)
+    assert !hit_arrow_head(pt(50.0, 60.0), from, to, 12.0, 0.0)
+    assert !hit_arrow_head(to, to, to, 12.0, 100.0)
+}

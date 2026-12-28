@@ -1,0 +1,657 @@
+/// What buttons and keys do.
+namespace edit
+
+/// One key press. `ctrl` is also Command.
+@derive(Eq, Show)
+priv struct Stroke {
+    key: str
+    ctrl: bool
+    shift: bool
+    alt: bool
+}
+
+priv fn apply(mut s: Session, action: Action) {
+    if !(action is .FormatMenu | .SetFormat(_) | .Quality(_)) { s.format_menu = false }
+    // The picker belongs to the selected annotation, never the tool revealed by deleting it.
+    if s.selected.is_some() && action is .Delete | .Undo | .Redo {
+        s.picker = .None
+        s.editing_fill = false
+    }
+    if ends_gesture(action) { end_gesture(mut s) }
+    // The text being typed is an undo step of its own.
+    if changes_frame(action) { finish_text(mut s) }
+    match action {
+        .Tool(tool) => return set_tool(mut s, tool)
+        .Shape(shape) => {
+            s.shape_tool = shape
+            s.selected = .None
+            return set_tool(mut s, .Shapes)
+        }
+        // An image on the clipboard becomes a layer; anything else does nothing.
+        .Paste => return effect(mut s, .PasteImage)
+        .Copy => {
+            s.copy_request += 1
+            s.notice = .None
+            finish_text(mut s)
+            effect(mut s, .CopyImage(s.copy_request))
+        }
+        .Save => save(mut s, s.settings.ask_save)
+        .SaveAs => save(mut s, true)
+        .CopyText => return copy_text(mut s)
+        .ReadText(engine) => return read_text(mut s, engine)
+        .FormatMenu => {
+            if !s.format_menu { cover_fields(mut s) }
+            s.format_menu = !s.format_menu
+        }
+        .SetFormat(format) => {
+            s.format = format
+            s.format_menu = false
+            // The menu item disappears with the menu; keep shortcuts working.
+            focus_editor(mut s)
+        }
+        .Shortcuts => {
+            if !s.shortcuts { cover_fields(mut s) }
+            s.shortcuts = !s.shortcuts
+        }
+        .Repository => effect(mut s, .OpenRepository)
+        .StarGitHub => {
+            effect(mut s, .OpenRepository)
+            answer_star(mut s)
+        }
+        .StarDismiss => answer_star(mut s)
+        .Quality(step) => {
+            let quality = std.num.clamp(s.settings.quality.to_i64() + std.num.clamp(step, -100, 100), 10, 100).to_u8()
+            s.settings.quality = quality
+            effect(mut s, .SetQuality(quality))
+        }
+        .Undo => {
+            drop_gesture(mut s)
+            finish_text(mut s)
+            s.editor.undo()
+            s.selected = .None
+        }
+        .Redo => {
+            drop_gesture(mut s)
+            // What was typed is an edit: it stays, and leaves nothing to redo.
+            finish_text(mut s)
+            s.editor.redo()
+            s.selected = .None
+        }
+        .Zoom(direction) => {
+            let factor: f32 = if direction > 0 { 1.25 } else { 0.8 }
+            // A long image can fit below the smallest step. Zooming out must not enlarge it.
+            let zoom = s.placement().zoom
+            s.zoom = .Some((zoom * factor).clamp(zoom.min(0.05), zoom.max(16.0)))
+        }
+        .Fit => {
+            s.zoom = .None
+            s.pan = model.pt(0.0, 0.0)
+        }
+        .Actual => s.zoom = .Some(1.0 / s.scale)
+        .Rotate => {
+            finish_text(mut s)
+            let size = s.editor.orient().size()
+            s.editor.edit()
+            s.editor.doc.rotate(size)
+            s.editor.commit()
+        }
+        .Flip => {
+            finish_text(mut s)
+            let size = s.editor.orient().size()
+            s.editor.edit()
+            s.editor.doc.flip(size)
+            s.editor.commit()
+        }
+        .Reset => {
+            finish_text(mut s)
+            s.editor.edit()
+            s.editor.doc.turns = 0
+            s.editor.doc.flip = false
+            s.editor.doc.crop = .None
+            s.editor.doc.source_clip = .None
+            s.editor.commit()
+        }
+        .EditFill(on) => {
+            s.editing_fill = on && can_fill(s)
+            s.picker = .None
+            return
+        }
+        .ClearFill => {
+            s.picker = .None
+            set_fill(mut s, .None, true)
+        }
+        .Color(color) => {
+            s.picker = .None
+            pick(mut s, color & 0xffffff, true)
+        }
+        .Picker => {
+            if s.picker.is_some() {
+                s.picker = .None
+                s.hex_select_all = false
+                focus_editor(mut s)
+            } else {
+                commit_composition(mut s)
+                sync_picker(mut s)
+            }
+        }
+        .CopyColor(color) => {
+            return copy_hex(mut s, color & 0xffffff)
+        }
+        .SampleColor => {
+            commit_composition(mut s)
+            s.picker = .None
+            s.hex_select_all = false
+            if s.sampling_return.is_none() { s.sampling_return = .Some(s.tool) }
+            s.hover_sample = .None
+            s.tool = .ColorPicker
+            focus_editor(mut s)
+            // Sampling shows the output, not the crop tool's canvas.
+            return changed(mut s)
+        }
+        .GradientStop(stop) => s.gradient_stop = std.num.min(stop, 1)
+        .Outside(on) => {
+            s.outside = on
+            restyle(mut s, { mut shape =>
+                if shape.kind is .Redact { rect, style, strength, .. } {
+                    shape.kind = .Redact { rect, style, strength, outside: on }
+                }
+            })
+        }
+        .Style(style) => {
+            s.redact = style
+            restyle(mut s, { mut shape =>
+                if shape.kind is .Redact { rect, strength, outside, .. } {
+                    shape.kind = .Redact { rect, style, strength, outside }
+                }
+            })
+        }
+        .Aspect(index) => {
+            if index < ASPECTS.len() {
+                s.aspect = index
+                apply_aspect(mut s)
+            }
+        }
+        .CropDone => return set_tool(mut s, .Select)
+        .Background(background) => set_background(mut s, background)
+        .FrameOn => {
+            s.editor.edit()
+            s.editor.doc.frame.enabled = !s.editor.doc.frame.enabled
+            s.editor.commit()
+        }
+        .Shadow => {
+            s.editor.edit()
+            s.editor.doc.frame.shadow = !s.editor.doc.frame.shadow
+            s.editor.commit()
+        }
+        .Forward => reorder(mut s, true)
+        .Backward => reorder(mut s, false)
+        .Duplicate => duplicate(mut s)
+        .Delete => delete_selected(mut s)
+        .Adjust { slider, delta } => {
+            let step: f32 = match slider {
+                .Size => 1.0 / 23.0
+                .Strength => 0.05
+                .Padding => 4.0 / s.max_padding()
+                _ => 2.0 / 120.0
+            }
+            set_slider(mut s, slider, s.slider_value(slider).0 + step * delta.to_f32())
+            commit_unless_typing(mut s)
+        }
+    }
+    store_prefs(mut s)
+    if s.picker is .Some(hsv) && hsv_to_rgb(hsv) != s.current_color() { sync_picker(mut s) }
+    changed(mut s)
+}
+
+/// Whether an action changes the document, takes it out, or puts another tool or color under the pointer. A
+/// gesture in progress is finished first: what it drew is its own undo step, and it can't go on in
+/// a document that turned around it.
+/// Undo, Redo and Delete drop the gesture instead.
+priv fn ends_gesture(action: Action) -> bool {
+    action is .Tool(_) | .Shape(_) | .Copy | .Save | .SaveAs | .CopyText | .ReadText(_) | .Rotate | .Flip | .Reset | .Color(_) | .ClearFill
+        | .Style(_) | .Outside(_) | .Aspect(_) | .CropDone | .Background(_) | .FrameOn | .Shadow | .Forward | .Backward
+        | .Duplicate | .Adjust { .. } | .SampleColor | .Picker | .EditFill(_) | .GradientStop(_)
+}
+
+priv fn changes_frame(action: Action) -> bool {
+    if action is .Adjust { slider, .. } { return slider is .Padding | .Radius }
+    action is .Aspect(_) | .Background(_) | .FrameOn | .Shadow
+}
+
+/// Gives the keyboard back to the text after a click on a control.
+priv fn refocus_typing(mut s: Session) {
+    if s.takes_text() { focus_editor(mut s) }
+}
+
+/// Whether the platform's text input goes to the text being typed.
+pub fn Session.takes_text(s: Session) -> bool {
+    s.typing.is_some() && !s.format_menu && !s.shortcuts && s.ocr_prompt.is_none() && s.sampling_return.is_none() && !s.hex_focused
+}
+
+/// A sheet opens over the text and the hex field: neither gets keys until it closes.
+priv fn cover_fields(mut s: Session) {
+    commit_composition(mut s)
+    if s.hex_focused { focus_editor(mut s) }
+}
+
+priv fn sync_picker(mut s: Session) {
+    let color = s.current_color()
+    s.picker = .Some(rgb_to_hsv(color))
+    s.hex_input = format_hex(color)
+    s.hex_select_all = false
+}
+
+/// Edits can continue while a file dialog is open. Remember exactly what gets saved.
+priv fn save(mut s: Session, ask: bool) {
+    finish_text(mut s)
+    let id = s.next_save
+    s.next_save += 1
+    if s.saves.len() >= SAVES_MAX { s.saves.try_remove(0) }
+    s.saves.push(Snapshot { id, document: s.editor.doc.clone() })
+    effect(mut s, .SaveImage { snapshot: id, format: s.format, ask })
+}
+
+// ---- text recognition ------------------------------------------------------------------------
+
+priv fn copy_text(mut s: Session) {
+    if s.ocr_status.is_some() { return }
+    finish_text(mut s)
+    if s.settings.paddle.is_none() { return read_text(mut s, .System) }
+    if s.settings.ocr_engine is .Some(engine) { return read_text(mut s, engine) }
+    s.ocr_prompt = .Some(OcrPrompt { choice: .System, error: .None })
+    focus_editor(mut s)
+    changed(mut s)
+}
+
+priv fn read_text(mut s: Session, engine: OcrEngine) {
+    if s.ocr_status.is_some() { return }
+    if s.ocr_prompt.is_some() {
+        s.ocr_prompt = .None
+        s.settings.ocr_engine = .Some(engine)
+        effect(mut s, .SetOcrEngine(engine))
+    }
+    let download = engine is .Paddle && s.settings.paddle == .Some(false)
+    s.ocr_status = .Some(if download { "Downloading PaddleOCR…" } else { "Reading text…" })
+    s.copy_request += 1
+    effect(mut s, .ReadText { request: s.copy_request, engine, download })
+    refocus_typing(mut s)
+    changed(mut s)
+}
+
+priv fn dismiss_ocr(mut s: Session) {
+    s.ocr_prompt = .None
+    refocus_typing(mut s)
+}
+
+priv fn text_read(mut s: Session, request: u64, engine: OcrEngine, text: Option<str>, error: Option<str>) {
+    s.ocr_status = .None
+    // Reading with PaddleOCR installs it first.
+    if engine is .Paddle && text.is_some() && s.settings.paddle.is_some() { s.settings.paddle = .Some(true) }
+    if s.copy_request != request { return }
+    if error is .Some(message) {
+        if s.settings.paddle.is_none() { return confirm(mut s, "No text recognition") }
+        commit_composition(mut s)
+        s.ocr_prompt = .Some(OcrPrompt { choice: other_engine(engine), error: .Some(message.clone()) })
+        return focus_editor(mut s)
+    }
+    let found: str = if text is .Some(t) { t.clone() } else { "" }
+    if found.is_empty() { return confirm(mut s, "No text found") }
+    effect(mut s, .CopyText { text: found, done: "Copied text", failed: "Could not copy text" })
+}
+
+priv fn other_engine(engine: OcrEngine) -> OcrEngine { if engine is .System { .Paddle } else { .System } }
+
+// ---- the document ----------------------------------------------------------------------------
+
+/// Largest crop of the preset's aspect, centered on the current crop.
+priv fn apply_aspect(mut s: Session) {
+    let .Some(ratio) = aspect_ratio(s.aspect) else { return }
+    let area = s.editor.layout(true).visible
+    let wide = area.w / area.h > ratio
+    let w: f32 = if wide { area.h * ratio } else { area.w }
+    let h: f32 = if wide { area.h } else { area.w / ratio }
+    let center = s.crop_rect().center()
+    s.editor.set_crop(model.Rect {
+        x: (center.x - w / 2.0).min(area.right() - w).max(area.x)
+        y: (center.y - h / 2.0).min(area.bottom() - h).max(area.y)
+        w
+        h
+    })
+    s.editor.commit()
+}
+
+priv fn set_background(mut s: Session, background: model.Background) {
+    if background is .Preset(index) && index >= PRESET_COLORS.len() { return }
+    if !(s.editor.doc.frame.background is .Gradient { .. }) { s.gradient_stop = 0 }
+    s.editor.edit()
+    s.editor.doc.frame.enabled = true
+    s.editor.doc.frame.background = background
+    s.editor.commit()
+}
+
+priv fn reorder(mut s: Session, forward: bool) {
+    finish_text(mut s)
+    let .Some(index) = s.selection() else { return }
+    let last = s.editor.doc.shapes.len() - 1
+    let target: u64 = if forward { std.num.min(index + 1, last) } else { index.saturating_sub(1) }
+    s.editor.edit()
+    if index != target { s.editor.doc.shapes.swap(index, target) }
+    s.editor.commit()
+    s.selected = .Some(target)
+}
+
+priv fn duplicate(mut s: Session) {
+    finish_text(mut s)
+    let .Some(index) = s.selection() else { return }
+    let copy = s.editor.oriented(index).map({ p => p.add(model.pt(10.0, 10.0)) })
+    copy.crop_with_source = false
+    let index = s.editor.push_oriented(copy)
+    s.selected = s.editor.commit_placement(index)
+}
+
+priv fn delete_selected(mut s: Session) {
+    if s.selection().is_none() { return }
+    drop_gesture(mut s)
+    // Undo brings back what was typed.
+    finish_text(mut s)
+    let .Some(index) = s.selection() else { return }
+    s.selected = .None
+    s.editor.edit()
+    let _ = s.editor.doc.shapes.try_remove(index)
+    s.editor.commit()
+}
+
+// ---- keys ------------------------------------------------------------------------------------
+
+/// A key while the editor, not the hex field, has the keyboard. Sets `handled` when it did
+/// something; other keys go on to the platform's text input.
+priv fn press_key(mut s: Session, k: Stroke) {
+    s.handled = true
+    let key: view str = k.key
+    if s.discard is .Some(choice) {
+        match key {
+            "escape" => answer_discard(mut s, .Cancel)
+            "enter" | "space" => answer_discard(mut s, choice)
+            "tab" | "left" | "right" => s.discard = .Some(if choice is .Cancel { .Discard } else { .Cancel })
+            _ => {}
+        }
+        return
+    }
+    if s.ocr_prompt is .Some(prompt) {
+        let choice = prompt.choice
+        let error = prompt.error.clone()
+        match key {
+            "escape" => {
+                end_gesture(mut s)
+                dismiss_ocr(mut s)
+            }
+            "enter" | "space" => apply(mut s, .ReadText(choice))
+            "tab" | "up" | "down" => s.ocr_prompt = .Some(OcrPrompt { choice: other_engine(choice), error })
+            _ => {}
+        }
+        return
+    }
+    // A sheet covers the color sampling and the text being typed.
+    let covered = s.shortcuts || s.format_menu
+    if covered && key == "escape" { return escape(mut s) }
+    if s.sampling_return is .Some(tool) {
+        if key == "escape" {
+            s.sampling_return = .None
+            s.tool = tool
+            s.hover_sample = .None
+            drop_gesture(mut s)
+            // A slider may be in the middle of an edit.
+            if s.typing.is_none() { s.editor.cancel() }
+            refocus_typing(mut s)
+            changed(mut s)
+        }
+        return
+    }
+    if s.typing is .Some(edit) {
+        // Escape ends a slider's drag, too.
+        if key == "escape" { end_gesture(mut s) }
+        // While a composition is active, let the platform input method own every key (Space
+        // converts candidates, Enter commits, Backspace edits preedit, Escape cancels).
+        s.handled = !covered && edit.marked.is_none() && typing_key(mut s, k)
+        return
+    }
+    if key == "escape" { return escape(mut s) }
+    if key == "tab" { return effect(mut s, if k.shift { .FocusPrevious } else { .FocusNext }) }
+    if s.selection() is .Some(index) && nudge(k) is .Some(delta) {
+        end_gesture(mut s)
+        let moved = s.editor.oriented(index).map({ p => p.add(delta) })
+        s.editor.set_oriented(index, moved)
+        s.editor.commit_placement(index)
+        return changed(mut s)
+    }
+    let .Some(action) = action_for(k, s.tool) else {
+        s.handled = false
+        return
+    }
+    apply(mut s, action)
+}
+
+/// How far an arrow key moves the selection.
+priv fn nudge(k: Stroke) -> Option<model.Pt> {
+    let step: f32 = if k.shift { 10.0 } else { 1.0 }
+    match k.key {
+        "left" => .Some(model.pt(-step, 0.0))
+        "right" => .Some(model.pt(step, 0.0))
+        "up" => .Some(model.pt(0.0, -step))
+        "down" => .Some(model.pt(0.0, step))
+        _ => .None
+    }
+}
+
+/// The action of a shortcut.
+priv fn action_for(k: Stroke, tool: Tool) -> Option<Action> {
+    let key: view str = k.key
+    if k.ctrl {
+        return match key {
+            "c" => .Some(if k.shift { .CopyText } else { .Copy })
+            "v" => .Some(.Paste)
+            "s" => .Some(if k.shift { .SaveAs } else { .Save })
+            "e" => .Some(.Save)
+            "z" => .Some(if k.shift { .Redo } else { .Undo })
+            "y" => .Some(.Redo)
+            "d" => .Some(.Duplicate)
+            "]" => .Some(.Forward)
+            "[" => .Some(.Backward)
+            "0" => .Some(.Fit)
+            "1" => .Some(.Actual)
+            "=" | "+" => .Some(.Zoom(1))
+            "-" => .Some(.Zoom(-1))
+            _ => .None
+        }
+    }
+    if k.alt { return .None }
+    match key {
+        "delete" | "backspace" => return .Some(.Delete)
+        "enter" => return if tool is .Crop { .Some(.CropDone) } else { .None }
+        "]" => return .Some(.Rotate)
+        "f" => return .Some(.Flip)
+        "0" => return .Some(.Reset)
+        "=" | "+" => return .Some(.Zoom(1))
+        "-" => return .Some(.Zoom(-1))
+        "z" => return .Some(.Fit)
+        "?" => return .Some(.Shortcuts)
+        _ => {}
+    }
+    if k.shift && key == "r" { return .Some(.Rotate) }
+    if k.shift && key == "/" { return .Some(.Shortcuts) }
+    if key.is_empty() { return .None }
+    let letter = std.text.ascii_upper_str(k.key)
+    for t in TOOLS {
+        if key == t.number || letter == t.letter { return .Some(.Tool(t.tool)) }
+    }
+    .None
+}
+
+/// A key while typing in a text shape. False leaves printable keys, Space and input method
+/// shortcuts to the platform, which sends [[Command.InsertText]].
+priv fn typing_key(mut s: Session, k: Stroke) -> bool {
+    let plain = !k.ctrl && !k.alt
+    let edited = match k.key {
+        "escape" => {
+            finish_text(mut s)
+            true
+        }
+        "enter" => {
+            if k.ctrl {
+                finish_text(mut s)
+                true
+            } else {
+                if k.alt { return false }
+                edit_text(mut s, { mut e, mut text => e.replace_text(mut text, .None, "\n") })
+            }
+        }
+        "v" => {
+            if !k.ctrl || k.alt { return false }
+            effect(mut s, .PasteText)
+            false
+        }
+        "backspace" => {
+            if !plain { return false }
+            try_edit_text(mut s, { mut e, mut text => e.backspace(mut text) })
+        }
+        "delete" => {
+            if !plain { return false }
+            try_edit_text(mut s, { mut e, mut text => e.delete_forward(mut text) })
+        }
+        "left" | "right" | "home" | "end" => {
+            if !plain { return false }
+            match k.key {
+                "left" => move_caret(mut s, { mut e, text => e.move_left(text) })
+                "right" => move_caret(mut s, { mut e, text => e.move_right(text) })
+                "home" => move_caret(mut s, { mut e, text => e.move_line_start(text) })
+                _ => move_caret(mut s, { mut e, text => e.move_line_end(text) })
+            }
+            false
+        }
+        _ => return false
+    }
+    if edited { changed(mut s) }
+    true
+}
+
+/// Pastes clipboard text into the text being typed.
+priv fn paste_text(mut s: Session, pasted: str) {
+    let text = pasted.replace("\r\n", "\n").replace("\r", "\n")
+    if text.is_empty() { return }
+    if edit_text(mut s, { mut e, mut buffer => e.replace_text(mut buffer, .None, text) }) { changed(mut s) }
+}
+
+/// Escape closes the topmost thing: a panel, a drag, the selection, then the window.
+priv fn escape(mut s: Session) {
+    if s.shortcuts || s.picker.is_some() || s.format_menu {
+        end_gesture(mut s)
+        s.shortcuts = false
+        s.picker = .None
+        s.hex_select_all = false
+        s.format_menu = false
+        refocus_typing(mut s)
+    } else if s.drag != .None {
+        drop_gesture(mut s)
+        s.editor.cancel()
+    } else if s.selected.is_some() {
+        s.selected = .None
+    } else if s.editor.has_unsaved_edits() && s.settings.confirm_discard {
+        s.discard = .Some(.Cancel)
+        return focus_editor(mut s)
+    } else {
+        return close(mut s)
+    }
+    changed(mut s)
+}
+
+// ---- the picker's hex field ------------------------------------------------------------------
+
+priv fn press_hex(mut s: Session) {
+    if s.picker.is_none() { return }
+    if s.hex_focused {
+        s.hex_select_all = false
+        return
+    }
+    commit_composition(mut s)
+    s.hex_input = format_hex(s.current_color())
+    s.hex_select_all = true
+    s.hex_focused = true
+    effect(mut s, .FocusHex)
+}
+
+/// Applies a validated hex color from the custom color picker input.
+priv fn apply_hex_color(mut s: Session, color: u32) {
+    s.picker = .Some(rgb_to_hsv(color))
+    pick(mut s, color, true)
+    store_prefs(mut s)
+    changed(mut s)
+}
+
+/// Keyboard handling for the editable `#RRGGBB` input inside the custom color picker.
+priv fn hex_key(mut s: Session, k: Stroke, typed: str) {
+    s.handled = true
+    match k.key {
+        "escape" => {
+            s.picker = .None
+            s.hex_select_all = false
+            focus_editor(mut s)
+        }
+        "enter" => {
+            s.hex_select_all = false
+            focus_editor(mut s)
+            if parse_hex(s.hex_input) is .Some(color) {
+                s.hex_input = format_hex(color)
+                apply_hex_color(mut s, color)
+            } else {
+                s.hex_input = format_hex(s.current_color())
+            }
+        }
+        "tab" => {
+            if parse_hex(s.hex_input).is_none() { s.hex_input = format_hex(s.current_color()) }
+            s.hex_select_all = false
+            s.hex_focused = false
+            effect(mut s, if k.shift { .FocusPrevious } else { .FocusNext })
+        }
+        "backspace" => {
+            if s.hex_select_all || k.ctrl || k.alt {
+                s.hex_input = ""
+                s.hex_select_all = false
+            } else {
+                let kept = s.hex_input.len().saturating_sub(1)
+                s.hex_input = s.hex_input[..kept].clone()
+            }
+        }
+        "left" | "right" => s.hex_select_all = false
+        _ => {
+            if k.ctrl {
+                match k.key {
+                    "a" => s.hex_select_all = true
+                    "c" => apply(mut s, .CopyColor(parse_hex(s.hex_input) ?? s.current_color()))
+                    "v" => effect(mut s, .PasteHex)
+                    _ => {}
+                }
+            } else if !k.alt {
+                type_hex(mut s, typed)
+            }
+        }
+    }
+}
+
+priv fn paste_hex(mut s: Session, pasted: str) {
+    if parse_hex(pasted) is .Some(color) {
+        s.hex_input = format_hex(color)
+        s.hex_select_all = false
+        apply_hex_color(mut s, color)
+    } else {
+        type_hex(mut s, pasted)
+    }
+}
+
+/// Adds the hex digits of `typed` to the field, and applies the color once it's complete.
+priv fn type_hex(mut s: Session, typed: str) {
+    let field: str = if s.hex_select_all { "" } else { s.hex_input.clone() }
+    if !append_hex(mut field, typed) { return }
+    s.hex_input = field
+    s.hex_select_all = false
+    if parse_hex_6(s.hex_input) is .Some(color) { apply_hex_color(mut s, color) }
+}

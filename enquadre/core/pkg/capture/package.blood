@@ -1,0 +1,9 @@
+Package {
+    name: "capture"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "model", source: .Path { path: "../model" }, caps: [] }
+        Dep { name: "svg", source: .Blood, caps: [] }
+    ]
+    caps: []
+}

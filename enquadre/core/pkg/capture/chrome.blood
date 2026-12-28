@@ -1,0 +1,151 @@
+/// The action bar under a selection: its measures, where it goes and which button is where. The
+/// style is the editor's: a dark raised panel, Inter, Hugeicons and a burgundy primary button.
+namespace capture
+
+/// How the bar's buttons look: icon and label, or only the icon (the `icon-only` setting).
+@derive(Copy, Eq, Show, std.Json)
+pub enum Buttons {
+    Labeled
+    IconOnly
+}
+
+// Bar metrics in logical pixels.
+pub const BAR_PAD: f32 = 4.0
+pub const BUTTON_H: f32 = 32.0
+const BUTTON_SPACING: f32 = 2.0
+
+// Action button layout in logical pixels. The paddings differ so the visible ink, not the boxes,
+// is centered: icons carry about 1.5 px of transparent inset inside their 16 px box, and the
+// label's measured advance includes side bearings.
+pub const BUTTON_PAD_ICON: f32 = 14.0
+pub const BUTTON_PAD_LABEL: f32 = 15.0
+pub const BUTTON_ICON: f32 = 16.0
+pub const BUTTON_GAP: f32 = 8.0
+
+/// An icon-only button: the 16 px icon with 10 px on each side, a touch wider than tall.
+const ICON_ONLY_W: f32 = 36.0
+
+/// The scales a display can have. Others count as the nearest of these.
+const MIN_SCALE: f32 = 0.5
+const MAX_SCALE: f32 = 8.0
+
+/// `scale` as a display can have it, and 1 for what is no number.
+pub fn display_scale(scale: f32) -> f32 {
+    if std.f32.is_nan(scale) { 1.0 } else { std.f32.clamp(scale, MIN_SCALE, MAX_SCALE) }
+}
+
+priv fn label_advance(action: Action) -> f32 {
+    match action {
+        .Copy => COPY_ADVANCE
+        .Save => SAVE_ADVANCE
+        .Edit => EDIT_ADVANCE
+    }
+}
+
+/// An action button's width: padding, icon, gap, label, padding; or the icon-only width.
+pub fn button_width(action: Action, buttons: Buttons) -> f32 {
+    match buttons {
+        .Labeled => BUTTON_PAD_ICON + BUTTON_ICON + BUTTON_GAP + label_advance(action).ceil() + BUTTON_PAD_LABEL
+        .IconOnly => ICON_ONLY_W
+    }
+}
+
+/// Bar size in logical pixels.
+pub fn bar_size(buttons: Buttons) -> (f32, f32) {
+    let inner = BUTTON_SPACING * 2.0
+    for action in ACTIONS { inner += button_width(action, buttons) }
+    (inner + 2.0 * BAR_PAD, BUTTON_H + 2.0 * BAR_PAD)
+}
+
+/// Where a button starts and how wide it is.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Span {
+    pub x: f32
+    pub width: f32
+}
+
+/// Button spans inside the bar in logical pixels, in the order of [[ACTIONS]].
+pub fn button_spans(buttons: Buttons) -> [Span; 3] {
+    let x = BAR_PAD
+    let spans = [Span.default(), Span.default(), Span.default()]
+    for i in 0..ACTIONS.len() {
+        let width = button_width(ACTIONS[i], buttons)
+        spans[i] = Span { x, width }
+        x += width + BUTTON_SPACING
+    }
+    spans
+}
+
+/// Where the action bar goes, in any one coordinate space: right-aligned under `selection` with
+/// `gap` between them, or inside the selection's bottom edge when there is no room below, and
+/// always inside `area`.
+pub fn place_bar(selection: Rect, width: i32, height: i32, gap: i32, area: Rect) -> Point {
+    let x = std.num.max(std.num.min(selection.right - width, area.right - width), area.left)
+    let y = if selection.bottom + gap + height <= area.bottom {
+        std.num.max(selection.bottom + gap, area.top)
+    } else {
+        std.num.max(std.num.min(selection.bottom - gap - height, area.bottom - height), area.top)
+    }
+    at(x, y)
+}
+
+/// The placed action bar and its buttons' rects, in one coordinate space.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BarLayout {
+    /// The bar without its shadow.
+    pub frame: Rect
+    pub copy: Rect
+    pub save: Rect
+    pub edit: Rect
+}
+
+/// Places the action bar for `selection` inside `area` at `scale`.
+pub fn BarLayout.place(selection: Rect, area: Rect, buttons: Buttons, scale: f32) -> BarLayout {
+    let (w, h) = bar_size(buttons)
+    let width = std.num.min((w * scale).ceil().to_i32(), area.width())
+    let height = (h * scale).ceil().to_i32()
+    let origin = place_bar(selection, width, height, (8.0 * scale).round().to_i32(), area)
+    let top = origin.y + (BAR_PAD * scale).round().to_i32()
+    let bottom = top + (BUTTON_H * scale).round().to_i32()
+    let spans = button_spans(buttons)
+    BarLayout {
+        frame: rect(origin.x, origin.y, origin.x + width, origin.y + height)
+        copy: button_rect(origin.x, spans[0], top, bottom, scale)
+        save: button_rect(origin.x, spans[1], top, bottom, scale)
+        edit: button_rect(origin.x, spans[2], top, bottom, scale)
+    }
+}
+
+priv fn button_rect(bar_left: i32, span: Span, top: i32, bottom: i32, scale: f32) -> Rect {
+    let left = bar_left + (span.x * scale).round().to_i32()
+    rect(left, top, left + (span.width * scale).round().to_i32(), bottom)
+}
+
+/// The button at `p`, if any.
+pub fn BarLayout.button_at(bar: BarLayout, p: Point) -> Option<Action> {
+    if bar.copy.contains(p) { return .Some(.Copy) }
+    if bar.save.contains(p) { return .Some(.Save) }
+    if bar.edit.contains(p) { return .Some(.Edit) }
+    .None
+}
+
+/// Whether `p` is on the bar, between its buttons too, where the pointer is an arrow.
+pub fn BarLayout.contains(bar: BarLayout, p: Point) -> bool { bar.frame.contains(p) }
+
+/// Black or white, whichever stands out on a pixel of this color: the magnifier's center marker
+/// inverts against the pixel it marks, so it shows on white pages and dark themes alike.
+pub fn marker_on(on: model.Rgb) -> model.Rgb {
+    let luma = (on.r.to_u32() * 299 + on.g.to_u32() * 587 + on.b.to_u32() * 114) / 1000
+    if luma > 140 { model.rgb(0x000000) } else { model.rgb(0xFFFFFF) }
+}
+
+/// A color as uppercase `#RRGGBB`.
+pub fn format_hex(color: model.Rgb) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "#"
+    for part in [color.r, color.g, color.b] {
+        out.push(digits[(part >> 4).to_u64()..(part >> 4).to_u64() + 1])
+        out.push(digits[(part & 15).to_u64()..(part & 15).to_u64() + 1])
+    }
+    out
+}

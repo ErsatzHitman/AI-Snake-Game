@@ -1,0 +1,211 @@
+namespace capture
+
+priv fn options() -> Options {
+    Options {
+        toggles: defaults()
+        buttons: .Labeled
+        instant: false
+        last_pixel_is_edge: false
+        click_output: true
+        light_dim: false
+        mac_keys: false
+    }
+}
+
+priv fn solid(width: i32, height: i32, color: u32, last: Option<Rect>) -> Output {
+    let c = model.rgb(color)
+    let pixels: Vec<u8> = []
+    for _ in 0..width * height {
+        for v in [c.r, c.g, c.b, 0u8] { pixels.push(v) }
+    }
+    let full = rect(0, 0, width, height)
+    Output.new(pixels, width, height, [Monitor { area: full, work: full, scale: 1.0 }], [full], last, DIM)
+}
+
+/// Two displays; the last region was on the second.
+priv fn two(options: Options) -> Session {
+    let s = Session.new(options)
+    s.add(solid(100, 80, 0x112233, .None))
+    s.add(solid(120, 90, 0xe07a95, .Some(rect(10, 10, 60, 50))))
+    s
+}
+
+test "hovering another output moves the selection there" {
+    let s = two(options())
+    assert s.pointer(0, .Move, at(20, 20)).response == .Redraw
+    let r = s.pointer(1, .Move, at(30, 30))
+    assert r.output == 1 && r.all && r.redraw
+    assert s.state().live == .Some(rect(0, 0, 120, 90))
+}
+
+test "a drag stays on its output" {
+    let s = two(options())
+    s.pointer(0, .Down, at(20, 20))
+    let r = s.pointer(1, .Move, at(30, 30))
+    assert r.response == .Ignored && r.output == 0 && !r.redraw && r.captured
+    assert s.pointer(1, .Up, at(30, 30)).response == .Ignored
+    s.pointer(0, .Up, at(60, 60))
+    assert s.state().selected
+    // A press on another output starts over there.
+    assert s.pointer(1, .Move, at(5, 5)).output == 0
+    let r = s.pointer(1, .Down, at(5, 5))
+    assert r.output == 1 && r.all && s.state().dragging && !s.state().selected
+}
+
+test "right-click cancels from any output" {
+    let s = two(options())
+    s.pointer(0, .Down, at(20, 20))
+    let r = s.pointer(1, .RightDown, at(1, 1))
+    assert r.response == .Redraw && r.output == 0 && r.captured
+    assert s.pointer(1, .Down, at(5, 5)).output == 0
+    assert s.pointer(1, .RightUp, at(1, 1)).response == .Cancel
+}
+
+test "repeat goes to the output of the last region" {
+    let s = two(options())
+    let r = s.key(.Repeat, Mods.default())
+    assert r.output == 1 && r.all && r.redraw
+    assert s.state().live == .Some(rect(10, 10, 60, 50))
+    let quick = two(Options { instant: true, ..options() })
+    let r = quick.key(.Repeat, Mods.default())
+    assert r.response == .Quick && r.selection == .Some(rect(10, 10, 60, 50))
+}
+
+test "repeat stays put for a region that no longer fits or under the right button" {
+    let s = Session.new(options())
+    s.add(solid(100, 80, 0x112233, .None))
+    s.add(solid(120, 90, 0x112233, .Some(rect(10, 10, 121, 50))))
+    let r = s.key(.Repeat, Mods.default())
+    assert r.response == .Ignored && r.output == 0 && !r.redraw
+    // One that fits on another output still counts.
+    s.add(solid(200, 90, 0x112233, .Some(rect(10, 10, 121, 50))))
+    s.pointer(0, .RightDown, at(1, 1))
+    assert s.key(.Repeat, Mods.default()).output == 0
+    s.lost_capture()
+    assert s.key(.Repeat, Mods.default()).output == 2
+}
+
+test "replies carry what the app acts on" {
+    let s = two(options())
+    s.pointer(1, .Move, at(3, 4))
+    let r = s.press(KeyPress { key: "c", ..KeyPress.default() })
+    assert r.response == .PickColor(at(3, 4)) && r.color == .Some("#E07A95")
+    let r = s.press(KeyPress { key: "G", shift: true, ..KeyPress.default() })
+    assert r.toggles == .Some(Toggles { snap: true, loupe: true, guides: true }) && r.redraw
+    s.key(.Repeat, Mods.default())
+    let r = s.press(KeyPress { key: "s", ctrl: true, ..KeyPress.default() })
+    assert r.response == .Done(.Save) && r.selection == .Some(rect(10, 10, 60, 50)) && r.toggles == .None
+    assert s.press(KeyPress { key: "F5", ..KeyPress.default() }).response == .Ignored
+}
+
+test "the pointer runs the bar's buttons" {
+    let s = Session.new(options())
+    s.add(solid(600, 400, 0x336699, .None))
+    s.pointer(0, .Down, at(100, 100))
+    s.pointer(0, .Up, at(500, 200))
+    let .Some(bar) = s.bar() else { assert false; return }
+    let on = at(bar.edit.left + 3, bar.edit.top + 3)
+    let r = s.pointer(0, .Move, on)
+    assert r.on_bar && s.state().hot == .Some(.Edit)
+    assert s.pointer(0, .Down, on).captured
+    let r = s.pointer(0, .Up, on)
+    assert r.response == .Done(.Edit) && r.selection == .Some(rect(100, 100, 500, 200))
+    let out = Vec.filled<u8>(400 * 100 * 4, 0)
+    assert s.crop(0, rect(100, 100, 500, 200), mut out)
+    assert out[0] == 0x33 && out[1] == 0x66 && out[2] == 0x99 && out[3] == 255
+    assert !s.crop(0, rect(100, 100, 501, 200), mut out) && !s.crop(1, rect(100, 100, 500, 200), mut out)
+    assert !s.crop(0, rect(500, 0, 900, 100), mut out)
+}
+
+test "the button under the pointer is lit whatever moved the bar" {
+    let s = Session.new(options())
+    s.add(solid(600, 400, 0x336699, .None))
+    s.pointer(0, .Down, at(100, 100))
+    s.pointer(0, .Up, at(500, 200))
+    let .Some(bar) = s.bar() else { assert false; return }
+    let on = at(bar.edit.left, bar.edit.top + 3)
+    s.pointer(0, .Move, on)
+    assert s.state().hot == .Some(.Edit)
+    // One nudge to the right leaves the pointer between two buttons, still on the bar.
+    let r = s.key(.Right, Mods.default())
+    assert r.on_bar && s.state().hot == .None
+    // A drag may end where the bar then shows.
+    let s = Session.new(Options { buttons: .IconOnly, toggles: Toggles.default(), ..options() })
+    let monitors: Vec<Monitor> = []
+    for area in [rect(0, 0, 1, 40), rect(1, 0, 60, 40)] { monitors.push(Monitor { area, work: area, scale: 1.0 }) }
+    s.add(Output.new(Vec.filled<u8>(60 * 40 * 4, 9), 60, 40, monitors, [], .None, DIM))
+    s.pointer(0, .Down, at(0, 0))
+    s.pointer(0, .Move, at(5, 4))
+    let r = s.pointer(0, .Up, at(5, 4))
+    assert r.on_bar && s.state().hot == .Some(.Copy)
+}
+
+test "an empty session takes any event" {
+    let s = Session.new(options())
+    assert s.pointer(0, .Down, at(1, 1)).response == .Ignored
+    assert s.key(.Repeat, Mods.default()).response == .Ignored
+    assert s.key(.Escape, Mods.default()).response == .Cancel
+    s.space_up()
+    s.lost_capture()
+    s.set_prompt(true)
+    s.warm()
+    let out: Vec<u8> = []
+    assert s.render(0, mut out, true) == .None
+    assert s.state().live == .None && s.bar() == .None
+}
+
+test "rendering needs a buffer of the output's size" {
+    let s = two(options())
+    let out = Vec.filled<u8>(100 * 80 * 4, 0)
+    assert s.render(1, mut out, true) == .None && s.render(2, mut out, true) == .None
+    assert s.render(0, mut out, true) == .Some([rect(0, 0, 100, 80)])
+    // The other output is only dimmed.
+    s.pointer(1, .Move, at(30, 30))
+    assert s.render(0, mut out, false).is_some()
+    assert out[0] == 11 && out[3] == 255
+}
+
+test "far coordinates never trap" {
+    let s = two(options())
+    let ends: [i32; 3] = [-2147483648, 2147483647, 0]
+    for x in ends {
+        for y in ends {
+            for event in [Pointer.Move, .Down, .Move, .Up, .Move, .RightDown, .RightUp] {
+                for output in [0u64, 1u64, 9u64] { s.pointer(output, event, at(x, y)) }
+            }
+            s.key(.Space, Mods.default())
+            s.space_up()
+            let out = Vec.filled<u8>(120 * 90 * 4, 0)
+            s.render(1, mut out, true)
+        }
+    }
+    assert s.len() == 2
+}
+
+test "keysyms reach the selector with their modifiers" {
+    let s = two(options())
+    s.key(.Repeat, Mods.default())
+    s.keysym(ISO_LEFT_TAB, KeyPress.default())
+    assert s.state().focus == .Some(.Edit)
+    s.keysym(0xFF09, KeyPress.default())
+    assert s.state().focus == .Some(.Copy)
+    assert s.keysym(0x63, KeyPress { ctrl: true, ..KeyPress.default() }).response == .Done(.Copy)
+    assert s.keysym(0x63, KeyPress { ctrl: true, shift: true, ..KeyPress.default() }).response == .Ignored
+    s.keysym(0xFF53, KeyPress { ctrl: true, shift: true, ..KeyPress.default() })
+    assert s.state().live == .Some(rect(10, 10, 70, 50))
+}
+
+test "a press beside the bar's buttons keeps the selection" {
+    let s = Session.new(options())
+    s.add(solid(600, 400, 0x336699, .None))
+    s.pointer(0, .Down, at(100, 100))
+    s.pointer(0, .Up, at(500, 200))
+    let .Some(bar) = s.bar() else { assert false; return }
+    let rim = at(bar.frame.left, bar.frame.top)
+    assert s.pointer(0, .Move, rim).on_bar
+    let r = s.pointer(0, .Down, rim)
+    assert r.response is .Ignored && !r.captured
+    s.pointer(0, .Move, at(rim.x + 40, rim.y + 40))
+    s.pointer(0, .Up, at(rim.x + 40, rim.y + 40))
+    assert s.state().live == .Some(rect(100, 100, 500, 200)) && s.state().selected
+}

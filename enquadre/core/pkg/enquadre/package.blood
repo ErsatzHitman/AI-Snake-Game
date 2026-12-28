@@ -1,0 +1,14 @@
+Package {
+    name: "enquadre"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "model", source: .Path { path: "../model" }, caps: [] }
+        Dep { name: "edit", source: .Path { path: "../edit" }, caps: [] }
+        Dep { name: "capture", source: .Path { path: "../capture" }, caps: [] }
+        Dep { name: "render", source: .Path { path: "../render" }, caps: [] }
+        Dep { name: "config", source: .Path { path: "../config" }, caps: [] }
+        Dep { name: "update", source: .Path { path: "../update" }, caps: [] }
+        Dep { name: "media", source: .Path { path: "../media" }, caps: [] }
+    ]
+    ffi: Ffi { symbols: ["enq_*", "@indirect"] }
+}

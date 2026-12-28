@@ -1,0 +1,31 @@
+/// The capture delay: a small panel by the pointer counts the seconds down, closes, and the capture
+/// follows once it is off the screen.
+namespace capture
+
+/// What the countdown does now.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CountdownStep {
+    /// Show this many seconds left, and tick again a second later.
+    Show { seconds: u8 }
+    /// Close the panel if it shows, wait `after_ms`, then capture.
+    Capture { after_ms: u32 }
+}
+
+/// About five frames for the compositor to drop the panel from the screen.
+const PANEL_GONE_MS: u32 = 80
+
+/// The first step of a delay of `seconds`; without one the capture starts at once.
+pub fn countdown_start(seconds: u8) -> CountdownStep {
+    if seconds == 0 { .Capture(0) } else { .Show(seconds) }
+}
+
+/// The step a second after `seconds` were left.
+pub fn countdown_tick(seconds: u8) -> CountdownStep {
+    if seconds <= 1 { .Capture(PANEL_GONE_MS) } else { .Show(seconds - 1) }
+}
+
+/// Where the panel goes: below-right of the pointer.
+pub fn countdown_place(pointer: Point, scale: f32) -> Point {
+    let gap = (20.0 * display_scale(scale)).to_i32()
+    at(pointer.x.saturating_add(gap), pointer.y.saturating_add(gap))
+}

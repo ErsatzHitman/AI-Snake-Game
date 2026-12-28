@@ -1,0 +1,283 @@
+/// "After capture": an optional command run after every copy or save, with the image as a file.
+///
+/// Set it in the settings file as `after <command>`. `{file}` in the command becomes the image's
+/// path as one word, also inside quotes; without it, the path is added at the end. It runs through the system shell
+/// (`cmd /C` on Windows, `sh -c` elsewhere), so pipes and quoting work as usual. A file with a
+/// name that a shell could misread is given to the command under another one ([[shell_line]]). When the command
+/// prints a link (the first http:// or https:// address in its output, JSON included), that link
+/// is put on the clipboard instead of the image, which turns one `curl` line into an uploader for
+/// any server:
+///
+///     after curl -s -F file=@{file} https://example.com/upload
+namespace config
+
+/// The configured command, if any.
+pub fn Settings.command(s: Settings) -> Option<str> {
+    if s.after is .Some(command) { if !trimmed(command).is_empty() { return .Some(command.clone()) } }
+    .None
+}
+
+/// The setting for the command typed in the settings window. A pasted line break is refused,
+/// because the settings file keeps the command on one line.
+pub fn command_setting(typed: str) -> Answer<Option<str>> {
+    if has_line_break(typed) { return .Err("Paste a single-line command. The current command was not changed.") }
+    let command = trimmed(typed)
+    .Ok(if command.is_empty() { Option<str>.None } else { .Some(command) })
+}
+
+/// The system shell and what it runs.
+@derive(Eq, Show, std.Json)
+pub struct ShellLine {
+    pub program: str
+    pub flag: str
+    /// On Windows this must reach cmd.exe as it is, without another layer of quoting.
+    pub line: str
+}
+
+/// `command` for the image saved as `file`, which becomes one word, also between quotes of the
+/// command's own. A command may start other shells, scripts or `ssh`, and each reads the path again,
+/// so no quoting keeps a hostile name from running. Only a path in which no character means something
+/// to any of them is put in. For another one the error is a name that is fine: ask again for a link
+/// to the file with that name.
+pub fn shell_line(platform: Platform, command: str, file: str) -> Answer<ShellLine> {
+    let whole = if command.contains(PLACEHOLDER) { command.clone() } else { "$command $PLACEHOLDER" }
+    if !starts_as_path(platform, file) { return .Err(harmless_name(platform, file)) }
+    for c in file.chars() {
+        if !is_harmless(platform, c) && !is_folder_end(platform, c) { return .Err(harmless_name(platform, file)) }
+    }
+    let line = with_file(platform, whole, file)
+    .Ok(if platform is .Windows { ShellLine { program: "cmd", flag: "/C", line } } else { ShellLine { program: "sh", flag: "-c", line } })
+}
+
+priv const PLACEHOLDER: str = "{file}"
+
+/// Among the open quotes: `\"` between backticks that are between quotes themselves.
+priv const ESCAPED_QUOTE: u8 = 1
+/// `$'...'`, where a backslash hides a quote.
+priv const ANSI_QUOTE: u8 = 2
+
+priv fn is_folder_end(platform: Platform, c: std.text.Char) -> bool { c == '/' || (c == '\\' && platform is .Windows) }
+
+/// Whether a character of a file name is only itself to every shell and to programs like curl, which
+/// splits at a comma. A space ends a word, but not between the quotes that [[with_file]] adds.
+priv fn is_harmless(platform: Platform, c: std.text.Char) -> bool {
+    if c < 0x80 {
+        return std.text.is_ascii_alnum(c.to_u8()) || c is ' ' | '.' | '_' | '-' | '+' | '@' | ':' || (c == '~' && platform is .Windows)
+    }
+    // Letters. Other characters are quotes to PowerShell, or become ASCII signs in older Windows programs,
+    // as the accents that macOS writes apart from their letters do.
+    (c >= 0xc0 && c <= 0x17f) || (c >= 0x386 && c <= 0x52f) || (c >= 0x5d0 && c <= 0x5ea) || (c >= 0x620 && c <= 0x64a) || (c >= 0x900 && c <= 0x13ff)
+        || (c >= 0x1e00 && c <= 0x1eff) || (c >= 0x3041 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0x300 && c <= 0x36f && !(platform is .Windows))
+}
+
+/// Whether `file` can't be taken for an option or the name of a program: `/a`, `./a`, `C:\a`.
+priv fn starts_as_path(platform: Platform, file: str) -> bool {
+    if file.starts_with("/") || file.starts_with("./") { return true }
+    platform is .Windows && (file.starts_with("\\") || file.starts_with(".\\") || (file.len() > 2 && file.byte(1) == ':' && file.byte(2) is '\\' | '/'))
+}
+
+/// The name of `file` with `_` for each character that isn't harmless.
+priv fn harmless_name(platform: Platform, file: str) -> str {
+    let name = ""
+    for c in file.chars() {
+        if is_folder_end(platform, c) {
+            name = ""
+        } else if is_harmless(platform, c) && !(c == ':' && platform is .Windows) {
+            name.push_scalar(c)
+        } else {
+            name.push("_")
+        }
+    }
+    if name is "" | "." | ".." { "file" } else { name }
+}
+
+/// `command` with the harmless path `file`: as it is between quotes, and in quotes of its own elsewhere.
+priv fn with_file(platform: Platform, command: str, file: str) -> str {
+    let line = ""
+    let quoted = "\"$file\""
+    // The open quotes and backticks, and the parentheses of `$(`, innermost last.
+    let open: Vec<u8> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    // Just after a `$` that no backslash hides.
+    let dollar = false
+    while i < command.len() {
+        let c = command.byte(i)
+        let inner = if open.is_empty() { 0u8 } else { open[open.len() - 1] }
+        // Only an ASCII byte is sure to start a character, where text can be cut.
+        if c == '{' && command[i..].starts_with(PLACEHOLDER) {
+            line.push(command[from..i])
+            line.push(if inner is '\'' | '"' | ESCAPED_QUOTE | ANSI_QUOTE { file } else { quoted })
+            i += PLACEHOLDER.len()
+            from = i
+            dollar = false
+            continue
+        }
+        let after_dollar = dollar
+        dollar = c == '$'
+        if inner != 0 && c == if inner == ANSI_QUOTE { '\'' } else { inner } {
+            open.truncate(open.len() - 1)
+        } else if platform is .Windows {
+            // `cmd` knows no other quotes.
+            if c == '"' { open.push(c) }
+        } else if inner == '\'' {
+        } else if c == '\\' {
+            i += 1
+            // Backticks between quotes take one backslash away, so this is a quote.
+            if i < command.len() && command.byte(i) == '"' {
+                if inner == ESCAPED_QUOTE {
+                    open.truncate(open.len() - 1)
+                } else if inner == '`' && open.len() > 1 && open[open.len() - 2] == '"' {
+                    open.push(ESCAPED_QUOTE)
+                }
+            }
+        } else if inner == ANSI_QUOTE {
+        } else if c is '"' | '`' || (c == '\'' && inner != '"' && inner != ESCAPED_QUOTE) {
+            open.push(if c == '\'' && after_dollar { ANSI_QUOTE } else { c })
+        } else if c == '(' && (inner == ')' || after_dollar) {
+            open.push(')')
+        }
+        i += 1
+    }
+    line.push(command[from..])
+    line
+}
+
+/// The link a finished command printed, if any. An error is the first line of its error output
+/// that says something.
+pub fn command_outcome(ok: bool, output: str, errors: str) -> Answer<Option<str>> {
+    if ok { return .Ok(link_in(output)) }
+    for line in lines_of(errors) {
+        let line = trimmed(plain(line))
+        if !line.is_empty() { return .Err(line) }
+    }
+    .Err("the command failed")
+}
+
+/// `line` without the codes that color a terminal or move its cursor. Other control characters
+/// become spaces.
+priv fn plain(line: str) -> str {
+    let out = ""
+    let code: Code = .None
+    for c in line.chars() {
+        if c == 0x1b {
+            // Also the start of the two characters that end a title.
+            code = .Started
+            continue
+        }
+        match code {
+            .Started => code = match c {
+                '[' => .Style
+                ']' => .Title
+                '(' => .Letters
+                _ => .None
+            }
+            .Style => if c >= '@' && c <= '~' { code = .None }
+            .Title => if c == 0x07 { code = .None }
+            .Letters => code = .None
+            .None => if c < ' ' || (c >= 0x7f && c < 0xa0) { out.push(" ") } else { out.push_scalar(c) }
+        }
+    }
+    out
+}
+
+/// What the characters after an escape belong to.
+@derive(Copy)
+priv enum Code {
+    None
+    Started
+    /// `[`: a color or a movement, up to a letter.
+    Style
+    /// `]`: a window's title.
+    Title
+    /// `(` and the name of a character set.
+    Letters
+}
+
+/// The first http(s) link in the command's output, which may be bare, colored or inside JSON.
+pub fn link_in(output: str) -> Option<str> {
+    let output = unescaped(output)
+    let at: u64 = 0
+    while at < output.len() {
+        let from = at + (output[at..].find("http") ?? output.len() - at)
+        at = from + 4
+        let scheme: u64 = if output[from..].starts_with("http://") { 7 } else if output[from..].starts_with("https://") { 8 } else { continue }
+        let to = from
+        for c in output[from..].chars() {
+            if ends_link(c) { break }
+            to += std.text.from_scalar(c).len()
+        }
+        if to > from + scheme { return .Some(output[from..to].clone()) }
+    }
+    .None
+}
+
+/// `text` with the characters JSON may write in another way, as slashes with a backslash or `&` by its
+/// number. JSON inside JSON has more than one backslash.
+priv fn unescaped(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '\\' {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < text.len() && text.byte(i) == '\\' { i += 1 }
+        if i == text.len() { break }
+        if text.byte(i) == '/' {
+            out.push(text[from..start])
+            from = i
+        } else if unit_at(text, i) is .Some(unit) {
+            out.push(text[from..start])
+            i += 5
+            let c = unit
+            if unit >= 0xd800 && unit < 0xdc00 {
+                // The first half of a character: the second is written the same way.
+                let next = i
+                while next < text.len() && text.byte(next) == '\\' { next += 1 }
+                if next > i && unit_at(text, next) is .Some(low) && low >= 0xdc00 && low < 0xe000 {
+                    c = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)
+                    i = next + 5
+                }
+            }
+            // Half a character is none.
+            out.push_scalar(if c >= 0xd800 && c < 0xe000 { 0xfffd } else { c })
+            from = i
+        }
+    }
+    out.push(text[from..])
+    out
+}
+
+/// The number in a `uXXXX` at byte `at`.
+priv fn unit_at(text: str, at: u64) -> Option<u32> {
+    if at + 5 > text.len() || text.byte(at) != 'u' { return .None }
+    let value: u32 = 0
+    for i in at + 1..at + 5 {
+        let c = text.byte(i)
+        let digit = if std.text.is_ascii_digit(c) {
+            c - '0'
+        } else if (c | 0x20) >= 'a' && (c | 0x20) <= 'f' {
+            (c | 0x20) - 'a' + 10
+        } else {
+            return .None
+        }
+        value = value * 16 + digit.to_u32()
+    }
+    .Some(value)
+}
+
+priv fn ends_link(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c) || c < ' ' || c == 0x7f || c == '"' || c == '\'' || c == '<' || c == '>' || c == '\\'
+}
+
+/// Formats an after-capture failure with a concrete next step for desktop notifications.
+pub fn command_failed(error: str) -> str {
+    let detail = trimmed(error)
+    let to = detail.len()
+    while to > 0 && detail.byte(to - 1) == '.' { to -= 1 }
+    if to == 0 { return "After-capture command failed. Check the After capture command in Settings." }
+    "After-capture command failed: ${detail[0..to]}. Check the After capture command in Settings."
+}

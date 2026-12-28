@@ -1,0 +1,195 @@
+namespace render
+
+test "lossless files give the same pixels back" {
+    let source = picture(37, 21)
+    for x in 0u32..37 { fill_span(mut source, 3, x, x + 1, rgba(x.to_u8(), 9, 200, (x * 7).to_u8())) }
+    for format in [Format.Png, Format.Webp] {
+        let again = decode(encode(source, format, 90)?)?
+        assert again.w == 37 && again.h == 21
+        assert again.pixels == source.pixels
+    }
+}
+
+test "jpeg flattens transparency onto white" {
+    let clear = blank(16, 16)
+    let again = decode(encode(clear, .Jpeg, 92)?)?
+    assert again.pixels == filled(16, 16, WHITE).pixels
+    // Half-transparent black over white, rounded down.
+    assert at(on_white(filled(1, 1, 0x80000000)), 0, 0) == 0xff7f7f7f
+    // Any quality is held between 1 and 100.
+    assert encode(solid(16, 16), .Jpeg, 0)? == encode(solid(16, 16), .Jpeg, 1)?
+    assert encode(solid(16, 16), .Jpeg, 4000)? == encode(solid(16, 16), .Jpeg, 100)?
+}
+
+test "only the formats the app opens are read" {
+    let source = picture(12, 8)
+    assert decode(image.bmp_encode(source)?)?.pixels == source.pixels
+    let gray = solid(12, 8)
+    assert decode(image.gif_encode(gray)?)?.pixels == gray.pixels
+    assert !opens(std.bytes.of_str("P6 1 1 255 abc"))
+    assert !opens([])
+}
+
+/// A two-pixel clipboard bitmap: its header's fields, then its colors or channel masks, then its row.
+priv fn dib(bits: u32, compression: u32, colors: u32, words: [u32], row: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let fields: Vec<u32> = [40, 2, 1, 1 | (bits << 16), compression, 0, 0, 0, colors, 0]
+    fields.append_move(words.to_vec())
+    for field in fields {
+        for shift in [0u32, 8, 16, 24] { out.push((field >> shift).to_u8()) }
+    }
+    out.push_bytes(row)
+    out
+}
+
+test "clipboard bitmaps use their palette or channel masks" {
+    let red_green: [u8; 8] = [255, 0, 0, 255, 0, 255, 0, 255]
+    assert decode_dib(dib(1, 0, 2, [0x00ff0000, 0x0000ff00], [0x40, 0, 0, 0]))?.pixels == red_green
+    assert decode_dib(dib(1, 0, 0, [0x00ff0000, 0x0000ff00], [0x40, 0, 0, 0]))?.pixels == red_green
+    assert decode_dib(dib(16, 3, 0, [0xf800, 0x07e0, 0x001f], [0, 0xf8, 0xe0, 0x07]))?.pixels == red_green
+    assert decode_dib(dib(32, 0, 0, [], [0, 0, 255, 0, 0, 255, 0, 0]))?.pixels == red_green
+    assert (try decode_dib(dib(32, 0, 0, [], [0, 0, 255, 0]))).ok() is .None
+    assert (try decode_dib([])).ok() is .None
+}
+
+test "a clear clipboard bitmap is an opaque one" {
+    // A 124-byte header with an alpha channel, as browsers write it.
+    let bitmap = dib(32, 3, 0, [0x00ff0000, 0x0000ff00, 0x000000ff, 0xff000000], [])
+    bitmap[0] = 124
+    for _ in bitmap.len()..124 { bitmap.push(0) }
+    let half = bitmap.clone()
+    bitmap.push_bytes([0u8, 0, 255, 0, 0, 255, 0, 0])
+    half.push_bytes([0u8, 0, 255, 128, 0, 255, 0, 0])
+    assert decode_dib(bitmap)?.pixels == [255u8, 0, 0, 255, 0, 255, 0, 255]
+    assert decode_dib(half)?.pixels == [255u8, 0, 0, 128, 0, 255, 0, 0]
+}
+
+test "a picture is resized" {
+    let small = resized(40, 20, solid(40, 20).pixels, 20, 10)?
+    assert small.w == 20 && small.h == 10 && small.pixels == solid(20, 10).pixels
+    assert (try resized(4, 4, solid(4, 4).pixels, 0, 4)).ok() is .None
+}
+
+priv fn opens(file: [u8]) -> bool { (try decode(file)).ok().is_some() }
+
+test "damaged files are errors" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for format in Format.all() {
+        let file = encode(picture(20, 14), format, 80)?
+        for _ in 0..30 {
+            let bad = file.clone()
+            for _ in 0..1 + rng.below(5) { bad[rng.below(bad.len())] = rng.next().to_u8() }
+            if rng.below(3) == 0 { bad.truncate(rng.below(bad.len())) }
+            if (try decode(bad)).ok() is .Some(img) { assert is_image(img.w, img.h, img.pixels) }
+        }
+    }
+}
+
+test "pixels that don't fit their size are not encoded" {
+    assert encode_pixels(3, 3, [0, 0, 0, 0], .Png, 90) is .None
+    assert encode_pixels(1, 1, [1, 2, 3, 255], .Png, 90) is .Some(_)
+}
+
+test "formats name themselves" {
+    assert [f.label() for f in Format.all()] == ["PNG", "JPEG", "WebP"]
+    assert [f.extension() for f in Format.all()] == ["png", "jpg", "webp"]
+}
+
+test "a PNG file opens without its end, with bytes after it and with an empty tRNS chunk" {
+    let source = solid(3, 2)
+    let file = encode(source, .Png, 100)?
+    let cut = file.view_of()[..file.len() - 12]
+    assert decode(cut)?.pixels == source.pixels
+    let long = file.clone()
+    long.push(0)
+    assert decode(long)?.pixels == source.pixels
+    let noted = file.view_of()[..33].to_vec()
+    noted.push_bytes(b"\x00\x00\x00\x00tRNS\xcd\xff\x86\xbd")
+    noted.push_bytes(file.view_of()[33..])
+    assert decode(noted)?.pixels == source.pixels
+}
+
+test "a PNG file opens when only the end of its data is damaged" {
+    let source = picture(30, 20)
+    let plain = encode(source, .Png, 100)?
+    let .Some(file) = mended_png(plain) else { fail image.Error.Malformed }
+    assert decode(file)?.pixels == source.pixels
+    // The last four bytes of the data are its checksum.
+    let data = file.view_of()[33 + 8..file.len() - 16]
+    let cut = file.view_of()[..33].to_vec()
+    push_chunk(mut cut, b"IDAT", data[..data.len() - 4])
+    assert decode(cut)?.pixels == source.pixels
+}
+
+test "a photo with another one after it shows the first" {
+    let file = encode(solid(24, 16), .Jpeg, 90)?
+    let shown = decode(file)?
+    let both = file.clone()
+    both.push_bytes(encode(picture(40, 30), .Jpeg, 90)?)
+    both.push_bytes(b"\xff\xda")
+    let out = decode(both)?
+    assert (out.w, out.h) == (24, 16) && out.pixels == shown.pixels
+}
+
+test "a GIF frame that is smaller than its picture leaves the rest clear" {
+    // 1 x 2 pixels, black in the first, over a white background that isn't meant to show.
+    let file = b"GIF89a\x01\x00\x02\x00\x80\x01\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b"
+    let out = decode(file)?
+    assert out.w == 1 && out.h == 2
+    assert at(out, 0, 0) == 0xff000000
+    assert at(out, 0, 1) == 0
+}
+
+test "a large picture's PNG keeps every pixel" {
+    for (w, h) in [(1u32, 1u32), (7, 5), (300, 200)] {
+        let source = picture(w, h)
+        assert decode(large_png(w, h, source.pixels))?.pixels == source.pixels
+    }
+}
+
+test "a large picture's WebP keeps every pixel" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..40 {
+        let (w, h) = (rng.below(80).to_u32() + 1, rng.below(60).to_u32() + 1)
+        let sources = [picture(w, h), solid(w, h)]
+        for source in mut sources {
+            // A few colors give runs, many give long codes.
+            let every = 1u64 << rng.below(8).to_u32()
+            for i in 0..source.pixels.len() { if rng.below(every) == 0 { source.pixels[i] = (rng.next() & rng.next() & 255).to_u8() } }
+            let out = decode(large_webp(w, h, source.pixels))?
+            assert (out.w, out.h) == (w, h) && out.pixels == source.pixels
+        }
+    }
+}
+
+test "codes are never longer than 15 bits" {
+    // Fibonacci's numbers give the deepest tree.
+    let counts: Vec<u32> = [1, 1]
+    while counts.len() < 40 { counts.push(counts[counts.len() - 1] + counts[counts.len() - 2]) }
+    let total: u32 = 0
+    for n in code_lengths(counts) {
+        assert n > 0 && n <= 15
+        total += 1u32 << (15 - n)
+    }
+    assert total == 1 << 15
+}
+
+test "a large picture's JPEG is the same in strips" {
+    // Two strips of 56 rows and one of 5.
+    let source = image.Image { w: 65535, h: 117, pixels: [] }
+    for y in 0u32..117 {
+        for x in 0u32..65535 { source.pixels.push_bytes([(x >> 8).to_u8(), (y * 2).to_u8(), (x * 5 ^ y).to_u8(), 255]) }
+    }
+    assert decode(large_jpeg(source, 80)?)?.pixels == decode(image.jpeg_encode(source, 80)?)?.pixels
+    assert (try large_jpeg(image.Image { w: 1, h: 65536, pixels: [] }, 80)) is .Err(_)
+}
+
+test "a mended JPEG looks the same" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..10 {
+        let source = picture(rng.below(60).to_u32() + 1, rng.below(60).to_u32() + 1)
+        let file = encode(source, .Jpeg, rng.below(100).to_u32() + 1)?
+        let .Some(mended) = mended_jpeg(file) else { fail image.Error.Malformed }
+        assert opened(mended)?.pixels == opened(file)?.pixels
+    }
+}

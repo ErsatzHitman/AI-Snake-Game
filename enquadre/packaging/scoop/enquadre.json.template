@@ -1,0 +1,30 @@
+{
+  "version": "@VERSION@",
+  "description": "Offline screenshot tool: select, annotate, copy",
+  "homepage": "@WEBSITE_URL@",
+  "license": "AGPL-3.0-only",
+  "architecture": {
+    "64bit": {
+      "url": "@REPOSITORY_URL@/releases/download/v@VERSION@/enquadre-@VERSION@-windows-x64-portable.zip",
+      "hash": "@SHA256_WINDOWS_X64@"
+    },
+    "arm64": {
+      "url": "@REPOSITORY_URL@/releases/download/v@VERSION@/enquadre-@VERSION@-windows-arm64-portable.zip",
+      "hash": "@SHA256_WINDOWS_ARM64@"
+    }
+  },
+  "shortcuts": [["Enquadre.exe", "Enquadre"]],
+  "checkver": {
+    "github": "@REPOSITORY_URL@"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "@REPOSITORY_URL@/releases/download/v$version/enquadre-$version-windows-x64-portable.zip"
+      },
+      "arm64": {
+        "url": "@REPOSITORY_URL@/releases/download/v$version/enquadre-$version-windows-arm64-portable.zip"
+      }
+    }
+  }
+}

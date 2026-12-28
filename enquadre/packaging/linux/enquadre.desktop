@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Enquadre
+Comment=Capture, annotate, and copy screenshots
+Exec=Enquadre %F
+Icon=@APP_ID@
+Categories=Graphics;
+MimeType=image/png;image/jpeg;image/webp;
+StartupNotify=false

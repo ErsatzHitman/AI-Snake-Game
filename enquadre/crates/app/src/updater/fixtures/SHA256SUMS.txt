@@ -1,0 +1,2 @@
+b075f8c04b9ff6d96efc3947cf88704f9e30eaf8331312e147c7558daf56290e  enquadre-0.2.0-linux-amd64.AppImage
+1d3e1f78439bc56ca0febfe5ab23d9bfb98a01871926675f863afb78b3ed6651  enquadre-0.2.0-linux-amd64.tar.xz

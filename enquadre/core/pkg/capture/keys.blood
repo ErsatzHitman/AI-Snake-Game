@@ -1,0 +1,77 @@
+/// Which [[Key]] a key press means. Letters follow the keyboard layout, not the key's place.
+namespace capture
+
+/// A key press as the window system reports it.
+@derive(Eq, Show, std.Default, std.Json)
+pub struct KeyPress {
+    /// `Escape`, `Enter`, `Tab`, `Space`, `Left`, `Right`, `Up`, `Down`, or the text the key types,
+    /// in either case.
+    pub key: str
+    pub shift: bool
+    pub ctrl: bool
+    pub alt: bool
+    /// The Super or Windows key; Command on a Mac.
+    pub logo: bool
+}
+
+/// The modifiers [[Selector.key]] asks about.
+pub fn KeyPress.mods(press: KeyPress) -> Mods { Mods { shift: press.shift, ctrl: press.ctrl } }
+
+/// Maps a key press to what the capture screen does with it. The action shortcuts take Control
+/// alone, or Command on a Mac, where every other letter is pressed plain. Elsewhere M, W and R work
+/// with any modifier.
+pub fn KeyPress.named(press: KeyPress, mac: bool) -> Option<Key> {
+    let named: Option<Key> = match press.key {
+        "Escape" => .Some(.Escape)
+        "Enter" => .Some(.Enter)
+        "Tab" => .Some(.Tab)
+        "Space" | " " => .Some(.Space)
+        "Left" => .Some(.Left)
+        "Right" => .Some(.Right)
+        "Up" => .Some(.Up)
+        "Down" => .Some(.Down)
+        _ => .None
+    }
+    if named.is_some() { return named }
+    if press.key.len() != 1 { return .None }
+    let letter = std.bytes.of_str(press.key)[0]
+    let plain = !press.ctrl && !press.alt && !press.logo
+    let primary = if mac { press.logo && !press.ctrl } else { press.ctrl && !press.logo }
+    let found = letter_key(letter, primary && !press.shift && !press.alt, plain)
+    if mac && !plain && !(found is .Some(.Action(_))) { return .None }
+    found
+}
+
+/// What Shift+Tab types on X11 and Wayland.
+pub const ISO_LEFT_TAB: u32 = 0xFE20
+
+/// Maps an X11 or Wayland keysym. `ctrl_only` is true when Control is held without Shift, Alt or
+/// Super (for action shortcuts); `plain` when none of Control, Alt or Super are (for a bare C).
+pub fn from_keysym(sym: u32, ctrl_only: bool, plain: bool) -> Option<Key> {
+    match sym {
+        0xFF1B => .Some(.Escape)
+        0xFF0D | 0xFF8D => .Some(.Enter)
+        0x20 => .Some(.Space)
+        0xFF09 | ISO_LEFT_TAB => .Some(.Tab)
+        0xFF51 => .Some(.Left)
+        0xFF52 => .Some(.Up)
+        0xFF53 => .Some(.Right)
+        0xFF54 => .Some(.Down)
+        // Latin letters are their own keysyms.
+        _ => if sym < 0x80 { letter_key(sym.to_u8(), ctrl_only, plain) } else { .None }
+    }
+}
+
+priv fn letter_key(letter: u8, shortcut: bool, plain: bool) -> Option<Key> {
+    match letter | 0x20 {
+        'c' if shortcut => .Some(.Action(.Copy))
+        's' if shortcut => .Some(.Action(.Save))
+        'e' if shortcut => .Some(.Action(.Edit))
+        'c' if plain => .Some(.PickColor)
+        'g' if plain => .Some(.Guides)
+        'm' => .Some(.Magnifier)
+        'w' => .Some(.Snap)
+        'r' => .Some(.Repeat)
+        _ => .None
+    }
+}

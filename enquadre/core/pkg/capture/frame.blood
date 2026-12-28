@@ -1,0 +1,550 @@
+/// The picture the capture screen shows: the frozen screenshot, dimmed outside the selection, with
+/// its outline, guides, size badge, action bar and magnifier.
+///
+/// [[Output.render]] draws into a buffer that keeps what it drew before. It lists what a frame
+/// consists of as a [[Scene]], compares that with the last one, and draws again only inside the
+/// rects where they differ.
+namespace capture
+
+/// The accent of the outline and guides, as RGBA bytes in little-endian order.
+const ACCENT: u32 = 0xFF95_7AE0
+/// A dark line inside the magnifier's accent keeps the edge visible over pink or red pixels.
+const LOUPE_LINE: u32 = 0xFF23_2020
+const BLACK: u32 = 0xFF00_0000
+
+/// How bright the dimmed screenshot is, of 255: the overlay's usual level, and Windows' lighter one.
+pub const DIM: u32 = 166
+pub const DIM_LIGHT: u32 = 230
+
+/// The magnifier shows this many capture pixels each way.
+const SPAN: i32 = 15
+
+/// A display inside a captured image. A capture of the whole desktop can hold several, each with
+/// its own scale, and each piece is sized for the one it is drawn on.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Monitor {
+    /// The display, in image pixels.
+    pub area: Rect
+    /// Where the action bar may go: the display without its task bar, or all of it.
+    pub work: Rect
+    /// Image pixels per logical pixel.
+    pub scale: f32
+}
+
+/// The magnifier's geometry for a pointer.
+@derive(Copy, Eq, Show)
+priv struct Loupe {
+    at: Point
+    scale: f32
+    /// The zoomed square, and its whole pixels per capture pixel.
+    x: i32
+    y: i32
+    cell: i32
+    line: i32
+    /// Where its badge goes and how large it is.
+    label: Rect
+}
+
+priv fn Loupe.square(l: Loupe) -> Rect { rect(l.x, l.y, l.x + SPAN * l.cell, l.y + SPAN * l.cell) }
+
+priv fn Loupe.area(l: Loupe) -> Rect { l.square().union(l.label) }
+
+/// Everything that decides a frame's pixels. Rects are not clipped.
+@derive(Copy, Eq, Show, std.Default)
+priv struct Scene {
+    live: Option<Rect>
+    /// The outline's width, just outside `live`.
+    line: i32
+    row: Option<Rect>
+    column: Option<Rect>
+    badge: Option<Rect>
+    /// The bar with its shadow.
+    bar: Option<Rect>
+    bar_state: BarState
+    loupe: Option<Loupe>
+    prompt: Option<Rect>
+}
+
+priv fn Scene.outlined(s: Scene) -> Option<Rect> {
+    let .Some(r) = s.live else { return .None }
+    .Some(rect(r.left - s.line, r.top - s.line, r.right + s.line, r.bottom + s.line))
+}
+
+/// A sprite kept with what it shows, to draw it again without rendering it.
+priv struct Kept<K> {
+    key: Option<K>
+    sprite: Sprite
+}
+
+priv fn no_sprite() -> Sprite { Sprite { width: 0, height: 0, inset: 0, rgba: [] } }
+
+@derive(Copy, Eq)
+priv struct BadgeKey {
+    width: i32
+    height: i32
+    scale: f32
+}
+
+@derive(Copy, Eq)
+priv struct BarKey {
+    state: BarState
+    scale: f32
+}
+
+@derive(Copy, Eq)
+priv struct LoupeKey {
+    at: Point
+    scale: f32
+}
+
+/// One captured image and what the capture screen last drew over it.
+pub struct Output {
+    width: i32
+    height: i32
+    monitors: Vec<Monitor>
+    /// The frozen screenshot: opaque RGBA rows.
+    image: Vec<u8>
+    dim: u32
+    targets: Vec<Rect>
+    /// The region R brings back on this output.
+    last: Option<Rect>
+    /// Where the activation prompt shows, while it does.
+    prompt: Option<Point>
+    painted: Scene
+    badge: Kept<BadgeKey>
+    bar: Kept<BarKey>
+    bases: Vec<Kept<f32>>
+    loupe: Kept<LoupeKey>
+    prompt_sprite: Kept<f32>
+}
+
+/// `pixels` is `width` x `height` RGBA of a size [[is_image_size]] accepts. Its alpha is ignored.
+/// Without `monitors` the image is one display at scale 1.
+pub fn Output.new(
+    pixels: [u8],
+    width: i32,
+    height: i32,
+    monitors: [Monitor],
+    targets: [Rect],
+    last: Option<Rect>,
+    dim: u32,
+) -> Output {
+    let full = rect(0, 0, width, height)
+    let displays: Vec<Monitor> = []
+    for m in monitors {
+        let area = m.area.clip(full)
+        let work = m.work.clip(area)
+        if area.is_empty() { continue }
+        displays.push(Monitor { area, work: if work.is_empty() { area } else { work }, scale: display_scale(m.scale) })
+    }
+    if displays.is_empty() { displays.push(Monitor { area: full, work: full, scale: 1.0 }) }
+    let image = pixels.to_vec()
+    let i: u64 = 3
+    while i < image.len() {
+        image[i] = 255
+        i += 4
+    }
+    Output {
+        width
+        height
+        monitors: displays
+        image
+        dim: std.num.min(dim, 255)
+        targets: on_screen(targets, full)
+        last
+        prompt: .None
+        painted: Scene.default()
+        badge: Kept { key: .None, sprite: no_sprite() }
+        bar: Kept { key: .None, sprite: no_sprite() }
+        bases: []
+        loupe: Kept { key: .None, sprite: no_sprite() }
+        prompt_sprite: Kept { key: .None, sprite: no_sprite() }
+    }
+}
+
+/// The parts of `targets` inside `full`, without empty ones.
+priv fn on_screen(targets: [Rect], full: Rect) -> Vec<Rect> {
+    [r.clip(full) for r in targets if !r.clip(full).is_empty()]
+}
+
+pub fn Output.size(o: Output) -> (i32, i32) { (o.width, o.height) }
+
+/// Whether R has a region to bring back here.
+pub fn Output.remembers(o: Output) -> bool { if o.last is .Some(last) { last.fits(o.width, o.height) } else { false } }
+
+priv fn Output.full(o: Output) -> Rect { rect(0, 0, o.width, o.height) }
+
+/// The display at `p`, or the nearest one.
+pub fn Output.monitor_at(o: Output, p: Point) -> Monitor {
+    let best = o.monitors[0]
+    let nearest: i64 = 0x7FFF_FFFF_FFFF_FFFF
+    for m in o.monitors {
+        let dx = (p.x - std.num.clamp(p.x, m.area.left, m.area.right - 1)).to_i64()
+        let dy = (p.y - std.num.clamp(p.y, m.area.top, m.area.bottom - 1)).to_i64()
+        let far = dx * dx + dy * dy
+        if far < nearest {
+            nearest = far
+            best = m
+        }
+    }
+    best
+}
+
+/// The captured color at `p`, or the nearest pixel's.
+pub fn Output.color_at(o: Output, p: Point) -> model.Rgb {
+    let x = std.num.clamp(p.x, 0, o.width - 1).to_u64()
+    let y = std.num.clamp(p.y, 0, o.height - 1).to_u64()
+    let i = (y * o.width.to_u64() + x) * 4
+    model.Rgb { r: o.image[i], g: o.image[i + 1], b: o.image[i + 2] }
+}
+
+/// The bar for `selection`, inside the work area of the display the selection ends on and sized for
+/// that display's scale. The exclusive corner can be on the next one.
+pub fn Output.bar_layout(o: Output, selection: Rect, buttons: Buttons) -> BarLayout {
+    let on = o.monitor_at(at(selection.right - 1, selection.bottom - 1))
+    BarLayout.place(selection, on.work, buttons, on.scale)
+}
+
+/// Copies `area` of the screenshot into `out`, which has its size. False when they don't fit.
+pub fn Output.crop(o: Output, area: Rect, mut out: [u8]) -> bool {
+    if !area.fits(o.width, o.height) { return false }
+    let row = area.width().to_u64() * 4
+    if out.len() != row * area.height().to_u64() { return false }
+    let to: u64 = 0
+    for y in area.top..area.bottom {
+        let from = byte_at(o, area.left, y)
+        std.slice.copy_bytes(mut out[to..to + row], o.image[from..from + row])
+        to += row
+    }
+    true
+}
+
+/// Where the pixel at (x, y) starts.
+priv fn byte_at(o: Output, x: i32, y: i32) -> u64 { (y.to_u64() * o.width.to_u64() + x.to_u64()) * 4 }
+
+/// Shows or hides the prompt that asks for a click while another app keeps the keyboard, at the top
+/// of the display the pointer is on.
+pub fn Output.show_prompt(mut o: Output, pointer: Point) {
+    if o.prompt.is_some() { return }
+    let on = o.monitor_at(pointer)
+    if o.prompt_sprite.key != .Some(on.scale) {
+        o.prompt_sprite = Kept { key: .Some(on.scale), sprite: activation_prompt(on.scale) }
+    }
+    let x = on.work.left + std.num.max((on.work.width() - o.prompt_sprite.sprite.width) / 2, 0)
+    o.prompt = .Some(at(x, on.work.top + (24.0 * on.scale).round().to_i32()))
+}
+
+pub fn Output.hide_prompt(mut o: Output) { o.prompt = .None }
+
+/// Renders the bar's panel for every display ahead of the first selection, which would otherwise
+/// wait for its shadow.
+pub fn Output.warm(mut o: Output, buttons: Buttons) {
+    for m in o.monitors.clone() { prepare_base(mut o, m.scale, buttons) }
+}
+
+/// The index of the kept panel for `scale`.
+priv fn prepare_base(mut o: Output, scale: f32, buttons: Buttons) -> u64 {
+    for i in 0..o.bases.len() {
+        if o.bases[i].key == .Some(scale) { return i }
+    }
+    o.bases.push(Kept { key: .Some(scale), sprite: bar_base(scale, buttons) })
+    o.bases.len() - 1
+}
+
+/// What the frame shows, for `sel` when it is `active` on this output. Renders the sprites the
+/// frame needs that aren't kept from the last one.
+priv fn compose(mut o: Output, sel: Selector, active: bool, buttons: Buttons) -> Scene {
+    let scene = Scene.default()
+    if o.prompt is .Some(p) { scene.prompt = .Some(o.prompt_sprite.sprite.rect_at(p)) }
+    if !active { return scene }
+    if sel.guides() is .Some((row, column)) {
+        scene.row = .Some(row)
+        scene.column = .Some(column)
+    }
+    if sel.live() is .Some(live) {
+        // Sized for the display holding the area's top-left corner, where the badge goes.
+        let on = o.monitor_at(at(live.left, live.top))
+        let k = on.scale
+        scene.live = .Some(live)
+        scene.line = std.num.max(k.round().to_i32(), 1)
+        let key = BadgeKey { width: live.width(), height: live.height(), scale: k }
+        if o.badge.key != .Some(key) {
+            o.badge = Kept { key: .Some(key), sprite: badge(k, size_text(key.width, key.height)) }
+        }
+        // The badge sits above the top-left corner, or inside it at the top of the display. Beside a
+        // smaller display the image has parts that no one sees.
+        let gap = (6.0 * k).to_i32()
+        let above = live.top - scene.line - gap - o.badge.sprite.height
+        let x = std.num.max(std.num.min(live.left, on.area.right - o.badge.sprite.width), on.area.left)
+        scene.badge = .Some(o.badge.sprite.rect_at(at(x, if above >= on.area.top { above } else { live.top + gap })))
+    }
+    if sel.selected {
+        let area = sel.rect()
+        let k = o.monitor_at(at(area.right - 1, area.bottom - 1)).scale
+        scene.bar_state = BarState { hover: sel.hot, focus: sel.focus, pressed: sel.pressed }
+        let key = BarKey { state: scene.bar_state, scale: k }
+        if o.bar.key != .Some(key) {
+            let base = prepare_base(mut o, k, buttons)
+            o.bar = Kept { key: .Some(key), sprite: bar_over(o.bases[base].sprite, k, buttons, key.state) }
+        }
+        let frame = o.bar_layout(area, buttons).frame
+        scene.bar = .Some(o.bar.sprite.rect_at(at(frame.left, frame.top)))
+    } else if sel.toggles.loupe && sel.cursor.x >= 0 && sel.cursor.y >= 0 {
+        scene.loupe = .Some(place_loupe(mut o, sel.cursor))
+    }
+    scene
+}
+
+/// The magnifier below-right of the pointer, flipped near the edges of its display, with its badge
+/// under it. Like the guides it stays on the last pixel when a drag reaches an exclusive edge.
+priv fn place_loupe(mut o: Output, pointer: Point) -> Loupe {
+    let p = at(std.num.min(pointer.x, o.width - 1), std.num.min(pointer.y, o.height - 1))
+    let on = o.monitor_at(p)
+    let k = on.scale
+    let key = LoupeKey { at: p, scale: k }
+    if o.loupe.key != .Some(key) {
+        o.loupe = Kept { key: .Some(key), sprite: loupe_badge(k, p, o.color_at(p)) }
+    }
+    let cell = std.num.max((8.0 * k).round().to_i32(), 2)
+    let side = SPAN * cell
+    let gap = (20.0 * k).to_i32()
+    let label = (48.0 * k).to_i32()
+    // The badge is a little wider than the square at some scales.
+    let wide = std.num.max(side, o.loupe.sprite.width)
+    let x = if p.x + gap + wide <= on.area.right { p.x + gap } else { p.x - gap - wide }
+    let y = if p.y + gap + side + label <= on.area.bottom { p.y + gap } else { p.y - gap - side - label }
+    Loupe {
+        at: p
+        scale: k
+        x
+        y
+        cell
+        line: std.num.max(k.round().to_i32(), 1)
+        label: o.loupe.sprite.rect_at(at(x, y + side + (4.0 * k).to_i32()))
+    }
+}
+
+/// Draws the frame into `out`: the RGBA pixels of the last frame, or anything when `fresh`. `sel`
+/// shows on the output it is `active` on. Returns the rects it changed, inside the image.
+pub fn Output.render(
+    mut o: Output,
+    sel: Selector,
+    active: bool,
+    buttons: Buttons,
+    mut out: [u8],
+    fresh: bool,
+) -> Vec<Rect> {
+    if out.len() != o.image.len() { return [] }
+    let scene = compose(mut o, sel, active, buttons)
+    let changed = if fresh { [o.full()] } else { scene_changes(o.painted, scene, o.full()) }
+    for clip in changed { paint(o, scene, mut out, clip) }
+    o.painted = scene
+    changed
+}
+
+/// Where the pictures of two scenes can differ.
+priv fn scene_changes(old: Scene, new: Scene, full: Rect) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    if old == new { return out }
+    if old.live != new.live || old.line != new.line { outline_changes(old, new, mut out) }
+    // Combining the two guides into one bounding box would redraw the whole output.
+    if old.row != new.row { push_some([old.row, new.row], mut out) }
+    if old.column != new.column { push_some([old.column, new.column], mut out) }
+    if old.badge != new.badge || old.live != new.live { push_joined(old.badge, new.badge, mut out) }
+    if old.bar != new.bar || old.bar_state != new.bar_state { push_joined(old.bar, new.bar, mut out) }
+    if old.loupe != new.loupe { push_joined(loupe_area(old), loupe_area(new), mut out) }
+    if old.prompt != new.prompt { push_joined(old.prompt, new.prompt, mut out) }
+    let clipped = [r.clip(full) for r in out if !r.clip(full).is_empty()]
+    // Pieces inside others would only be drawn twice.
+    [clipped[i] for i in 0..clipped.len() if !covered(clipped, i)]
+}
+
+priv fn loupe_area(s: Scene) -> Option<Rect> { if s.loupe is .Some(l) { .Some(l.area()) } else { .None } }
+
+priv fn push_some(rects: [Option<Rect>], mut out: Vec<Rect>) {
+    for r in rects {
+        if r is .Some(r) { out.push(r) }
+    }
+}
+
+/// Both rects, as one when they overlap.
+priv fn push_joined(a: Option<Rect>, b: Option<Rect>, mut out: Vec<Rect>) {
+    if a is .Some(x) && b is .Some(y) && !x.clip(y).is_empty() {
+        out.push(x.union(y))
+    } else {
+        push_some([a, b], mut out)
+    }
+}
+
+/// Whether another rect of `all` covers rect `i`, counting equal ones once.
+priv fn covered(all: [Rect], i: u64) -> bool {
+    for j in 0..all.len() {
+        if j != i && all[i].clip(all[j]) == all[i] && (all[i] != all[j] || j < i) { return true }
+    }
+    false
+}
+
+/// The highlight's changes: what both highlights cover inside their outlines stays as it is, so a
+/// drag that moves a corner redraws only the bands around it.
+priv fn outline_changes(old: Scene, new: Scene, mut out: Vec<Rect>) {
+    let (before, after) = (old.outlined(), new.outlined())
+    let .Some(a) = old.live else { return push_some([after], mut out) }
+    let .Some(b) = new.live else { return push_some([before], mut out) }
+    let still = a.clip(b)
+    if still.is_empty() { return push_some([before, after], mut out) }
+    let (whole, other) = (before ?? a, after ?? b)
+    let whole = whole.union(other)
+    out.push(rect(whole.left, whole.top, whole.right, still.top))
+    out.push(rect(whole.left, still.bottom, whole.right, whole.bottom))
+    out.push(rect(whole.left, still.top, still.left, still.bottom))
+    out.push(rect(still.right, still.top, whole.right, still.bottom))
+}
+
+/// Draws the part of `scene` inside `clip`, a rect of the image.
+priv fn paint(o: Output, scene: Scene, mut out: [u8], clip: Rect) {
+    paint_background(o.image, mut out, o.width, clip, scene.live ?? Rect.default(), o.dim)
+    if scene.row is .Some(line) { fill(mut out, o.width, clip, line, ACCENT) }
+    if scene.column is .Some(line) { fill(mut out, o.width, clip, line, ACCENT) }
+    if scene.live is .Some(r) {
+        // Outline just outside the area, so it never covers captured pixels.
+        let line = scene.line
+        fill(mut out, o.width, clip, rect(r.left - line, r.top - line, r.right + line, r.top), ACCENT)
+        fill(mut out, o.width, clip, rect(r.left - line, r.bottom, r.right + line, r.bottom + line), ACCENT)
+        fill(mut out, o.width, clip, rect(r.left - line, r.top, r.left, r.bottom), ACCENT)
+        fill(mut out, o.width, clip, rect(r.right, r.top, r.right + line, r.bottom), ACCENT)
+    }
+    if scene.badge is .Some(r) { blend(mut out, o.width, clip, r, o.badge.sprite) }
+    if scene.bar is .Some(r) { blend(mut out, o.width, clip, r, o.bar.sprite) }
+    if scene.loupe is .Some(l) { paint_loupe(o, l, mut out, clip) }
+    if scene.prompt is .Some(r) { blend(mut out, o.width, clip, r, o.prompt_sprite.sprite) }
+}
+
+/// The pixels around the pointer as sharp cells, the center one outlined, and the badge under them.
+priv fn paint_loupe(o: Output, l: Loupe, mut out: [u8], clip: Rect) {
+    if l.area().clip(clip).is_empty() { return }
+    for row in 0..SPAN {
+        for col in 0..SPAN {
+            let (px, py) = (l.at.x + col - SPAN / 2, l.at.y + row - SPAN / 2)
+            let color = if px >= 0 && py >= 0 && px < o.width && py < o.height {
+                std.bytes.load_u32_le(o.image, byte_at(o, px, py))
+            } else {
+                BLACK
+            }
+            let (x, y) = (l.x + col * l.cell, l.y + row * l.cell)
+            fill(mut out, o.width, clip, rect(x, y, x + l.cell, y + l.cell), color)
+        }
+    }
+    let square = l.square()
+    frame_rect(mut out, o.width, clip, square, l.line, ACCENT)
+    let inner = rect(square.left + l.line, square.top + l.line, square.right - l.line, square.bottom - l.line)
+    frame_rect(mut out, o.width, clip, inner, l.line, LOUPE_LINE)
+    let (x, y) = (l.x + SPAN / 2 * l.cell, l.y + SPAN / 2 * l.cell)
+    let marker = if marker_on(o.color_at(l.at)).r == 0 { BLACK } else { 0xFFFF_FFFF }
+    frame_rect(mut out, o.width, clip, rect(x, y, x + l.cell, y + l.cell), l.line, marker)
+    blend(mut out, o.width, clip, l.label, o.loupe.sprite)
+}
+
+/// The inner edge of `r`, `line` wide.
+priv fn frame_rect(mut out: [u8], width: i32, clip: Rect, r: Rect, line: i32, color: u32) {
+    fill(mut out, width, clip, rect(r.left, r.top, r.right, r.top + line), color)
+    fill(mut out, width, clip, rect(r.left, r.bottom - line, r.right, r.bottom), color)
+    fill(mut out, width, clip, rect(r.left, r.top, r.left + line, r.bottom), color)
+    fill(mut out, width, clip, rect(r.right - line, r.top, r.right, r.bottom), color)
+}
+
+/// Fills `area` of `out` with one color, inside `clip`.
+priv fn fill(mut out: [u8], width: i32, clip: Rect, area: Rect, color: u32) {
+    let r = area.clip(clip)
+    if r.is_empty() { return }
+    let stride = width.to_u64() * 4
+    let eight = std.simd.u32x8.splat(color)
+    for y in r.top..r.bottom {
+        let i = y.to_u64() * stride + r.left.to_u64() * 4
+        let end = y.to_u64() * stride + r.right.to_u64() * 4
+        while i + 32 <= end {
+            std.simd.u32x8.store(eight, mut out, i)
+            i += 32
+        }
+        while i < end {
+            std.bytes.store_u32_le_slice(mut out, i, color)
+            i += 4
+        }
+    }
+}
+
+/// Draws a premultiplied sprite over the opaque pixels of `out` (source-over) at `place`, inside
+/// `clip`.
+@overflow(wrap)
+priv fn blend(mut out: [u8], width: i32, clip: Rect, place: Rect, sprite: Sprite) {
+    let r = place.clip(clip)
+    if r.is_empty() { return }
+    let stride = width.to_u64() * 4
+    let pairs: u32 = 0x00FF_00FF
+    for y in r.top..r.bottom {
+        let to = y.to_u64() * stride + r.left.to_u64() * 4
+        let from = ((y - place.top).to_u64() * sprite.width.to_u64() + (r.left - place.left).to_u64()) * 4
+        for _ in r.left..r.right {
+            let top = std.bytes.load_u32_le(sprite.rgba, from)
+            if top != 0 {
+                let under = std.bytes.load_u32_le(out, to)
+                let keep = 255 - (top >> 24)
+                // Two channels at a time; (x + 1 + (x >> 8)) >> 8 is x / 255 for a product of bytes.
+                let rb = (under & pairs) * keep
+                let ga = ((under >> 8) & pairs) * keep
+                let rb = ((rb + 0x0001_0001 + ((rb >> 8) & pairs)) >> 8) & pairs
+                let ga = (ga + 0x0001_0001 + ((ga >> 8) & pairs)) & 0xFF00_FF00
+                std.bytes.store_u32_le_slice(mut out, to, (top + (rb | ga)) | BLACK)
+            }
+            from += 4
+            to += 4
+        }
+    }
+}
+
+/// Copies `area` of the screenshot into `out`, dimmed by `dim` of 255 outside `clear`.
+priv fn paint_background(image: [u8], mut out: [u8], width: i32, area: Rect, clear: Rect, dim: u32) {
+    let clear = clear.clip(area)
+    let stride = width.to_u64() * 4
+    for y in area.top..area.bottom {
+        let row = y.to_u64() * stride
+        let left = row + area.left.to_u64() * 4
+        let right = row + area.right.to_u64() * 4
+        if clear.is_empty() || y < clear.top || y >= clear.bottom {
+            dim_row(image[left..right], mut out[left..right], dim)
+            continue
+        }
+        let from = row + clear.left.to_u64() * 4
+        let to = row + clear.right.to_u64() * 4
+        dim_row(image[left..from], mut out[left..from], dim)
+        std.slice.copy_bytes(mut out[from..to], image[from..to])
+        dim_row(image[to..right], mut out[to..right], dim)
+    }
+}
+
+/// Whole pixels of `from` at `dim` of 255, opaque.
+@overflow(wrap)
+priv fn dim_row(from: [u8], mut out: [u8], dim: u32) {
+    let n = std.num.min(from.len(), out.len())
+    let i: u64 = 0
+    let low = std.simd.u16x16.splat(0x00FF)
+    let one = std.simd.u16x16.splat(1)
+    let eight = std.simd.u16x16.splat(8)
+    let high = std.simd.u16x16.splat(0xFF00)
+    let factor = std.simd.u16x16.splat(dim.to_u16())
+    let opaque = std.simd.u16x16.from_array([0, 0xFF00, 0, 0xFF00, 0, 0xFF00, 0, 0xFF00, 0, 0xFF00, 0, 0xFF00, 0, 0xFF00, 0, 0xFF00])
+    while i + 32 <= n {
+        let v = std.simd.u16x16.load(from, i)
+        let a = (v & low) * factor
+        let b = (v >> eight) * factor
+        // (x + 1 + (x >> 8)) >> 8 is x / 255 for a product of bytes.
+        let a = (a + one + (a >> eight)) >> eight
+        let b = (b + one + (b >> eight)) & high
+        std.simd.u16x16.store(a | b | opaque, mut out, i)
+        i += 32
+    }
+    while i + 4 <= n {
+        for c in i..i + 3 { out[c] = (from[c].to_u32() * dim / 255).to_u8() }
+        out[i + 3] = 255
+        i += 4
+    }
+}

@@ -1,0 +1,314 @@
+/// Image files: PNG, lossless WebP and flattened JPEG out; those and BMP and GIF in.
+namespace render
+
+/// Export formats, as in edit.here's export menu.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Format { Png, Jpeg, Webp }
+
+pub fn Format.all() -> [Format; 3] { [.Png, .Jpeg, .Webp] }
+
+pub fn Format.label(f: Format) -> str {
+    match f {
+        .Png => "PNG"
+        .Jpeg => "JPEG"
+        .Webp => "WebP"
+    }
+}
+
+pub fn Format.extension(f: Format) -> str {
+    match f {
+        .Png => "png"
+        .Jpeg => "jpg"
+        .Webp => "webp"
+    }
+}
+
+/// `source` as a file, JPEG at `quality` (1 to 100). JPEG has no alpha, so transparent pixels
+/// flatten onto white. WebP is lossless, and holds at most 16384 pixels a side.
+pub fn encode(source: image.Image, format: Format, quality: u32) -> Vec<u8> fails { image.Error } {
+    match format {
+        // `image` refuses larger ones.
+        .Png => if source.w.to_u64() * source.h.to_u64() > MAX_DECODED { large_png(source.w, source.h, source.pixels) } else { image.png_encode(source)? }
+        .Webp => {
+            let is_large = source.w.to_u64() * source.h.to_u64() > MAX_DECODED && source.w <= 16384 && source.h <= 16384
+            if is_large { large_webp(source.w, source.h, source.pixels) } else { image.webp_encode(source)? }
+        }
+        .Jpeg => {
+            let q = std.num.clamp(quality, 1, 100)
+            let flat = if is_opaque(source.pixels) { source } else { on_white(source) }
+            if flat.w.to_u64() * flat.h.to_u64() > MAX_DECODED { large_jpeg(flat, q)? } else { image.jpeg_encode(flat, q)? }
+        }
+    }
+}
+
+/// A PNG file of any size, with less effort for a small file than `image` makes.
+priv fn large_png(w: u32, h: u32, pixels: [u8]) -> Vec<u8> {
+    let row = w.to_u64() * 4
+    // Each row says how it was filtered: here every byte becomes the difference to the one above.
+    let rows = Vec.filled<u8>((row + 1) * h.to_u64(), 0)
+    for y in 0..h.to_u64() {
+        let at = y * (row + 1)
+        let from = y * row
+        rows[at] = 2
+        for i in 0..row {
+            let above: u8 = if y > 0 { pixels[from - row + i] } else { 0 }
+            rows[at + 1 + i] = pixels[from + i].wrapping_sub(above)
+        }
+    }
+    let out = b"\x89PNG\r\n\x1a\n".to_vec()
+    let size: Vec<u8> = []
+    push_big_endian(mut size, w)
+    push_big_endian(mut size, h)
+    // 8 bits a channel, RGBA, no interlacing.
+    size.push_bytes(b"\x08\x06\x00\x00\x00")
+    push_chunk(mut out, b"IHDR", size)
+    push_chunk(mut out, b"IDAT", std.compress.deflate.deflate_zlib_level(rows, 3))
+    push_chunk(mut out, b"IEND", [])
+    out
+}
+
+priv fn push_chunk(mut out: Vec<u8>, name: [u8], data: [u8]) {
+    push_big_endian(mut out, data.len().to_u32())
+    out.push_bytes(name)
+    out.push_bytes(data)
+    push_big_endian(mut out, std.hash.crc32_from(std.hash.crc32(name), data))
+}
+
+priv fn push_big_endian(mut out: Vec<u8>, v: u32) {
+    for shift in [24u32, 16, 8, 0] { out.push((v >> shift).to_u8()) }
+}
+
+/// A JPEG file of any size: strips that `image` encodes, with restart markers between them.
+priv fn large_jpeg(source: view image.Image, quality: u32) -> Vec<u8> fails { image.Error } {
+    if source.w > 65535 || source.h > 65535 { fail image.Error.PixelLimit { w: source.w, h: source.h } }
+    // Blocks of 8 x 8 pixels up to the next restart marker, at most 65535.
+    let across = share(source.w, 8)
+    let interval = across * (65535 / across)
+    let step = 65535 / across * 8
+    let out: Vec<u8> = []
+    let y: u32 = 0
+    while y < source.h {
+        let bottom = std.num.min(y + step, source.h)
+        let strip = image.jpeg_encode(cropped(source.pixels, source.w, model.PixelRect { x0: 0, y0: y, x1: source.w, y1: bottom }), quality)?
+        let at: u64 = 2
+        while strip[at + 1] != 0xda {
+            if y == 0 && strip[at + 1] == 0xc0 {
+                strip[at + 5] = (source.h >> 8).to_u8()
+                strip[at + 6] = source.h.to_u8()
+            }
+            at += 2 + std.bytes.load_u16_be(strip, at + 2).to_u64()
+        }
+        if y == 0 {
+            out.push_bytes(strip[..at])
+            out.push_bytes([0xff, 0xdd, 0, 4, (interval >> 8).to_u8(), interval.to_u8()])
+            out.push_bytes(strip[at..strip.len() - 2])
+        } else {
+            out.push_bytes([0xff, 0xd0 + ((y / step - 1) % 8).to_u8()])
+            out.push_bytes(strip[at + 2 + std.bytes.load_u16_be(strip, at + 2).to_u64()..strip.len() - 2])
+        }
+        y = bottom
+    }
+    ended_jpeg(out)
+}
+
+/// [[encode]] for pixels that aren't an image yet. `None` when they aren't `w` x `h` or don't
+/// fit the format.
+pub fn encode_pixels(w: u32, h: u32, pixels: [u8], format: Format, quality: u32) -> Option<Vec<u8>> {
+    if !is_image(w, h, pixels) { return .None }
+    (try encode(image.Image { w, h, pixels: pixels.to_vec() }, format, quality)).ok()
+}
+
+priv fn on_white(source: image.Image) -> image.Image {
+    let white: u32 = 0xffffffff
+    let out = image.Image { w: source.w, h: source.h, pixels: source.pixels.clone() }
+    let dst = out.pixels.view_of_mut()
+    let at: u64 = 0
+    while at + 4 <= dst.len() {
+        let ink = std.bytes.load_u32_le(dst, at)
+        let alpha = ink >> 24
+        if alpha == 0 {
+            std.bytes.store_u32_le_slice(mut dst, at, white)
+        } else if alpha < 255 {
+            std.bytes.store_u32_le_slice(mut dst, at, laid_over(white, ink) | 0xff000000)
+        }
+        at += 4
+    }
+    out
+}
+
+/// Most pixels a pasted or opened picture may have. A larger one is refused before anything is
+/// allocated for it.
+pub const MAX_DECODED: u64 = 67_108_864
+const LIMITS: image.Caps = image.Caps { max_pixels: MAX_DECODED, max_chunks: 65536 }
+
+/// Reads a pasted or opened picture. An animation gives its first frame.
+pub fn decode(bytes: [u8]) -> image.Image fails { image.Error } { upright(bytes, decode_as_stored(bytes)?) }
+
+/// Opens a WebP file, or what comes before its damage. `tidy` is the file with a right header.
+priv fn opened_webp(bytes: [u8], tidy: [u8]) -> image.Image fails { image.Error } {
+    let whole = try opened(tidy)
+    if whole is .Ok(out) { return move out }
+    if without_double_codes(tidy) is .Some(plain) {
+        let out = try opened(plain)
+        if out is .Ok(out) { return move out }
+    }
+    let size = image.inspect(tidy, LIMITS)?
+    // What is lost reads as zeros. A pixel takes 4 bytes at most, or hardly ever more.
+    let zeros = std.num.min(size.w.to_u64() * size.h.to_u64() * 4 + 64, 1 << 26)
+    let out: Option<image.Image> = .None
+    let (good, bad): (u64, u64) = (0, bytes.len() + 1)
+    let end = bytes.len()
+    // The longest start that opens, nearly.
+    for _ in 0u32..9 {
+        // Without a header there is no picture yet.
+        let longer = tidy_webp(bytes[..end], zeros).unwrap_or([])
+        let found = try image.inspect(longer, LIMITS)
+        let shown = try opened(longer)
+        if shown is .Ok(shown) {
+            out = .Some(move shown)
+            good = end
+        } else if found is .Ok(_) {
+            bad = end
+        } else {
+            good = end
+        }
+        if bad - good < 2 { break }
+        end = (good + bad) / 2
+    }
+    let .Some(out) = move out else { fail image.Error.Malformed }
+    out
+}
+
+priv fn decode_as_stored(bytes: [u8]) -> image.Image fails { image.Error } {
+    if tidy_png(bytes) is .Some(file) {
+        let whole = try opened(file)
+        if whole is .Err(_) && mended_png(bytes) is .Some(plain) { return opened(plain)? }
+        return whole?
+    }
+    if tidy_webp(bytes, 0) is .Some(file) {
+        let out = opened_webp(bytes, file)?
+        if !has_webp_alpha(file) { make_opaque(mut out) }
+        return move out
+    }
+    if bytes.starts_with(b"\xff\xd8") {
+        // Without its end marker, `image` would show a progressive file in squares, or none.
+        if jpeg_end(bytes) is .Some(end) {
+            // Phones append a second picture or a video.
+            let photo = bytes[..end]
+            if has_odd_headers(photo) {
+                if mended_jpeg(photo) is .Some(file) { return opened(file)? }
+            }
+            let whole = try opened(photo)
+            if whole is .Ok(out) { return move out }
+        }
+        let .Some(file) = mended_jpeg(bytes) else { return opened(ended_jpeg(bytes))? }
+        return opened(file)?
+    }
+    let whole = try opened(bytes)
+    if whole is .Err(_) && bytes.starts_with(b"BM") {
+        let file = bmp_with_places(bytes)
+        let again = try opened(file)
+        if again is .Ok(out) { return move out }
+        let size = image.inspect(file, LIMITS)?
+        if mended_bmp(file, size.w, size.h) is .Some(out) { return move out }
+    }
+    whole?
+}
+
+priv fn make_opaque(mut out: image.Image) {
+    let i: u64 = 3
+    while i < out.pixels.len() {
+        out.pixels[i] = 255
+        i += 4
+    }
+}
+
+priv fn opened(bytes: [u8]) -> image.Image fails { image.Error } {
+    let header = image.inspect(bytes, LIMITS)?
+    match header.format {
+        .Png | .Jpeg | .Webp | .Bmp => image.decode(bytes, LIMITS)?
+        .Gif => {
+            let out = image.decode(bytes, LIMITS)?
+            clear_around_gif_frame(bytes, mut out)
+            out
+        }
+        _ => fail image.Error.Unsupported
+    }
+}
+
+/// Clears what the first frame leaves free. `image` fills it with the file's background color, which
+/// browsers ignore.
+priv fn clear_around_gif_frame(file: [u8], mut out: image.Image) {
+    // Every table is there: the file has been decoded.
+    let at: u64 = 13
+    if gif_byte(file, 10) & 0x80 != 0 { at += 6 << (gif_byte(file, 10) & 7) }
+    while gif_byte(file, at) == 0x21 {
+        at += 2
+        while gif_byte(file, at) > 0 { at += gif_byte(file, at) + 1 }
+        at += 1
+    }
+    if gif_byte(file, at) != 0x2c { return }
+    let area = model.PixelRect {
+        x0: std.num.min(gif_side(file, at + 1), out.w)
+        y0: std.num.min(gif_side(file, at + 3), out.h)
+        x1: std.num.min(gif_side(file, at + 1) + gif_side(file, at + 5), out.w)
+        y1: std.num.min(gif_side(file, at + 3) + gif_side(file, at + 7), out.h)
+    }
+    for y in 0..out.h {
+        if y < area.y0 || y >= area.y1 {
+            fill_span(mut out, y, 0, out.w, 0)
+        } else {
+            fill_span(mut out, y, 0, area.x0, 0)
+            fill_span(mut out, y, area.x1, out.w, 0)
+        }
+    }
+}
+
+/// A byte of the file, or 0 past its end.
+priv fn gif_byte(file: [u8], at: u64) -> u64 { if at < file.len() { file[at].to_u64() } else { 0 } }
+
+priv fn gif_side(file: [u8], at: u64) -> u32 { (gif_byte(file, at) | (gif_byte(file, at + 1) << 8)).to_u32() }
+
+/// Reads a Windows clipboard bitmap: a BMP file without its 14-byte file header.
+pub fn decode_dib(dib: [u8]) -> image.Image fails { image.Error } {
+    if dib.len() < 40 || dib.len() > 0x7fffffff { fail image.Error.Malformed }
+    let header = std.bytes.load_u32_le(dib, 0)
+    let bits = std.bytes.load_u32_le(dib, 12) >> 16
+    let colors = std.bytes.load_u32_le(dib, 32)
+    if header < 40 || header > 1024 || colors > 256 { fail image.Error.Malformed }
+    let masks: u32 = if header == 40 && std.bytes.load_u32_le(dib, 16) == 3 { 12 } else { 0 }
+    // Windows repeats the masks of a longer header after it. Browsers write only the header.
+    if header > 40 && masks_repeat(dib, header.to_u64()) { masks = 12 }
+    let palette = if colors == 0 && bits <= 8 { 1u32 << bits } else { colors }
+    let file: Vec<u8> = Vec.with_capacity(dib.len() + 14)
+    file.push(0x42)
+    file.push(0x4d)
+    for field in [dib.len().to_u32() + 14, 0, 14 + header + masks + palette * 4] {
+        for shift in [0u32, 8, 16, 24] { file.push((field >> shift).to_u8()) }
+    }
+    file.push_bytes(dib)
+    let out = decode(file)?
+    // Most apps leave the fourth byte at zero: that is an opaque picture.
+    let clear = for i in 0..out.pixels.len() / 4 {
+        if out.pixels[i * 4 + 3] != 0 { break false }
+    } else { true }
+    if clear {
+        for i in 0..out.pixels.len() / 4 { out.pixels[i * 4 + 3] = 255 }
+    }
+    out
+}
+
+/// Whether the red, green and blue masks inside a header of `end` bytes follow it once more.
+priv fn masks_repeat(dib: [u8], end: u64) -> bool {
+    end >= 52 && dib.len() >= end + 12 && std.bytes.load_u32_le(dib, 16) == 3 && std.bytes.eq(dib[40..52], dib[end..end + 12])
+}
+
+/// The picture at another size.
+pub fn resized(w: u32, h: u32, pixels: [u8], width: u32, height: u32) -> image.Image fails { image.Error } {
+    if width > w && height > 0 && width.to_u64() * h.to_u64() > MAX_DECODED {
+        // The rows come first and would be too many, so shrink them away before.
+        let short = image.resize_with_cap(image.Image { w, h, pixels: pixels.to_vec() }, w, std.num.min(height, h), MAX_DECODED)?
+        return image.resize_with_cap(short, width, height, MAX_DECODED)?
+    }
+    image.resize_with_cap(image.Image { w, h, pixels: pixels.to_vec() }, width, height, MAX_DECODED)?
+}

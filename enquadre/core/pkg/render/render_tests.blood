@@ -1,0 +1,176 @@
+namespace render
+
+test "crop and rotation set the output size" {
+    let r = renderer()?
+    let doc = document([], no_frame())
+    doc.turns = 1
+    let turned = output(mut r, solid(40, 20), doc)?
+    assert turned.w == 20 && turned.h == 40
+    doc.crop = .Some(box(2.0, 3.0, 10.0, 5.0))
+    let part = output(mut r, solid(40, 20), doc)?
+    assert part.w == 10 && part.h == 5
+}
+
+test "a crop at the bottom right keeps the last pixel" {
+    let r = renderer()?
+    let source = solid(40, 20)
+    fill_span(mut source, 19, 39, 40, rgba(12, 34, 56, 255))
+    let doc = document([], no_frame())
+    doc.crop = .Some(box(39.0, 19.0, 1.0, 1.0))
+    let out = output(mut r, source, doc)?
+    assert out.w == 1 && out.h == 1
+    assert at(out, 0, 0) == rgba(12, 34, 56, 255)
+}
+
+test "expanding the crop keeps the source and transparent margins" {
+    let r = renderer()?
+    let doc = document([], no_frame())
+    doc.crop = .Some(box(-2.0, -1.0, 9.0, 6.0))
+    let out = output(mut r, solid(4, 3), doc)?
+    for y in 0u32..6 {
+        for x in 0u32..9 {
+            let inside = x >= 2 && x < 6 && y >= 1 && y < 4
+            assert at(out, x, y) == (if inside { GRAY } else { 0 })
+        }
+    }
+    doc.rotate(model.Size { w: 4.0, h: 3.0 })
+    assert output(mut r, solid(4, 3), doc)?.pixels == oriented(9, 6, out.pixels, 1, false).pixels
+}
+
+test "a crop can isolate a layer outside the capture" {
+    let r = renderer()?
+    assert r.add_layer(5, 20, 20, filled(20, 20, RED).pixels.clone())
+    for (x, y) in [(150.0f32, 40.0f32), (-70.0, -50.0)] {
+        let rect = box(x, y, 20.0, 20.0)
+        let doc = document([shape(.Image { rect, layer: 5 }, 0, 0.0)], no_frame())
+        doc.crop = .Some(rect)
+        assert output(mut r, solid(100, 100), doc)?.pixels == filled(20, 20, RED).pixels
+    }
+}
+
+test "a frame does not bring back cropped layer pixels" {
+    let r = renderer()?
+    assert r.add_layer(5, 50, 40, filled(50, 40, RED).pixels.clone())
+    let doc = document([shape(.Image { rect: box(10.0, 0.0, 50.0, 40.0), layer: 5 }, 0, 0.0)], frame_of(.None, 20.0, 0.0, false))
+    doc.crop = .Some(box(50.0, 0.0, 30.0, 40.0))
+    let out = output(mut r, solid(80, 40), doc)?
+    assert at(out, 19, 30) == 0
+    assert at(out, 20, 30) == RED
+}
+
+test "layers are added once and forgotten on request" {
+    let r = renderer()?
+    assert !r.add_layer(1, 2, 2, [0, 0, 0, 0])
+    assert !r.add_layer(1, 0, 0, [])
+    assert r.add_layer(1, 1, 1, [255, 0, 0, 255])
+    assert r.add_layer(2, 1, 1, [0, 0, 0, 255])
+    assert !r.add_layer(1, 1, 1, [0, 0, 0, 255])
+    let doc = document([shape(.Image { rect: box(0.0, 0.0, 6.0, 6.0), layer: 1 }, 0, 0.0)], no_frame())
+    assert output(mut r, solid(6, 6), doc)?.pixels == filled(6, 6, RED).pixels
+    r.keep_layers([2])
+    assert !r.has_layer(1) && r.has_layer(2)
+    // Neither the pixels nor the scaled copy are left.
+    assert output(mut r, solid(6, 6), doc)?.pixels == solid(6, 6).pixels
+}
+
+test "scaled layers are cached, oldest out first" {
+    let r = renderer()?
+    assert r.add_layer(1, 2, 1, [255, 0, 0, 255, 0, 0, 0, 255])
+    for w in 3u32..10 { assert scaled_layer(mut r, 1, w, 4, 0, false) is .Some(0) }
+    assert [s.key.w for s in r.scaled] == [9, 8, 7, 6]
+    assert scaled_layer(mut r, 1, 7, 4, 0, false) is .Some(0)
+    assert [s.key.w for s in r.scaled] == [7, 9, 8, 6]
+    // On a quarter turn the box's sides swap before the copy is turned.
+    let _ = scaled_layer(mut r, 1, 4, 9, 1, false)
+    assert r.scaled[0].image.w == 4 && r.scaled[0].image.h == 9
+    assert at(r.scaled[0].image, 0, 0) == RED && at(r.scaled[0].image, 3, 8) == BLACK
+}
+
+test "previews are small and match the original's" {
+    let r = stocked()?
+    let doc = document(specimens(), frame_of(.Preset { index: 1 }, 30.0, 10.0, true))
+    doc.shapes.truncate(9)
+    let layout = model.Layout { visible: box(0.0, 0.0, 1800.0, 60.0), source_clip: .None, padding: 30.0 }
+    let .Some(out) = r.preview(picture(1800, 60).pixels, 1800, 60, doc, layout, true) else { fail std.NotFound {} }
+    assert out.w == 895 && out.h == 57
+    assert hash(out.pixels) == 0x8e0ea9f8d04446c4
+}
+
+test "a preview of a small capture is the output" {
+    let r = stocked()?
+    let doc = document(specimens(), no_frame())
+    doc.turns = 1
+    let layout = model.Layout { visible: box(0.0, 0.0, 48.0, 64.0), source_clip: .None, padding: 0.0 }
+    let source = picture(64, 48)
+    let .Some(small) = r.preview(source.pixels, 64, 48, doc, layout, false) else { fail std.NotFound {} }
+    assert small.pixels == output(mut r, source, doc)?.pixels
+}
+
+test "impossible sizes are refused" {
+    let r = renderer()?
+    let source = solid(4, 4)
+    let doc = document([], frame_of(.None, 4.0, 4.0, true))
+    let good = model.Layout { visible: box(0.0, 0.0, 4.0, 4.0), source_clip: .None, padding: 4.0 }
+    assert r.compose(source.pixels, 4, 4, doc, good, true) is .Some(_)
+    assert r.compose(source.pixels, 4, 5, doc, good, true) is .None
+    let nan: f32 = 0.0 / 0.0
+    for w in [0.0f32, -1.0, 0.5, nan, 1.0e9, 3.0e38 * 10.0] {
+        let bad = model.Layout { visible: box(0.0, 0.0, w, 4.0), source_clip: .None, padding: 4.0 }
+        assert r.compose(source.pixels, 4, 4, doc, bad, true) is .None
+        assert r.preview(source.pixels, 4, 4, doc, bad, true) is .None
+    }
+    for padding in [-1.0f32, nan, 1.0e7] {
+        assert r.compose(source.pixels, 4, 4, doc, model.Layout { padding, ..good }, true) is .None
+    }
+    assert r.compose(source.pixels, 4, 4, document([], frame_of(.None, 4.0, nan, true)), good, true) is .None
+    assert Renderer.new([1, 2, 3]) is .None
+}
+
+test "missing text is asked for at the size it draws" {
+    let r = renderer()?
+    let line = "\u{65e5}"
+    let doc = document([
+        shape(.Text { at: model.pt(0.0, 0.0), text: "Hi\n${line}", background: .None }, 0, 4.0)
+        shape(.Text { at: model.pt(0.0, 9.0), text: line.clone(), background: .None }, 0, 4.0)
+        shape(.Text { at: model.pt(0.0, 9.0), text: line.clone(), background: .None }, 0, 8.0)
+    ], no_frame())
+    let job = Job { document: doc, layout: model.Layout { visible: box(0.0, 0.0, 1792.0, 64.0), source_clip: .None, padding: 0.0 }, framed: false }
+    assert [m.size for m in r.missing_text(job, false)] == [20.0, 40.0]
+    assert [m.size for m in r.missing_text(job, true)] == [10.0, 20.0]
+}
+
+/// A 1920 x 1080 output with a few shapes.
+pub fn bench_compose(mut b: std.perf.Bencher) -> u64 {
+    let .Some(r) = Renderer.new(small_font()) else { return 0 }
+    let source = picture(1920, 1080)
+    let doc = document([
+        shape(.Arrow { a: model.pt(200.0, 300.0), b: model.pt(900.0, 700.0) }, INK, 6.0)
+        shape(.Rectangle { rect: box(1000.0, 200.0, 500.0, 300.0), fill: .None }, INK, 6.0)
+        shape(.Text { at: model.pt(300.0, 800.0), text: "Hi there\nWider", background: .Some(0x202020) }, INK, 6.0)
+        shape(.Highlight(box(100.0, 100.0, 600.0, 80.0)), INK, 6.0)
+        shape(.Step { at: model.pt(1500.0, 800.0), number: 12 }, INK, 6.0)
+    ], no_frame())
+    let layout = model.Layout { visible: box(0.0, 0.0, 1920.0, 1080.0), source_clip: .None, padding: 0.0 }
+    let total: u64 = 0
+    while b.step() {
+        if r.compose(source.pixels, 1920, 1080, doc, layout, false) is .Some(out) { total = total ^ out.pixels.len() }
+    }
+    total
+}
+
+test "clear pixels don't darken a redaction" {
+    let r = renderer()?
+    let source = blank(2, 2)
+    for y in 0u32..2 { fill_span(mut source, y, 0, 1, rgba(200, 0, 0, 255)) }
+    let doc = document([shape(.Redact { rect: box(0.0, 0.0, 2.0, 2.0), style: .Pixelate, strength: 0.0, outside: false }, 0, 0.0)], no_frame())
+    assert at(output(mut r, source, doc)?, 0, 0) == rgba(200, 0, 0, 127)
+}
+
+test "a half clear layer leaves an opaque picture opaque" {
+    let r = renderer()?
+    for a in 0u32..256 { assert r.add_layer(a.to_u64(), 1, 1, [20, 160, 90, a.to_u8()]) }
+    for a in 0u64..256 {
+        let doc = document([shape(.Image { rect: box(0.0, 0.0, 1.0, 1.0), layer: a }, 0, 0.0)], no_frame())
+        assert at(output(mut r, solid(1, 1), doc)?, 0, 0) >> 24 == 255
+    }
+}

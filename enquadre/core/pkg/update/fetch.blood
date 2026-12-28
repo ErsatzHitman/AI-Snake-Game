@@ -1,0 +1,93 @@
+/// Requests to the update server: `curl` on macOS and Linux, WinHTTP on Windows. The host sends
+/// them; the arguments and the checks on what comes back are here.
+namespace update
+
+/// The program that fetches on `platform`; Windows needs none.
+pub fn curl_program(platform: Platform) -> str {
+    match platform {
+        .Windows => "",
+        .MacOs => "/usr/bin/curl",
+        .Linux => "curl",
+    }
+}
+
+/// What `curl` is run with to print the manifest and, on a last line, the HTTP status.
+pub fn manifest_args(agent: str, url: str) -> Vec<str> {
+    [
+        // `-q` must be the first argument so ~/.curlrc cannot alter output or headers.
+        "-q",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--max-time",
+        "15",
+        "--proto",
+        "=https",
+        "--user-agent",
+        agent.clone(),
+        "--write-out",
+        "\n%{http_code}",
+        url.clone(),
+    ]
+}
+
+/// How to fetch the manifest. Windows asks `host` for `path`, the others run `program`.
+@derive(Eq, Show, std.Json)
+pub struct ManifestRequest {
+    pub host: str
+    pub path: str
+    pub program: str
+    pub args: Vec<str>
+}
+
+/// The request for the manifest, unless updates are off.
+pub fn Config.manifest_request(c: Config, platform: Platform, agent: str) -> Option<ManifestRequest> {
+    let .Some(url) = c.manifest() else { return .None }
+    let .Some(address) = https_address(url) else { return .None }
+    .Some(ManifestRequest { host: address.host, path: address.path, program: curl_program(platform), args: manifest_args(agent, url) })
+}
+
+/// What `curl` is run with to save `url`, `size` bytes long, as `dest`.
+pub fn download_args(agent: str, url: str, dest: str, size: u64) -> Vec<str> {
+    [
+        // `-q` must be first so ~/.curlrc cannot alter flags or redirect policy.
+        "-q",
+        "--fail",
+        "--location",
+        "--silent",
+        "--show-error",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-time",
+        "300",
+        "--max-filesize",
+        "$size",
+        "--user-agent",
+        agent.clone(),
+        "--output",
+        dest.clone(),
+        url.clone(),
+    ]
+}
+
+/// The manifest in a response, or why it can't be used.
+pub fn manifest_response(status: u32, body: [u8]) -> str fails { Error } {
+    if status != 200 { fail refused("Update server returned HTTP $status.") }
+    if body.len() > MAX_RESPONSE_BYTES { fail refused("Release response exceeded size limit.") }
+    std.text.from_utf8_slice(body) catch { std.Malformed { .. } => fail refused("Release response was not valid UTF-8.") }
+}
+
+/// The manifest in what `curl` printed for [[manifest_args]].
+pub fn manifest_output(output: [u8]) -> str fails { Error } {
+    if output.len() > MAX_RESPONSE_BYTES + 16 { fail refused("Release response exceeded size limit.") }
+    let text = std.text.from_utf8_slice(output) catch { std.Malformed { .. } => fail refused("Release response was not valid UTF-8.") }
+    let split = std.text.rfind(text, "\n") catch { std.NotFound { .. } => fail refused("Unexpected response from curl.") }
+    let code = trimmed(text[split + 1..]).to_owned()
+    let digits = std.text.strip_prefix(code, "+") ?? code.clone()
+    let status = if digits.len > 0 && is_digits(digits) { std.num.parse_u64(digits) ?? std.u64.MAX } else { std.u64.MAX }
+    if status > std.u32.MAX.to_u64() { fail refused("Could not read HTTP status.") }
+    if status != 200 { fail refused("Update server returned HTTP $status.") }
+    text[..split].clone()
+}

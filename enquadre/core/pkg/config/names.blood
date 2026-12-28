@@ -1,0 +1,52 @@
+/// File names: captures, numbered names and temporary folders.
+namespace config
+
+/// A local time, as the system's clock tells it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LocalTime {
+    pub year: u32
+    pub month: u32
+    pub day: u32
+    pub hour: u32
+    pub minute: u32
+    pub second: u32
+}
+
+/// The name of a new capture without its extension. Sortable and unique to the second; dots, not
+/// colons, which file names can't hold. Without a clock it is just a capture.
+pub fn capture_stem(time: Option<LocalTime>) -> str {
+    let .Some(t) = time else { return "Enquadre capture" }
+    let out = "Enquadre "
+    let fill = std.text.Char('0')
+    out.push_u64_pad_start(t.year.to_u64(), 4, fill)
+    out.push("-")
+    out.push_u64_pad_start(t.month.to_u64(), 2, fill)
+    out.push("-")
+    out.push_u64_pad_start(t.day.to_u64(), 2, fill)
+    out.push(" ")
+    out.push_u64_pad_start(t.hour.to_u64(), 2, fill)
+    out.push(".")
+    out.push_u64_pad_start(t.minute.to_u64(), 2, fill)
+    out.push(".")
+    out.push_u64_pad_start(t.second.to_u64(), 2, fill)
+    out
+}
+
+/// The `n`th name to try in a folder: "stem.png", "stem (2).png", ... The caller creates the file
+/// without overwriting, and asks for the next one when the name is taken.
+pub fn numbered_name(stem: str, ext: str, n: u32) -> str { if n <= 1 { "$stem.$ext" } else { "$stem ($n).$ext" } }
+
+/// The name the editor shows for an image opened from `path`.
+pub fn file_name(platform: Platform, path: str) -> str {
+    std.path.file_name_in(flavor(platform), without_dots(platform, path)) ?? "Capture"
+}
+
+/// The private folder for the image an after-capture command reads. The caller counts `n` up
+/// until it can create one: a stale one may survive an earlier process with this `pid`.
+pub fn scratch_folder(pid: u32, n: u64) -> str { "Enquadre-$pid-$n" }
+
+/// What to show when a capture can't be saved without a dialog.
+pub fn save_failed(platform: Platform, folder: str, error: str) -> str {
+    if platform is .Windows { return "Could not save to $folder. $error. Choose a writable Save folder in Settings." }
+    "Could not save the capture. $folder: $error. Choose a writable Save folder in Settings."
+}

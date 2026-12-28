@@ -1,0 +1,50 @@
+namespace media
+
+test "flush is a no-op when no sound played" {
+    let q = Queue.new()
+    assert q.is_idle() && q.flush(5) == 0 && q.next(5) is .None
+}
+
+test "done waits for the gap after a shutter" {
+    let q = Queue.new()
+    q.push(.Shutter)
+    q.push(.Done)
+    assert q.next(1000) == .Some(Turn { cue: .Shutter, wait_us: 0 })
+    assert !q.is_idle()
+    q.finish(.Shutter, 1000, 1500, .Some(200_000))
+    assert q.next(31_000) == .Some(Turn { cue: .Done, wait_us: 70_000 })
+    q.finish(.Done, 101_000, 102_000, .Some(300_000))
+    assert q.is_idle()
+    // A later chime plays at once, and a second shutter never waits.
+    q.push(.Done)
+    assert q.next(101_000) == .Some(Turn { cue: .Done, wait_us: 0 })
+    q.push(.Shutter)
+    assert q.next(1000) == .Some(Turn { cue: .Shutter, wait_us: 0 })
+}
+
+test "a full queue drops the oldest cue" {
+    let q = Queue.new()
+    for cue in [Cue.Shutter, Cue.Done, Cue.Done, Cue.Done, Cue.Done] { q.push(cue) }
+    for _ in 0..4u64 { assert q.next(0) == .Some(Turn { cue: .Done, wait_us: 0 }) }
+    assert q.next(0) is .None
+}
+
+test "flush waits for background playback once, up to its limit" {
+    let q = Queue.new()
+    q.finish(.Done, 0, 1000, .Some(300_000))
+    assert q.flush(101_000) == 200_000
+    assert q.flush(101_000) == 0
+    q.finish(.Done, 0, 0, .Some(std.u64.MAX))
+    assert q.flush(0) == FLUSH_LIMIT_US
+    q.finish(.Done, 0, 0, .Some(10))
+    assert q.flush(20) == 0
+    q.finish(.Done, 0, 0, .None)
+    assert q.flush(0) == 0
+}
+
+test "a clock that steps back waits at most the gap" {
+    let q = Queue.new()
+    q.finish(.Shutter, 500_000, 500_000, .None)
+    q.push(.Done)
+    assert q.next(10) == .Some(Turn { cue: .Done, wait_us: SHUTTER_DONE_GAP_US })
+}

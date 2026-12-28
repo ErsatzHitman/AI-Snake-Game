@@ -1,0 +1,253 @@
+namespace render
+
+const INK: u32 = 0xe62832
+
+/// One of each kind, as the program that rendered the hashes with the original drew them.
+priv fn specimens() -> Vec<model.Shape> {
+    let part = box(9.0, 7.0, 37.0, 28.0)
+    let text = "Hi To\nW\u{e9} 12"
+    [
+        shape(.Pen([model.pt(5.0, 6.0), model.pt(20.5, 30.0), model.pt(50.0, 12.0)]), INK, 5.0)
+        shape(.Arrow { a: model.pt(8.0, 40.0), b: model.pt(52.0, 9.5) }, INK, 4.0)
+        shape(.Line { a: model.pt(-6.0, 10.0), b: model.pt(58.0, 33.0) }, INK, 3.0)
+        shape(.Rectangle { rect: box(10.5, 8.0, 36.0, 25.5), fill: .Some(0x204060) }, INK, 4.0)
+        shape(.Circle { rect: box(12.0, 5.0, 31.0, 31.0), fill: .Some(0x204060) }, INK, 3.0)
+        shape(.Highlight(box(9.0, 7.0, 30.0, 20.0)), INK, 3.0)
+        shape(.Text { at: model.pt(6.3, 5.8), text: text.clone(), background: .Some(0x102030) }, INK, 3.4)
+        shape(.Text { at: model.pt(6.3, 5.8), text: text.clone(), background: .None }, INK, 2.7)
+        shape(.Redact { rect: part, style: .Pixelate, strength: 0.9, outside: false }, INK, 3.0)
+        shape(.Redact { rect: part, style: .Blur, strength: 0.9, outside: false }, INK, 3.0)
+        shape(.Redact { rect: part, style: .Blur, strength: 0.2, outside: true }, INK, 3.0)
+        shape(.Redact { rect: part, style: .Black, strength: 0.5, outside: false }, INK, 3.0)
+        shape(.Spotlight(part), INK, 3.0)
+        shape(.Step { at: model.pt(30.0, 22.0), number: 12 }, INK, 4.0)
+        shape(.Image { rect: box(12.4, 6.0, 33.0, 26.0), layer: 0 }, INK, 0.0)
+    ]
+}
+
+/// A renderer with the picture the specimens' image shows: clear, half clear and opaque parts.
+priv fn stocked() -> Renderer fails { std.NotFound } {
+    let r = renderer()?
+    let layer = blank(9, 7)
+    for y in 0u32..7 {
+        for x in 0u32..9 {
+            let alpha: u8 = if x < 3 { 0 } else if y < 3 { 140 } else { 255 }
+            fill_span(mut layer, y, x, x + 1, rgba((x * 28).to_u8(), (y * 36).to_u8(), 90, alpha))
+        }
+    }
+    assert r.add_layer(0, 9, 7, layer.pixels.clone())
+    r
+}
+
+// The original as fixed here: a clear layer leaves an opaque pixel opaque, and clear pixels don't
+// darken cells and blurs. That changes the image specimen and the pictures with all of them.
+test "every kind of shape draws what the original draws" {
+    let expected: [u64] = [
+        0x426afa641bfdfd6c, 0x3eb84fb610a09401, 0x27b86cf5951953dd, 0xec17940123acc46e, 0xc7b755f6cb9eb779
+        0x96900ba6ea883782, 0x260ff857bffbe3af, 0x71c8b3f8b0cf7372, 0x0cb8c32bf78afe15, 0x8c538cbfd66820a5
+        0x9c6e499fc49ad5b2, 0xb0228049a4f022ed, 0x92e349557d522a21, 0x94804f8147063631, 0xcdb44171c878a24a
+    ]
+    let r = stocked()?
+    let all = specimens()
+    assert all.len() == expected.len()
+    for i in 0..all.len() {
+        let out = output(mut r, picture(64, 48), document([all[i].clone()], no_frame()))?
+        std.test.assert_eq("specimen $i", hash(out.pixels), expected[i])
+    }
+    let out = output(mut r, picture(64, 48), document(all, no_frame()))?
+    assert hash(out.pixels) == 0xd0fb7c274e540b28
+}
+
+test "a turned, flipped and clipped document draws what the original draws" {
+    let r = stocked()?
+    let doc = document(specimens(), no_frame())
+    doc.turns = 3
+    doc.flip = true
+    doc.crop = .Some(box(-3.0, 5.0, 40.0, 50.0))
+    doc.source_clip = .Some(box(4.0, 8.0, 30.0, 40.0))
+    let out = output(mut r, picture(64, 48), doc)?
+    assert out.w == 40 && out.h == 50
+    assert hash(out.pixels) == 0x4ebb840bd7188f43
+}
+
+test "rectangle fill leaves the stroke alone" {
+    let r = renderer()?
+    let rect = model.Rect.spanning(model.pt(5.0, 5.0), model.pt(25.0, 25.0))
+    let outline = output(mut r, solid(40, 30), document([shape(.Rectangle { rect, fill: .None }, 0xff0000, 2.0)], no_frame()))?
+    let filled = output(mut r, solid(40, 30), document([shape(.Rectangle { rect, fill: .Some(0x003366) }, 0xff0000, 2.0)], no_frame()))?
+    assert at(outline, 15, 15) == GRAY
+    for y in 6u32..24 { fill_span(mut outline, y, 6, 24, 0xff663300) }
+    assert at(filled, 5, 15) == RED
+    assert filled.pixels == outline.pixels
+}
+
+priv fn label(background: Option<u32>) -> model.Document {
+    document([shape(.Text { at: model.pt(20.0, 15.0), text: "Hi\nA", background }, 0xffffff, 4.0)], no_frame())
+}
+
+test "text background follows multiline text and the crop" {
+    let r = renderer()?
+    let source = solid(100, 100)
+    let doc = label(.Some(0))
+    let out = output(mut r, source, doc)?
+    assert at(out, 18, 15) == BLACK
+    assert at(out, 18, 64) == BLACK
+    assert at(out, 18, 75) == GRAY
+    assert has_ink(out.pixels, WHITE)
+    doc.crop = .Some(model.Rect.spanning(model.pt(19.0, 20.0), model.pt(75.0, 55.0)))
+    let part = output(mut r, source, doc)?
+    assert part.pixels == cropped(out.pixels, 100, model.PixelRect { x0: 19, y0: 20, x1: 75, y1: 55 }).pixels
+    assert at(output(mut r, source, label(.None))?, 18, 15) == GRAY
+}
+
+test "circle pixels follow the ring" {
+    let r = renderer()?
+    let rect = model.Rect.square(model.pt(10.0, 10.0), model.pt(40.0, 50.0))
+    let ring = output(mut r, solid(80, 60), document([shape(.Circle { rect, fill: .None }, 0xff0000, 4.0)], no_frame()))?
+    assert at(ring, 30, 10) == RED && at(ring, 30, 50) == RED && at(ring, 10, 30) == RED && at(ring, 50, 30) == RED
+    assert at(ring, 10, 10) == GRAY && at(ring, 30, 30) == GRAY
+    let rect = model.Rect.spanning(model.pt(22.0, 22.0), model.pt(50.0, 50.0))
+    let doc = document([shape(.Circle { rect, fill: .Some(0x0000ff) }, 0xff0000, 4.0)], no_frame())
+    doc.turns = 1
+    assert at(output(mut r, solid(80, 60), doc)?, 24, 36) == 0xffff0000
+}
+
+test "clipped scanlines match full pixel coverage" {
+    for (a, b) in [(model.pt(-8.2, 1.0), model.pt(32.0, 24.7)), (model.pt(19.2, 28.0), model.pt(18.5, -2.0))] {
+        for size in [1.0f32, 5.0, 12.0] {
+            let expected = solid(30, 25)
+            let mask = mask_over(box(0.0, 0.0, 30.0, 25.0), model.PixelRect { x0: 0, y0: 0, x1: 30, y1: 25 })
+            mask.capsule(a, b, size / 2.0)
+            mask.paint(mut expected, model.rgb(0))
+            let actual = solid(30, 25)
+            line(mut actual, a, b, size / 2.0, model.rgb(0))
+            assert actual.pixels == expected.pixels
+
+            let rect = model.Rect.square(a, b)
+            let actual = solid(30, 25)
+            circle(mut actual, rect, size / 2.0, model.rgb(0), .Some(0xffffff))
+            for y in 0u32..25 {
+                for x in 0u32..30 {
+                    let delta = model.pt(x.to_f32() + 0.5, y.to_f32() + 0.5).sub(rect.center())
+                    let edge = delta.length() - rect.w / 2.0
+                    let pixel: [u8; 4] = [0; 4]
+                    std.bytes.store_u32_le_slice(mut pixel, 0, if edge < 0.0 { WHITE } else { GRAY })
+                    let coverage = (size / 2.0 + 0.5 - edge.abs()).max(0.0).min(1.0)
+                    if coverage > 0.0 { over(mut pixel, 0, BLACK, coverage) }
+                    assert at(actual, x, y) == std.bytes.load_u32_le(pixel, 0)
+                }
+            }
+        }
+    }
+}
+
+test "straight lines end at their endpoints without an arrowhead" {
+    let img = solid(80, 60)
+    draw_single(mut img, shape(.Line { a: model.pt(10.0, 20.0), b: model.pt(70.0, 20.0) }, 0, 4.0))?
+    assert at(img, 65, 20) == BLACK
+    assert at(img, 65, 24) == GRAY
+}
+
+priv fn spot(x: f32) -> model.Shape { shape(.Spotlight(box(x, 4.0, 12.0, 10.0)), 0, 1.0) }
+
+test "spotlights share one dim layer" {
+    let r = renderer()?
+    let doc = document([spot(2.0), spot(26.0), spot(10.0)], no_frame())
+    let out = output(mut r, solid(40, 20), doc)?
+    for y in 0u32..20 {
+        for x in 0u32..40 {
+            let clear = y >= 4 && y < 14 && (x >= 2 && x < 22 || x >= 26 && x < 38)
+            assert at(out, x, y) == (if clear { GRAY } else { 0xff8c8c8c })
+        }
+    }
+}
+
+test "crop keeps the source's redaction scale and spotlight" {
+    let r = renderer()?
+    let source = blank(4000, 20)
+    for y in 0u32..20 {
+        for x in 0u32..4000 { fill_span(mut source, y, x, x + 1, 0xffffff00 | (x & 255)) }
+    }
+    let crop = box(100.0, 0.0, 100.0, 20.0)
+    for style in [model.RedactStyle.Pixelate, model.RedactStyle.Blur] {
+        let doc = document([shape(.Redact { rect: crop, style, strength: 1.0, outside: false }, 0, 4.0)], no_frame())
+        doc.crop = .Some(crop)
+        let out = output(mut r, source, doc)?
+        assert at(out, 0, 10) == at(out, 99, 10)
+    }
+    let doc = document([shape(.Spotlight(box(0.0, 0.0, 100.0, 20.0)), 0, 4.0)], no_frame())
+    doc.crop = .Some(crop)
+    assert (at(output(mut r, source, doc)?, 0, 0) >> 8) & 255 == 178
+}
+
+test "ink and highlight draw on transparency" {
+    let img = blank(20, 20)
+    draw_single(mut img, shape(.Pen([model.pt(4.5, 4.5)]), 0xe62814, 4.0))?
+    draw_single(mut img, shape(.Highlight(box(10.0, 10.0, 5.0, 5.0)), 0xe62814, 4.0))?
+    assert at(img, 4, 4) == rgba(230, 40, 20, 255)
+    assert at(img, 6, 4) == rgba(230, 40, 20, 128)
+    assert at(img, 12, 12) == rgba(230, 40, 20, 63)
+    assert at(img, 0, 0) == 0
+}
+
+test "inverse redaction keeps the selection exactly" {
+    let source = blank(20, 20)
+    for y in 0u32..20 {
+        for x in 0u32..20 { fill_span(mut source, y, x, x + 1, rgba(((x + y) % 2 * 255).to_u8(), 24, 42, 255)) }
+    }
+    for style in [model.RedactStyle.Black, model.RedactStyle.Pixelate, model.RedactStyle.Blur] {
+        let img = image.Image { w: 20, h: 20, pixels: source.pixels.clone() }
+        redact(mut img, box(5.0, 4.0, 7.0, 9.0), style, redaction_cell(0.5, 20.0), true)
+        for y in 0u32..20 {
+            for x in 0u32..20 {
+                let kept = x >= 5 && x < 12 && y >= 4 && y < 13
+                assert (at(img, x, y) == at(source, x, y)) == kept
+            }
+        }
+    }
+    // A box over everything leaves nothing to redact, and one outside leaves nothing clear.
+    let img = solid(8, 8)
+    redact(mut img, box(-1.0, -1.0, 20.0, 20.0), .Black, 2, true)
+    assert img.pixels == solid(8, 8).pixels
+    redact(mut img, box(30.0, 0.0, 4.0, 4.0), .Black, 2, true)
+    assert img.pixels == filled(8, 8, BLACK).pixels
+}
+
+test "black redaction covers its box only" {
+    let img = solid(20, 20)
+    draw_single(mut img, shape(.Redact { rect: box(5.0, 5.0, 5.0, 5.0), style: .Black, strength: 0.5, outside: false }, 0, 4.0))?
+    assert at(img, 7, 7) == BLACK
+    assert at(img, 4, 7) == GRAY
+}
+
+test "redaction cells grow with the strength and the image" {
+    assert redaction_cell(0.0, 1000.0) == 8
+    assert redaction_cell(1.0, 1000.0) == 38
+    assert redaction_cell(7.0, 1000.0) == 38
+    assert redaction_cell(-1.0, 1000.0) == 8
+    assert redaction_cell(0.5, 10.0) == 2
+}
+
+test "step numbers read on their disc" {
+    assert step_ink(model.rgb(0xffe000)) == model.rgb(0x1c1c1e)
+    assert step_ink(model.rgb(0x2050c0)) == model.rgb(0xffffff)
+    // 140 is still dark.
+    assert step_ink(model.rgb(0x8c8c8c)) == model.rgb(0xffffff) && step_ink(model.rgb(0x8d8d8d)) == model.rgb(0x1c1c1e)
+}
+
+test "no shape draws outside the image or traps" (seed: u64) {
+    let r = stocked()?
+    let rng = std.rand.seeded(seed)
+    let wild: [f32] = [0.0, -7.5, 1.0e30, -1.0e30, 3.0e38, -3.0e38, 2147483648.0, 65536.5, 12.25, 40.0]
+    for s in specimens() {
+        for _ in 0..6 {
+            let odd = s.map({ _ => model.pt(wild[rng.below(wild.len())], wild[rng.below(wild.len())]) })
+            // A picture may be as large as it likes, which would make this test slow.
+            if odd.kind is .Image { rect, layer } { odd.kind = .Image { rect: box(rect.x, rect.y, rect.w.min(80.0), rect.h.min(80.0)), layer } }
+            odd.size = wild[rng.below(wild.len())]
+            let img = solid(17, 11)
+            draw(mut r, mut img, odd, PaintContext { scale: 1.0, bounds: box(2.0, 2.0, 9.0, 5.0), long_edge: 17.0, turns: 0, flip: false }, [])
+            assert img.pixels.len() == 17 * 11 * 4
+        }
+    }
+}

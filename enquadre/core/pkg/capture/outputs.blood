@@ -1,0 +1,130 @@
+/// What Wayland leaves to the app: turning an output's frame the way the output shows it, and
+/// cutting the desktop's one screenshot into outputs.
+namespace capture
+
+/// How an output shows its framebuffer, in the order of `wl_output.transform`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Transform {
+    Normal
+    Turned90
+    Turned180
+    Turned270
+    Flipped
+    Flipped90
+    Flipped180
+    Flipped270
+}
+
+pub fn Transform.from_wayland(value: u32) -> Option<Transform> {
+    match value {
+        0 => .Some(.Normal)
+        1 => .Some(.Turned90)
+        2 => .Some(.Turned180)
+        3 => .Some(.Turned270)
+        4 => .Some(.Flipped)
+        5 => .Some(.Flipped90)
+        6 => .Some(.Flipped180)
+        7 => .Some(.Flipped270)
+        _ => .None
+    }
+}
+
+/// Whether the frame's sides swap.
+pub fn Transform.swaps(t: Transform) -> bool {
+    t == .Turned90 || t == .Turned270 || t == .Flipped90 || t == .Flipped270
+}
+
+/// The turn a `width` x `height` frame still needs on an output of the logical size. Some compositors
+/// (Hyprland) hand frames over already in the output's orientation: a quarter turn whose frame has
+/// the logical aspect must not be turned again, or the capture shows sideways and stretched.
+pub fn Transform.needed(t: Transform, width: i32, height: i32, logical_width: i32, logical_height: i32) -> Transform {
+    let same_aspect = (width > height) == (logical_width > logical_height)
+    if t.swaps() && logical_width != logical_height && same_aspect { .Normal } else { t }
+}
+
+/// The size of a frame once turned.
+pub fn Transform.turned_size(t: Transform, width: i32, height: i32) -> (i32, i32) {
+    if t.swaps() { (height, width) } else { (width, height) }
+}
+
+/// Turns the RGBA pixels of a `width` x `height` frame into the logical output, as wlroots does for
+/// output geometry. `out` has the same length. False when the sizes don't fit.
+pub fn orient_frame(pixels: [u8], width: i32, height: i32, transform: Transform, mut out: [u8]) -> bool {
+    if !is_image_size(width, height) { return false }
+    let (w, h) = (width.to_u64(), height.to_u64())
+    if pixels.len() != w * h * 4 || out.len() != pixels.len() { return false }
+    // Where the frame's first pixel goes, and how far apart its columns and rows end up.
+    let (right, down) = (w.to_i64() - 1, h.to_i64() - 1)
+    let (wide, high) = (w.to_i64(), h.to_i64())
+    let (first, column, row): (i64, i64, i64) = match transform {
+        .Normal => (0, 1, wide)
+        .Turned90 => (down, high, -1)
+        .Turned180 => (wide * high - 1, -1, -wide)
+        .Turned270 => (right * high, -high, 1)
+        .Flipped => (right, -1, wide)
+        .Flipped90 => (0, high, 1)
+        .Flipped180 => (down * wide, 1, -wide)
+        .Flipped270 => (wide * high - 1, -high, -1)
+    }
+    let from: u64 = 0
+    for y in 0..high {
+        let to = first + y * row
+        for _ in 0..w {
+            std.bytes.store_u32_le_slice(mut out, to.to_u64() * 4, std.bytes.load_u32_le(pixels, from))
+            from += 4
+            to += column
+        }
+    }
+    true
+}
+
+/// An output as the compositor lays it out.
+@derive(Copy, Eq, Show, std.Json)
+pub struct OutputLayout {
+    /// Its place in the desktop, in logical pixels.
+    pub logical: Rect
+    /// The pixels of its mode.
+    pub native_width: i32
+    pub native_height: i32
+}
+
+/// Where each output is in a `width` x `height` screenshot of the whole desktop. A rect of another
+/// size than the output's mode is to be resized to it. None when the screenshot doesn't match the
+/// layout, as when the user shares only a window.
+pub fn portal_crops(layout: [OutputLayout], width: i32, height: i32) -> Option<Vec<Rect>> {
+    if layout.len() == 0 || !is_image_size(width, height) { return .None }
+    let desktop = layout[0].logical
+    for output in layout {
+        let sane = is_desktop(output.logical) && is_image_size(output.native_width, output.native_height)
+        if !sane { return .None }
+        desktop = desktop.union(output.logical)
+    }
+    // The portal uses the highest output scale for the entire desktop. A fractional scale may round
+    // the reported logical size, so bound it using both native axes.
+    let (low, high): (f64, f64) = (1.0, 1.0)
+    for output in layout {
+        let (w, h) = (output.logical.width().to_f64(), output.logical.height().to_f64())
+        let (nw, nh) = (output.native_width.to_f64(), output.native_height.to_f64())
+        let k = nw / w
+        let (least, most) = if k == k.floor() && nh == h * k {
+            (k, k)
+        } else {
+            (std.f64.max(nw / (w + 0.5), nh / (h + 0.5)), std.f64.min(nw / (w - 0.5), nh / (h - 0.5)))
+        }
+        low = std.f64.max(low, least)
+        high = std.f64.max(high, most)
+    }
+    // Both image dimensions must be consistent with one possible desktop scale.
+    let (iw, ih) = (width.to_f64(), height.to_f64())
+    let (lw, lh) = (desktop.width().to_f64(), desktop.height().to_f64())
+    low = std.f64.max(std.f64.max(low, (iw - 0.5) / lw), (ih - 0.5) / lh)
+    high = std.f64.min(std.f64.min(high, (iw + 0.5) / lw), (ih + 0.5) / lh)
+    let k = (low + high) / 2.0
+    if low > high || portal_px(desktop.width(), k) != width || portal_px(desktop.height(), k) != height { return .None }
+    .Some([{
+        let r = output.logical.offset(-desktop.left, -desktop.top)
+        rect(portal_px(r.left, k), portal_px(r.top, k), portal_px(r.right, k), portal_px(r.bottom, k))
+    } for output in layout])
+}
+
+priv fn portal_px(v: i32, k: f64) -> i32 { (v.to_f64() * k).round().to_i32() }

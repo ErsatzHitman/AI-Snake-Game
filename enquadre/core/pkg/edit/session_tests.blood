@@ -1,0 +1,777 @@
+namespace edit
+
+priv fn defaults() -> Settings {
+    Settings { ask_save: false, confirm_discard: true, quality: 90, ocr_engine: .None, paddle: .None, exports: 0, star_answered: false }
+}
+
+/// A 400 x 300 image at 100% with its corner at (300, 318) in a 1000 x 800 window.
+priv fn open() -> Session {
+    let s = Session.new(400, 300, "", defaults(), 0)
+    run(mut s, .Viewport { width: 1000.0, height: 800.0, scale: 1.0 })
+    s
+}
+
+/// The window position of an image point at 100%.
+priv fn on(x: f32, y: f32) -> model.Pt { model.pt(300.0 + x, 318.0 + y) }
+
+/// Half the font size per byte of the longest line, 1.25 font sizes per line.
+priv fn sized(run: TextRun) -> TextSize {
+    let lines: f32 = 0.0
+    let widest: u64 = 0
+    for line in run.text.split("\n") {
+        lines += 1.0
+        widest = std.num.max(widest, line.len())
+    }
+    let size = model.Size { w: widest.to_f32() * run.font_size / 2.0, h: lines * run.font_size * 1.25 }
+    TextSize { text: run.text.clone(), font_size: run.font_size, size }
+}
+
+/// Runs a command like the host: answers until nothing is asked. The caret goes after the
+/// first character, and pixel (x, y) has the color `0x10000 * x + y`.
+priv fn run_at(mut s: Session, now: u64, command: Command) -> View {
+    s.update(now, command)
+    let v = s.view()
+    for _ in 0..3 {
+        if v.asks == (Asks { texts: [], caret: .None, pixel: .None }) { return v }
+        let caret: Option<u64> = if v.asks.caret.is_some() { .Some(1) } else { .None }
+        let color: Option<u32> = if v.asks.pixel is .Some(p) { .Some(p.x * 65536 + p.y) } else { .None }
+        s.update(now, .Answer { sizes: [sized(t) for t in v.asks.texts], caret, color })
+        v = s.view()
+    }
+    assert false
+    v
+}
+
+priv fn run(mut s: Session, command: Command) -> View {
+    let now = s.now
+    run_at(mut s, now, command)
+}
+
+priv fn act(mut s: Session, action: Action) -> View { run(mut s, .Act(action)) }
+
+priv fn press_name(mut s: Session, key: str) -> View {
+    run(mut s, .Key { key: key.clone(), ctrl: false, shift: false, alt: false, text: .None })
+}
+
+priv fn chord(mut s: Session, key: str, shift: bool) -> View {
+    run(mut s, .Key { key: key.clone(), ctrl: true, shift, alt: false, text: .None })
+}
+
+priv fn type_text(mut s: Session, text: str) -> View { run(mut s, .InsertText { text: text.clone(), range: .None }) }
+
+priv fn pull(mut s: Session, at: model.Pt) -> View { run(mut s, .Move { at, held: .Left, shift: false }) }
+
+/// Presses at `a`, drags to `b` and releases.
+priv fn draw(mut s: Session, a: model.Pt, b: model.Pt) -> View {
+    run(mut s, .Press { at: a, clicks: 1 })
+    pull(mut s, b)
+    run(mut s, .Release(b))
+}
+
+priv fn click(mut s: Session, at: model.Pt, clicks: u32) -> View {
+    run(mut s, .Press { at, clicks })
+    run(mut s, .Release(at))
+}
+
+priv fn hover(mut s: Session, at: model.Pt) -> View { run(mut s, .Move { at, held: .None, shift: false }) }
+
+priv fn box(x: f32, y: f32, w: f32, h: f32) -> model.Rect { model.Rect { x, y, w, h } }
+
+priv fn shape_text(s: Session, index: u64) -> str { text_at(s, index) ?? "?" }
+
+test "the image fits the stage and never grows past its own pixels" {
+    let s = open()
+    let v = s.view()
+    assert v.image == box(300.0, 318.0, 400.0, 300.0) && v.scale == 1.0
+    assert v.zoom_label == "100%" && v.fitted && v.size_label == "400 × 300"
+    // On a 2x screen 100% is half a logical pixel per output pixel.
+    let v = run(mut s, .Viewport { width: 1000.0, height: 800.0, scale: 2.0 })
+    assert v.image == box(400.0, 393.0, 200.0, 150.0) && v.zoom_label == "100%"
+    // A small window shrinks the image.
+    let v = run(mut s, .Viewport { width: 264.0, height: 800.0, scale: 1.0 })
+    assert v.image.w == 200.0 && v.zoom_label == "50%"
+    // No window at all keeps one pixel.
+    let v = run(mut s, .Viewport { width: 0.0, height: 0.0, scale: 0.0 })
+    assert v.image.w == 1.0 && v.image.h == 1.0 && v.zoom_label == "0%"
+}
+
+test "zoom steps, pans with the wheel and stays in range" {
+    let s = open()
+    assert run(mut s, .Wheel { dx: 5.0, dy: 5.0, ctrl: false }).image == box(300.0, 318.0, 400.0, 300.0)
+    let v = act(mut s, .Zoom(1))
+    assert v.zoom_label == "125%" && !v.fitted
+    let v = run(mut s, .Wheel { dx: 10.0, dy: -20.0, ctrl: false })
+    assert v.image == box(260.0, 261.0, 500.0, 375.0)
+    let v = run(mut s, .Wheel { dx: 0.0, dy: -1.0, ctrl: true })
+    assert v.zoom_label == "100%"
+    for _ in 0..40 { act(mut s, .Zoom(1)) }
+    assert s.view().zoom_label == "1600%"
+    for _ in 0..60 { act(mut s, .Zoom(-1)) }
+    assert s.view().zoom_label == "5%"
+    assert chord(mut s, "1", false).zoom_label == "100%"
+    let v = press_name(mut s, "z")
+    assert v.fitted && v.image == box(300.0, 318.0, 400.0, 300.0)
+}
+
+test "a small capture opens a comfortable window" {
+    assert preferred_size(100, 100, 1.0) == model.Size { w: 1080.0, h: 700.0 }
+    assert preferred_size(1200, 600, 1.0) == model.Size { w: 1424.0, h: 880.0 }
+    assert preferred_size(3840, 2160, 1.0) == model.Size { w: 1600.0, h: 1040.0 }
+    assert preferred_size(2400, 1200, 2.0) == model.Size { w: 1424.0, h: 880.0 }
+    assert preferred_size(1200, 600, 0.0) == model.Size { w: 1424.0, h: 880.0 }
+}
+
+test "dragging draws one undoable arrow and selects it" {
+    let s = open()
+    run(mut s, .Press { at: on(10.0, 20.0), clicks: 1 })
+    pull(mut s, on(50.0, 30.0))
+    let v = pull(mut s, on(90.0, 70.0))
+    assert v.cursor == .Crosshair && !v.can_undo && v.selected == .None
+    let v = run(mut s, .Release(on(90.0, 70.0)))
+    assert v.selected == .Some(0) && v.can_undo && v.unsaved
+    assert s.editor.doc.shapes[0].kind == .Arrow { a: model.pt(10.0, 20.0), b: model.pt(90.0, 70.0) }
+    assert v.overlay.handles == [on(10.0, 20.0), on(90.0, 70.0)] && v.overlay.outline.is_some()
+    let v = chord(mut s, "z", false)
+    assert s.editor.doc.shapes.is_empty() && v.selected == .None && v.can_redo && !v.unsaved
+    chord(mut s, "y", false)
+    assert s.editor.doc.shapes.len() == 1
+    // A click draws nothing.
+    let v = click(mut s, on(300.0, 200.0), 1)
+    assert s.editor.doc.shapes.len() == 1 && v.selected == .None
+}
+
+test "a move without the button ends the drag" {
+    let s = open()
+    run(mut s, .Press { at: on(10.0, 20.0), clicks: 1 })
+    pull(mut s, on(50.0, 60.0))
+    let v = hover(mut s, on(200.0, 200.0))
+    assert v.selected == .Some(0)
+    assert s.editor.doc.shapes[0].kind == .Arrow { a: model.pt(10.0, 20.0), b: model.pt(50.0, 60.0) }
+}
+
+test "each tool draws its shape, and shift makes squares" {
+    let s = open()
+    let a = on(10.0, 10.0)
+    let r = box(10.0, 10.0, 60.0, 40.0)
+    let square = box(10.0, 10.0, 60.0, 60.0)
+    press_name(mut s, "u")
+    run(mut s, .Press { at: a, clicks: 1 })
+    run(mut s, .Move { at: on(70.0, 50.0), held: .Left, shift: true })
+    run(mut s, .Release(on(70.0, 50.0)))
+    assert s.editor.doc.shapes[0].kind == .Rectangle { rect: square, fill: .None }
+    chord(mut s, "z", false)
+    draw(mut s, a, on(70.0, 50.0))
+    assert s.editor.doc.shapes[0].kind == .Rectangle { rect: r, fill: .None }
+    chord(mut s, "z", false)
+    act(mut s, .Shape(.Circle))
+    draw(mut s, a, on(70.0, 50.0))
+    assert s.editor.doc.shapes[0].kind == .Circle { rect: square, fill: .None }
+    chord(mut s, "z", false)
+    act(mut s, .Shape(.Line))
+    draw(mut s, a, on(70.0, 50.0))
+    assert s.editor.doc.shapes[0].kind == .Line { a: model.pt(10.0, 10.0), b: model.pt(70.0, 50.0) }
+    chord(mut s, "z", false)
+    press_name(mut s, "3")
+    draw(mut s, a, on(70.0, 50.0))
+    assert s.editor.doc.shapes[0].kind == .Highlight(r) && s.editor.doc.shapes[0].color == model.rgb(0xffcc00)
+    chord(mut s, "z", false)
+    press_name(mut s, "7")
+    draw(mut s, a, on(70.0, 50.0))
+    assert s.editor.doc.shapes[0].kind == .Redact { rect: r, style: .Pixelate, strength: 0.5, outside: false }
+    chord(mut s, "z", false)
+    press_name(mut s, "S")
+    draw(mut s, a, on(70.0, 50.0))
+    assert s.editor.doc.shapes[0].kind == .Spotlight(r)
+    chord(mut s, "z", false)
+    press_name(mut s, "p")
+    run(mut s, .Press { at: a, clicks: 1 })
+    pull(mut s, on(70.0, 50.0))
+    pull(mut s, on(70.0, 50.0))
+    run(mut s, .Release(on(70.0, 50.0)))
+    assert s.editor.doc.shapes[0].kind == .Pen([model.pt(10.0, 10.0), model.pt(70.0, 50.0)])
+}
+
+test "step numbers continue from the highest marker" {
+    let s = open()
+    press_name(mut s, "n")
+    for i in 0..3 { click(mut s, on(50.0 + 60.0 * i.to_f32(), 50.0), 1) }
+    press_name(mut s, "v")
+    click(mut s, on(110.0, 50.0), 1)
+    press_name(mut s, "delete")
+    press_name(mut s, "n")
+    click(mut s, on(300.0, 50.0), 1)
+    let numbers: Vec<u32> = []
+    for shape in s.editor.doc.shapes {
+        if shape.kind is .Step { number, .. } { numbers.push(number) }
+    }
+    assert numbers == [1, 3, 4]
+}
+
+test "select moves, resizes by handle and nudges" {
+    let s = open()
+    press_name(mut s, "u")
+    draw(mut s, on(10.0, 10.0), on(110.0, 60.0))
+    // The corner's handle wins over drawing another rectangle.
+    let v = hover(mut s, on(110.0, 60.0))
+    assert v.cursor == .ResizeUpLeftDownRight
+    draw(mut s, on(110.0, 60.0), on(150.0, 90.0))
+    assert s.editor.doc.shapes.len() == 1
+    assert s.editor.doc.shapes[0].kind == .Rectangle { rect: box(10.0, 10.0, 140.0, 80.0), fill: .None }
+    press_name(mut s, "v")
+    assert hover(mut s, on(60.0, 10.0)).cursor == .OpenHand
+    draw(mut s, on(60.0, 10.0), on(65.0, 17.0))
+    assert s.editor.doc.shapes[0].kind == .Rectangle { rect: box(15.0, 17.0, 140.0, 80.0), fill: .None }
+    press_name(mut s, "left")
+    run(mut s, .Key { key: "down", ctrl: false, shift: true, alt: false, text: .None })
+    assert s.editor.doc.shapes[0].kind == .Rectangle { rect: box(14.0, 27.0, 140.0, 80.0), fill: .None }
+    // Each nudge is its own undo step.
+    chord(mut s, "z", false)
+    assert s.editor.doc.shapes[0].kind == .Rectangle { rect: box(14.0, 17.0, 140.0, 80.0), fill: .None }
+    // A press beside every shape deselects, then arrows do nothing.
+    click(mut s, on(300.0, 250.0), 1)
+    let v = press_name(mut s, "left")
+    assert v.selected == .None && !v.handled
+}
+
+test "reorder, duplicate and delete follow the selection" {
+    let s = open()
+    draw(mut s, on(10.0, 10.0), on(100.0, 10.0))
+    draw(mut s, on(10.0, 100.0), on(100.0, 100.0))
+    assert chord(mut s, "[", false).selected == .Some(0)
+    assert chord(mut s, "[", false).selected == .Some(0)
+    assert s.editor.doc.shapes[0].kind == .Arrow { a: model.pt(10.0, 100.0), b: model.pt(100.0, 100.0) }
+    assert chord(mut s, "]", false).selected == .Some(1)
+    let v = chord(mut s, "d", false)
+    assert v.selected == .Some(2)
+    assert s.editor.doc.shapes[2].kind == .Arrow { a: model.pt(20.0, 110.0), b: model.pt(110.0, 110.0) }
+    let v = press_name(mut s, "backspace")
+    assert v.selected == .None && s.editor.doc.shapes.len() == 2
+    // Nothing selected: nothing happens, and no undo step is added.
+    let depth = s.editor.index
+    for action in [Action.Forward, Action.Backward, Action.Duplicate, Action.Delete] { act(mut s, action) }
+    assert s.editor.index == depth
+}
+
+test "typing is one undo step, and empty text leaves nothing behind" {
+    let s = open()
+    press_name(mut s, "x")
+    let v = click(mut s, on(100.0, 100.0), 1)
+    let .Some(t) = v.text else { assert false; return }
+    // The first line is centered on the click: 100 - 20 * 0.625.
+    assert t.font_size == 20.0 && t.origin == on(100.0, 87.5) && t.input
+    assert v.cursor == .IBeam && !v.can_undo
+    let v = type_text(mut s, "Hi")
+    assert v.can_undo && v.overlay.handles.is_empty()
+    assert press_name(mut s, "enter").handled
+    type_text(mut s, "there")
+    assert shape_text(s, 0) == "Hi\nthere"
+    // Printable keys go to the platform's text input.
+    assert !press_name(mut s, "v").handled && s.tool == .Text
+    assert press_name(mut s, "home").text is .Some(t) && t.selected == Span { start: 3, end: 3 }
+    press_name(mut s, "delete")
+    let v = press_name(mut s, "escape")
+    assert v.text == .None && v.effects.contains(.ResetIme) && shape_text(s, 0) == "Hi\nhere"
+    chord(mut s, "z", false)
+    assert s.editor.doc.shapes.is_empty()
+    // An empty text is dropped without an undo step.
+    let before = s.editor.index
+    click(mut s, on(200.0, 200.0), 1)
+    assert chord(mut s, "enter", false).selected == .None
+    assert s.editor.doc.shapes.is_empty() && s.editor.index == before
+}
+
+test "clicking the typed text places the caret, clicking elsewhere finishes it" {
+    let s = open()
+    press_name(mut s, "x")
+    click(mut s, on(100.0, 100.0), 1)
+    type_text(mut s, "日本")
+    let v = click(mut s, on(110.0, 100.0), 1)
+    // The host answered 1, inside the first character.
+    assert v.text is .Some(t) && t.selected == Span { start: 0, end: 0 }
+    type_text(mut s, "a")
+    assert shape_text(s, 0) == "a日本"
+    let v = click(mut s, on(300.0, 250.0), 1)
+    assert s.editor.doc.shapes.len() == 2 && v.selected == .Some(1)
+    press_name(mut s, "escape")
+    assert s.editor.doc.shapes.len() == 1
+    // Select edits text on a double click.
+    press_name(mut s, "v")
+    assert click(mut s, on(110.0, 100.0), 1).text == .None
+    let v = click(mut s, on(110.0, 100.0), 2)
+    assert v.text is .Some(t) && t.selected == Span { start: 7, end: 7 }
+    assert hover(mut s, on(110.0, 100.0)).cursor == .IBeam
+}
+
+test "a composition owns the keys until it's committed" {
+    let s = open()
+    press_name(mut s, "x")
+    click(mut s, on(100.0, 100.0), 1)
+    run(mut s, .MarkText { text: "日本語テスト", range: .None, selected: .Some(Span { start: 0, end: 3 }) })
+    let v = press_name(mut s, "escape")
+    assert !v.handled
+    let .Some(t) = v.text else { assert false; return }
+    assert t.marked_utf16 == .Some(Span { start: 0, end: 6 }) && t.selected_utf16 == Span { start: 0, end: 3 }
+    assert t.clause == .Some(Span { start: 0, end: 9 })
+    let .Some(marks) = s.text_marks([box(0.0, 0.0, 60.0, 25.0)], [box(0.0, 0.0, 30.0, 25.0)], model.pt(30.0, 0.0)) else { assert false; return }
+    assert marks.marked == [box(400.0, 428.5, 60.0, 1.5)]
+    assert marks.clause == [box(400.0, 428.0, 30.0, 2.5)]
+    assert marks.caret == box(431.0, 405.5, 2.0, 25.0)
+    let v = run(mut s, .UnmarkText)
+    assert v.text is .Some(t) && t.marked == .None && t.selected.start == 18
+    // Saving keeps an unfinished composition's text.
+    run(mut s, .MarkText { text: "!", range: .None, selected: .None })
+    chord(mut s, "s", false)
+    assert s.typing.is_some()
+    act(mut s, .Save)
+    assert s.typing.is_none() && shape_text(s, 0) == "日本語テスト!"
+}
+
+test "pasted text keeps one kind of line break" {
+    let s = open()
+    press_name(mut s, "x")
+    click(mut s, on(100.0, 100.0), 1)
+    let v = chord(mut s, "v", false)
+    assert v.effects == [.PasteText] && v.handled
+    run(mut s, .PastedText("a\r\nb\rc"))
+    assert shape_text(s, 0) == "a\nb\nc"
+}
+
+test "crop drags keep the canvas still and Done ends them" {
+    let s = open()
+    let v = press_name(mut s, "c")
+    assert v.overlay.handles.len() == 8 && v.overlay.crop is .Some(c) && c.rect == box(300.0, 318.0, 400.0, 300.0)
+    draw(mut s, on(0.0, 0.0), on(100.0, 50.0))
+    assert s.editor.doc.crop == .Some(box(100.0, 50.0, 300.0, 250.0))
+    let v = s.view()
+    assert v.image == box(300.0, 318.0, 400.0, 300.0)
+    let .Some(c) = v.overlay.crop else { assert false; return }
+    assert c.rect == box(400.0, 368.0, 300.0, 250.0)
+    assert c.dims[0] == box(300.0, 318.0, 400.0, 50.0) && c.dims[2] == box(300.0, 368.0, 100.0, 250.0)
+    assert c.guides[0].x == 500.0 && c.guides[0].h == 250.0
+    assert v.tray.contains(.CropSize("300 × 250"))
+    // Moving the crop may leave the image, by all but one pixel.
+    draw(mut s, on(250.0, 175.0), on(-900.0, 175.0))
+    assert s.editor.doc.crop == .Some(box(-299.0, 50.0, 300.0, 250.0))
+    chord(mut s, "z", false)
+    let v = press_name(mut s, "enter")
+    assert v.tool == .Select && v.size_label == "300 × 250"
+    assert press_name(mut s, "0").size_label == "400 × 300"
+}
+
+test "an aspect makes the largest centered crop and constrains later drags" {
+    let s = open()
+    press_name(mut s, "c")
+    act(mut s, .Aspect(1))
+    assert s.editor.doc.crop == .Some(box(50.0, 0.0, 300.0, 300.0))
+    act(mut s, .Aspect(3))
+    assert s.editor.doc.crop == .Some(box(0.0, 38.0, 400.0, 225.0))
+    // An unknown preset changes nothing.
+    act(mut s, .Aspect(99))
+    assert s.aspect == 3
+    act(mut s, .Aspect(1))
+    draw(mut s, on(200.0, 0.0), on(200.0, 100.0))
+    let .Some(crop) = s.editor.doc.crop else { assert false; return }
+    assert crop.w == crop.h && crop.bottom() == 300.0
+}
+
+test "escape closes panels, drags, the selection, and then asks" {
+    let s = open()
+    draw(mut s, on(10.0, 10.0), on(100.0, 10.0))
+    act(mut s, .Picker)
+    assert press_name(mut s, "escape").picker == .None
+    run(mut s, .Press { at: on(200.0, 200.0), clicks: 1 })
+    pull(mut s, on(250.0, 250.0))
+    press_name(mut s, "escape")
+    assert s.editor.doc.shapes.len() == 1 && s.drag == .None
+    run(mut s, .Press { at: on(200.0, 200.0), clicks: 1 })
+    run(mut s, .Release(on(200.0, 200.0)))
+    let v = press_name(mut s, "escape")
+    assert v.discard == .Some(.Cancel)
+    // The question covers the stage.
+    assert run(mut s, .Press { at: on(50.0, 50.0), clicks: 1 }).discard.is_some() && s.drag == .None
+    assert press_name(mut s, "tab").discard == .Some(.Discard)
+    assert press_name(mut s, "left").discard == .Some(.Cancel)
+    assert press_name(mut s, "enter").discard == .None
+    press_name(mut s, "escape")
+    let v = run(mut s, .Discard(.Discard))
+    assert v.effects == [.CloseWindow]
+    // Without edits, or without the setting, it just closes.
+    chord(mut s, "z", false)
+    run(mut s, .Discard(.Cancel))
+    chord(mut s, "z", false)
+    assert press_name(mut s, "escape").effects == [.CloseWindow]
+}
+
+test "a save marks exactly what it rendered" {
+    let s = open()
+    draw(mut s, on(10.0, 10.0), on(100.0, 10.0))
+    let v = chord(mut s, "s", false)
+    assert v.effects.contains(.SaveImage { snapshot: 1, format: .Png, ask: false })
+    draw(mut s, on(10.0, 50.0), on(100.0, 50.0))
+    let v = run(mut s, .ImageSaved { snapshot: 1, ask: false, ok: true })
+    assert v.unsaved && v.effects.contains(.CountExport)
+    assert v.notice == .Some(NoticeView { label: "Saved", tick: true })
+    chord(mut s, "z", false)
+    assert !s.view().unsaved
+    // Closing the file dialog isn't a save, and unknown saves are ignored.
+    draw(mut s, on(10.0, 50.0), on(100.0, 50.0))
+    assert chord(mut s, "s", true).effects.contains(.SaveImage { snapshot: 2, format: .Png, ask: true })
+    assert run(mut s, .ImageSaved { snapshot: 2, ask: true, ok: false }).unsaved
+    assert run(mut s, .ImageSaved { snapshot: 2, ask: true, ok: true }).unsaved
+    // A save that finishes under the discard question answers it.
+    act(mut s, .SaveAs)
+    press_name(mut s, "escape")
+    assert press_name(mut s, "escape").discard.is_some()
+    assert run(mut s, .ImageSaved { snapshot: 3, ask: true, ok: true }).discard == .None
+}
+
+test "Copied shows for a moment, for the newest copy only" {
+    let s = open()
+    assert chord(mut s, "c", false).effects.contains(.CopyImage(1))
+    chord(mut s, "c", false)
+    assert !run(mut s, .ImageCopied { request: 1, ok: true }).copied
+    let v = run_at(mut s, 500, .ImageCopied { request: 2, ok: true })
+    assert v.copied && v.notice == .None && v.wake == .Some(1600)
+    let v = run_at(mut s, 2099, .Tick)
+    assert v.copied && v.wake == .Some(1)
+    let v = run_at(mut s, 2100, .Tick)
+    assert !v.copied && v.wake == .None
+    // The clock never runs backwards.
+    assert run_at(mut s, 5, .Tick).wake == .None && s.now == 2100
+}
+
+test "star reminder waits for five exports and ten idle seconds" {
+    // Too few copies and saves: never, however idle.
+    assert star_wait(4, false, 0, 60_000) == .None
+    // Enough: it waits out the rest of the idle time after the last input.
+    assert star_wait(5, false, 0, 3_000) == .Some(7_000)
+    assert star_wait(5, false, 0, 10_000) == .Some(0)
+    assert star_wait(12, false, 0, 90_000) == .Some(0)
+    // Answered once: never again.
+    assert star_wait(50, true, 0, 60_000) == .None
+    assert star_wait(5, false, 9, 3) == .Some(10_000)
+}
+
+test "the star reminder shows once, when nothing is going on" {
+    let saved = defaults()
+    saved.exports = 4
+    let s = Session.new(400, 300, "", saved, 0)
+    run(mut s, .Viewport { width: 1000.0, height: 800.0, scale: 1.0 })
+    assert s.view().wake == .None
+    run_at(mut s, 1_000, .Act(.Copy))
+    let v = run_at(mut s, 2_000, .ImageCopied { request: 1, ok: true })
+    assert v.effects == [.CountExport] && !v.star
+    // Input postpones it, and so does unfinished text.
+    run_at(mut s, 9_000, .Key { key: "x", ctrl: false, shift: false, alt: false, text: .None })
+    let v = run_at(mut s, 11_000, .Tick)
+    assert !v.star && v.wake == .Some(8_000)
+    run_at(mut s, 12_000, .Press { at: on(50.0, 50.0), clicks: 1 })
+    let v = run_at(mut s, 22_000, .Tick)
+    assert !v.star && v.wake == .Some(10_000)
+    run_at(mut s, 22_500, .Key { key: "escape", ctrl: false, shift: false, alt: false, text: .None })
+    let v = run_at(mut s, 32_500, .Tick)
+    assert v.star && v.wake == .None
+    let v = run_at(mut s, 33_000, .Act(.StarGitHub))
+    assert !v.star && v.effects == [.OpenRepository, .AnswerStar]
+    assert run_at(mut s, 99_000, .Tick).star == false
+    // Closing the window while it shows answers it.
+    s.star_showing = true
+    assert run(mut s, .Close).effects == [.AnswerStar, .CloseWindow]
+}
+
+test "preferences survive a round trip and ignore nonsense" {
+    let s = open()
+    assert s.prefs_line() == "tool=3 shape=0 color=ff3b30 highlight=ffcc00 size=4 redact=0 strength=0.5 format=0"
+    let line = "tool=5 shape=2 color=0a84ff highlight=123456 size=7.5 redact=2 strength=0.35 format=1 fill=00ff00 text-bg=000001"
+    let s = Session.new(10, 10, line, defaults(), 0)
+    assert s.prefs_line() == line
+    assert s.tool == .Text && s.shape_tool == .Line && s.fill == .Some(0x00ff00)
+    let line = "tool=99 shape=-1 color=zz highlight size=inf redact=x strength=NaN format=9 other=1 fill="
+    let s = Session.new(10, 10, line, defaults(), 0)
+    assert s.prefs_line() == "tool=3 shape=0 color=ff3b30 highlight=ffcc00 size=4 redact=0 strength=0.5 format=0"
+    let s = Session.new(10, 10, "size=900 strength=-3", defaults(), 0)
+    assert s.size == 24.0 && s.strength == 0.0
+    // An editor never opens cropping, framing or picking a color.
+    for tool in [7u32, 8, 11] {
+        let s = Session.new(10, 10, "tool=$tool", defaults(), 0)
+        assert s.tool == .Arrow
+    }
+}
+
+test "preferences are stored once per change" {
+    let s = open()
+    assert press_name(mut s, "p").effects.contains(.StorePrefs(s.prefs_line()))
+    assert press_name(mut s, "p").effects.is_empty()
+}
+
+test "colors go to the selection or the tool, and to the fill" {
+    let s = open()
+    press_name(mut s, "u")
+    draw(mut s, on(10.0, 10.0), on(110.0, 60.0))
+    act(mut s, .Color(0x0a84ff))
+    assert s.editor.doc.shapes[0].color == model.rgb(0x0a84ff) && s.color == 0x0a84ff
+    let v = act(mut s, .EditFill(true))
+    assert v.tray.contains(.Swatches { current: .None, dark_tick: false, custom: false, clear: .Some("No fill") })
+    act(mut s, .Color(0x34c759))
+    assert s.editor.doc.shapes[0].kind == .Rectangle { rect: box(10.0, 10.0, 100.0, 50.0), fill: .Some(0x34c759) }
+    assert s.current_color() == 0x34c759
+    act(mut s, .Color(0xfefefe))
+    assert s.view().tray.contains(.Swatches { current: .Some(0xfefefe), dark_tick: true, custom: true, clear: .Some("No fill") })
+    act(mut s, .ClearFill)
+    assert s.current_fill() == .None && s.fill == .None
+    // The highlighter keeps its own color.
+    press_name(mut s, "h")
+    act(mut s, .Color(0xffffff))
+    assert s.highlight == 0xffffff && s.color == 0x0a84ff
+}
+
+test "a slider drag previews, then becomes one undo step" {
+    let s = open()
+    draw(mut s, on(10.0, 10.0), on(100.0, 10.0))
+    let bar = box(500.0, 60.0, 230.0, 28.0)
+    let v = run(mut s, .Slide { slider: .Size, at: model.pt(500.0, 70.0), bounds: bar })
+    assert v.preview == .Composite && v.cursor == .ResizeLeftRight && s.editor.doc.shapes[0].size == 1.0
+    let before = v.revision
+    assert pull(mut s, model.pt(501.0, 90.0)).revision == before
+    let v = pull(mut s, model.pt(600.0, 70.0))
+    assert v.revision > before && s.editor.doc.shapes[0].size == 11.0
+    assert v.tray.contains(.Slider { slider: .Size, label: "Size", position: 10.0 / 23.0, value: "11 px" })
+    let v = run(mut s, .Release(model.pt(9000.0, 0.0)))
+    assert v.preview == .None && s.editor.doc.shapes[0].size == 24.0 && s.size == 24.0
+    chord(mut s, "z", false)
+    assert s.editor.doc.shapes[0].size == 4.0 && s.editor.doc.shapes.len() == 1
+}
+
+test "a frame drag keeps the image and repaints only the frame" {
+    let s = open()
+    let v = press_name(mut s, "b")
+    assert v.frame.enabled && v.can_undo && !v.shadow
+    let bar = box(0.0, 60.0, 100.0, 28.0)
+    let v = run(mut s, .Slide { slider: .Padding, at: model.pt(50.0, 70.0), bounds: bar })
+    // The most padding is a quarter of the longest side.
+    assert v.preview == .Frame && v.frame.padding == 50.0 && v.size_label == "500 × 400"
+    assert run(mut s, .Release(model.pt(50.0, 70.0))).preview == .None
+    let v = act(mut s, .Adjust { slider: .Radius, delta: 1 })
+    assert v.preview == .None && v.frame.radius % 2.0 == 0.0
+    // Sliders without a painted size stay at their start.
+    run(mut s, .Slide { slider: .Padding, at: model.pt(50.0, 70.0), bounds: box(0.0, 0.0, 0.0, 0.0) })
+    assert s.editor.doc.frame.padding == 0.0
+}
+
+test "frame backgrounds switch between presets, colors and gradients" {
+    let s = open()
+    press_name(mut s, "b")
+    let v = act(mut s, .Picker)
+    assert v.picker is .Some(p) && p.hex == "#6366F1"
+    let .Some(p) = v.picker else { assert false; return }
+    let .Some(g) = p.gradient else { assert false; return }
+    assert !g.active && g.gradient == .Gradient { from: 0x5c78ee, to: 0xc95ca4, angle: 135 } && g.rotated == .None
+    let v = act(mut s, .Background(g.gradient))
+    let .Some(p) = v.picker else { assert false; return }
+    assert p.hex == "#5C78EE" && p.gradient is .Some(g) && g.rotated == .Some(.Gradient { from: 0x5c78ee, to: 0xc95ca4, angle: 180 })
+    let v = act(mut s, .GradientStop(1))
+    assert v.picker is .Some(p) && p.color == 0xc95ca4
+    act(mut s, .Color(0x000000))
+    assert s.editor.doc.frame.background == .Gradient { from: 0x5c78ee, to: 0, angle: 135 }
+    act(mut s, .Background(.Preset(99)))
+    assert s.editor.doc.frame.background == .Gradient { from: 0x5c78ee, to: 0, angle: 135 }
+    act(mut s, .Background(.None))
+    act(mut s, .Color(0x123456))
+    assert s.editor.doc.frame.background == .Solid(model.rgb(0x123456))
+}
+
+test "the hex field edits, validates and applies" {
+    let s = open()
+    draw(mut s, on(10.0, 10.0), on(100.0, 10.0))
+    act(mut s, .Picker)
+    let v = run(mut s, .PressHex)
+    assert v.effects == [.FocusHex] && v.picker is .Some(p) && p.select_all && p.hex == "#FF3B30"
+    for c in ["1", "2", "3", "x", "4", "5"] {
+        run(mut s, .Key { key: c.clone(), ctrl: false, shift: false, alt: false, text: .Some(c.clone()) })
+    }
+    let v = s.view()
+    assert v.picker is .Some(p) && p.hex == "12345" && p.invalid && p.focused
+    assert s.editor.doc.shapes[0].color == model.rgb(0xff3b30)
+    run(mut s, .Key { key: "6", ctrl: false, shift: false, alt: false, text: .Some("6") })
+    assert s.editor.doc.shapes[0].color == model.rgb(0x123456)
+    press_name(mut s, "backspace")
+    let v = press_name(mut s, "enter")
+    // An unfinished color goes back to the current one.
+    assert v.picker is .Some(p) && p.hex == "#123456" && !p.focused
+    assert v.effects.contains(.FocusEditor)
+    run(mut s, .PressHex)
+    assert chord(mut s, "v", false).effects == [.PasteHex]
+    run(mut s, .PastedHex("#0af"))
+    assert s.editor.doc.shapes[0].color == model.rgb(0x00aaff)
+    let v = chord(mut s, "c", false)
+    assert v.effects == [.CopyText { text: "#00AAFF", done: "Copied #00AAFF", failed: "Could not copy color. Try again." }]
+    let v = press_name(mut s, "escape")
+    assert v.picker == .None && !s.hex_focused
+}
+
+test "dragging in the picker is one undo step" {
+    let s = open()
+    draw(mut s, on(10.0, 10.0), on(100.0, 10.0))
+    act(mut s, .Color(0xff0000))
+    act(mut s, .Picker)
+    let steps = s.editor.index
+    run(mut s, .Slide { slider: .Hue, at: model.pt(100.0, 5.0), bounds: box(0.0, 0.0, 200.0, 12.0) })
+    assert s.editor.doc.shapes[0].color == model.rgb(0x00ffff) && s.editor.index == steps
+    pull(mut s, model.pt(0.0, 5.0))
+    pull(mut s, model.pt(200.0 / 3.0, 5.0))
+    let v = run(mut s, .Release(model.pt(200.0 / 3.0, 5.0)))
+    assert s.editor.doc.shapes[0].color == model.rgb(0x00ff00) && s.editor.index == steps + 1
+    assert v.picker.is_some()
+    run(mut s, .Slide { slider: .Shade, at: model.pt(0.0, 120.0), bounds: box(0.0, 0.0, 200.0, 120.0) })
+    assert s.editor.doc.shapes[0].color == model.rgb(0)
+}
+
+test "the color picker samples, copies and returns to the tool" {
+    let s = open()
+    press_name(mut s, "i")
+    let v = hover(mut s, on(5.0, 7.0))
+    assert v.cursor == .None && v.loupe is .Some(l) && l.hex == "#050007" && l.at == on(23.0, 25.0)
+    assert v.tray.contains(.Color { color: 0x050007, hex: "#050007", rgb: "rgb(5, 0, 7)" })
+    assert hover(mut s, on(-5.0, 7.0)).loupe == .None && s.view().cursor == .Crosshair
+    run(mut s, .Press { at: on(5.0, 7.0), clicks: 1 })
+    pull(mut s, on(6.0, 7.0))
+    let v = run(mut s, .Release(on(6.0, 7.0)))
+    assert v.effects[0] == .CopyText { text: "#060007", done: "Copied #060007", failed: "Could not copy color. Try again." }
+    assert s.color == 0x060007 && s.picked_color == .Some(0x060007) && s.tool == .ColorPicker
+    // Sampling for the custom color picker returns to the tool it came from.
+    press_name(mut s, "a")
+    act(mut s, .SampleColor)
+    assert s.view().tool == .ColorPicker
+    assert press_name(mut s, "p").tool == .ColorPicker
+    click(mut s, on(1.0, 2.0), 1)
+    assert s.tool == .Arrow && s.color == 0x010002
+    act(mut s, .SampleColor)
+    assert press_name(mut s, "escape").tool == .Arrow
+}
+
+test "text recognition runs once and offers the other engine" {
+    let s = open()
+    // Without PaddleOCR there is nothing to ask.
+    let v = chord(mut s, "c", true)
+    assert v.effects.contains(.ReadText { request: 1, engine: .System, download: false })
+    assert v.notice == .Some(NoticeView { label: "Reading text…", tick: false })
+    assert act(mut s, .CopyText).effects.is_empty()
+    let v = run(mut s, .TextRead { request: 1, engine: .System, text: .Some(""), error: .None })
+    assert v.notice is .Some(n) && n.label == "No text found"
+    act(mut s, .CopyText)
+    let v = run(mut s, .TextRead { request: 2, engine: .System, text: .None, error: .Some("no tesseract") })
+    assert v.notice is .Some(n) && n.label == "No text recognition" && v.ocr == .None
+
+    let settings = defaults()
+    settings.paddle = .Some(false)
+    run(mut s, .Settings(settings))
+    let v = act(mut s, .CopyText)
+    assert v.ocr is .Some(o) && o.choice == .System && !o.installed
+    press_name(mut s, "down")
+    let v = press_name(mut s, "enter")
+    assert v.ocr == .None && v.effects.contains(.SetOcrEngine(.Paddle))
+    assert v.effects.contains(.ReadText { request: 3, engine: .Paddle, download: true })
+    let v = run(mut s, .TextRead { request: 3, engine: .Paddle, text: .None, error: .Some("offline") })
+    assert v.ocr is .Some(o) && o.choice == .System && o.error == .Some("offline")
+    run(mut s, .DismissOcr)
+    // A newer copy wins over text that arrives late.
+    act(mut s, .CopyText)
+    act(mut s, .Copy)
+    let v = run(mut s, .TextRead { request: 4, engine: .Paddle, text: .Some("late"), error: .None })
+    assert v.effects.is_empty() && v.notice == .None && s.settings.paddle == .Some(true)
+}
+
+test "ocr panel aligns under its button and clamps to the viewport" {
+    assert ocr_panel_left(1600.0, 502.0, 330.0) == 1098.0
+    assert ocr_panel_left(1000.0, 502.0, 330.0) == 498.0
+    assert ocr_panel_left(600.0, 200.0, 330.0) == 262.0
+    assert ocr_panel_left(360.0, 358.0, 330.0) == 8.0
+}
+
+test "pasted pictures land in view, dropped ones at the pointer" {
+    let s = open()
+    assert chord(mut s, "v", false).effects == [.PasteImage]
+    let pixels: Vec<u8> = Vec.filled(20 * 10 * 4, 255)
+    assert s.add_layer(0, 20, 10, pixels, .None)
+    assert s.editor.doc.shapes[0].kind == .Image { rect: box(190.0, 145.0, 20.0, 10.0), layer: 1 }
+    assert s.tool == .Select && s.view().selected == .Some(0)
+    assert s.add_layer(0, 20, 10, pixels, .Some(on(50.0, 50.0)))
+    assert s.editor.doc.shapes[1].kind == .Image { rect: box(40.0, 45.0, 20.0, 10.0), layer: 2 }
+    assert !s.add_layer(0, 20, 11, pixels, .None)
+    assert s.editor.doc.shapes.len() == 2
+}
+
+test "redaction settings follow the selection" {
+    let s = open()
+    press_name(mut s, "r")
+    draw(mut s, on(10.0, 10.0), on(110.0, 60.0))
+    act(mut s, .Style(.Blur))
+    act(mut s, .Outside(true))
+    act(mut s, .Adjust { slider: .Strength, delta: 3 })
+    let r = box(10.0, 10.0, 100.0, 50.0)
+    assert s.editor.doc.shapes[0].kind == .Redact { rect: r, style: .Blur, strength: 0.65, outside: true }
+    let v = s.view()
+    assert v.tray == [
+        .Label("Selection"), .Redact { style: .Blur, outside: true }, .Divider
+        .Slider { slider: .Strength, label: "Strength", position: 0.65, value: "65%" }, .Divider, .Arrange
+    ]
+    assert !act(mut s, .Style(.Black)).tray.contains(.Slider { slider: .Strength, label: "Strength", position: 0.65, value: "65%" })
+    // Settings of other shapes don't change kinds.
+    act(mut s, .ClearFill)
+    assert s.editor.doc.shapes[0].kind == .Redact { rect: r, style: .Black, strength: 0.65, outside: true }
+}
+
+test "the export menu picks formats and quality" {
+    let s = open()
+    assert act(mut s, .FormatMenu).format_menu
+    let v = act(mut s, .Quality(5))
+    assert v.quality == 95 && v.format_menu && v.effects.contains(.SetQuality(95))
+    assert act(mut s, .Quality(9223372036854775807)).quality == 100
+    assert act(mut s, .Quality(-9223372036854775807)).quality == 10
+    let v = act(mut s, .SetFormat(.Webp))
+    assert !v.format_menu && v.format_label == "WebP"
+    assert act(mut s, .Save).effects.contains(.SaveImage { snapshot: 1, format: .Webp, ask: false })
+}
+
+test "shortcuts are not typed, and unknown keys pass" {
+    let s = open()
+    assert press_name(mut s, "?").shortcuts
+    assert run(mut s, .Press { at: on(50.0, 50.0), clicks: 1 }).shortcuts && s.drag == .None
+    assert !press_name(mut s, "escape").shortcuts
+    for key in ["", "q", "é", "enter", "f5"] { assert !press_name(mut s, key).handled }
+    assert !run(mut s, .Key { key: "a", ctrl: false, shift: false, alt: true, text: .None }).handled
+    assert press_name(mut s, "tab").effects == [.FocusNext]
+    let v = run(mut s, .Key { key: "r", ctrl: false, shift: true, alt: false, text: .None })
+    assert v.size_label == "300 × 400"
+}
+
+test "the header never draws" {
+    let s = open()
+    run(mut s, .Press { at: model.pt(500.0, 52.0), clicks: 1 })
+    assert s.drag == .None
+    assert hover(mut s, model.pt(500.0, 20.0)).cursor == .Arrow
+}
+
+test "extreme positions and stale answers are harmless" {
+    let s = open()
+    draw(mut s, model.pt(-1e30, 1e30), model.pt(1e30, 1e30))
+    press_name(mut s, "c")
+    draw(mut s, on(0.0, 0.0), model.pt(1e30, 1e30))
+    draw(mut s, on(0.0, 0.0), model.pt(-1e30, -1e30))
+    act(mut s, .Zoom(1))
+    for _ in 0..3 { run(mut s, .Wheel { dx: 3e38, dy: -3e38, ctrl: false }) }
+    press_name(mut s, "x")
+    click(mut s, model.pt(400.0, 400.0), 1)
+    run(mut s, .Answer { sizes: [], caret: .Some(77), color: .Some(5) })
+    run(mut s, .InsertText { text: "a", range: .Some(Span { start: 9, end: 2 }) })
+    run_at(mut s, 18446744073709551615, .Confirm("late"))
+    run_at(mut s, 18446744073709551615, .Tick)
+    act(mut s, .Adjust { slider: .Size, delta: -9223372036854775807 })
+    assert s.size == 1.0
+}
+
+test "the catalog lists every shortcut" {
+    let c = Catalog.new()
+    assert c.tools.len() == 12 && c.formats.len() == 3 && c.colors[0] == 0xff3b30
+    assert [g.rows.len() for g in c.shortcuts] == [12, 11, 3]
+}

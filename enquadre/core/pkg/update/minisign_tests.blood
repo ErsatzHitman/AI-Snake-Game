@@ -1,0 +1,70 @@
+namespace update
+
+priv const KEY: str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+priv const LEGACY: str = "untrusted comment: signature from minisign secret key\nRWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=\ntrusted comment: timestamp:1555779966\tfile:test\nQtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA=="
+priv const PREHASHED: str = "untrusted comment: signature from minisign secret key\nRUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\ntrusted comment: timestamp:1556193335\tfile:test\ny/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg=="
+
+priv fn check(sig: str, data: str, allow_legacy: bool) -> Option<SignatureError> {
+    let k = PublicKey.from_base64(KEY) catch { e => return .Some(e) }
+    let s = Signature.decode(sig) catch { e => return .Some(e) }
+    k.verify(std.bytes.of_str(data), s, allow_legacy) catch { e => return .Some(e) }
+    .None
+}
+
+test "verifies legacy signatures only when allowed" {
+    let s = Signature.decode(LEGACY)?
+    assert s.untrusted_comment == "untrusted comment: signature from minisign secret key"
+    assert s.trusted_comment == "timestamp:1555779966\tfile:test"
+    assert !s.prehashed
+    assert check(LEGACY, "test", true) is .None
+    assert check(LEGACY, "Test", true) == .Some(.Mismatch)
+    assert check(LEGACY, "test", false) == .Some(.Legacy)
+}
+
+test "verifies prehashed signatures" {
+    assert Signature.decode(PREHASHED)?.prehashed
+    assert check(PREHASHED, "test", false) is .None
+    assert check(PREHASHED, "test", true) is .None
+    assert check(PREHASHED, "Test", false) == .Some(.Mismatch)
+    assert check(std.text.replace(PREHASHED, "\n", "\r\n"), "test", false) is .None
+}
+
+test "a public key file is a comment and the key" {
+    let k = PublicKey.decode("untrusted comment: minisign public key E7620F1842B4E81F\n$KEY")?
+    assert k == PublicKey.from_base64(KEY)?
+    for bad in ["", "comment only", "comment\n", "comment\nRWQ=", "$KEY\n"] {
+        assert (try PublicKey.decode(bad)) is .Err(_)
+    }
+}
+
+test "a changed trusted comment or signature is refused" {
+    assert check(std.text.replace(PREHASHED, "file:test", "file:text"), "test", false) == .Some(.Mismatch)
+    // One byte of the key id, then one of the signature, then one of the comment's signature.
+    assert check(std.text.replace(PREHASHED, "RUQf6LRC", "RUQf6LRD"), "test", false) == .Some(.KeyId)
+    assert check(std.text.replace(PREHASHED, "559r3g7V", "559r3g7W"), "test", false) == .Some(.Mismatch)
+    assert check(std.text.replace(PREHASHED, "y/rUw2y8", "y/rUw2y9"), "test", false) == .Some(.Mismatch)
+}
+
+test "malformed keys and signatures are refused" {
+    assert (try PublicKey.from_base64("")) == .Err(.Encoding)
+    assert (try PublicKey.from_base64("RWQ=")) == .Err(.Encoding)
+    // Whitespace, a character outside the alphabet, then an unknown algorithm.
+    assert (try PublicKey.from_base64(" $KEY")) == .Err(.Encoding)
+    assert (try PublicKey.from_base64(std.text.replace(KEY, "RWQf", "RW_f"))) == .Err(.Encoding)
+    assert (try PublicKey.from_base64(std.text.replace(KEY, "RWQf", "RXQf"))) == .Err(.Algorithm)
+
+    let lines = std.text.split(PREHASHED, "\n")
+    for n in 0..4 {
+        let short = ""
+        for i in 0..n { short = "$short${lines[i]}\n" }
+        assert (try Signature.decode(short)) == .Err(.Encoding)
+    }
+    for bad in [
+        std.text.replace(PREHASHED, "\ntrusted comment: ", "\ntrusted comment:"),
+        std.text.replace(PREHASHED, "KLzZwo=", "KLzZwo"),
+        std.text.replace(PREHASHED, "KLzZwo=", "KLzZwp="),
+        std.text.replace(PREHASHED, "\ny/rU", "\n y/rU"),
+        std.text.replace(PREHASHED, "bHwhEBg==", "bHwhEBg="),
+    ] { assert (try Signature.decode(bad)) == .Err(.Encoding) }
+    assert (try Signature.decode(std.text.replace(PREHASHED, "RUQf", "RVQf"))) == .Err(.Algorithm)
+}

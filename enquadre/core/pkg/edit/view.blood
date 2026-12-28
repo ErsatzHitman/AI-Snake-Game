@@ -1,0 +1,561 @@
+/// What the window shows: computed from a [[Session]] after each command.
+namespace edit
+
+/// Pixels around the pointer in the color picker's magnifier, and its layout.
+const LOUPE_CELL: f32 = 10.0
+const LOUPE_GAP: f32 = 18.0
+const LOUPE_PILL: f32 = 26.0
+
+pub const OCR_PANEL_WIDTH: f32 = 330.0
+const OCR_PANEL_MARGIN: f32 = 8.0
+
+/// Space between a selected shape and its outline.
+const OUTLINE: f32 = 3.0
+
+/// Everything the window shows, in its logical pixels.
+@derive(Eq, Show, std.Json)
+pub struct View {
+    /// What to do now, in order.
+    pub effects: Vec<Effect>
+    /// What must be answered first: see [[Asks]].
+    pub asks: Asks
+    /// Milliseconds until the host should send [[Command.Tick]].
+    pub wake: Option<u64>
+    /// Whether the last key did something, so the platform must not type it.
+    pub handled: bool
+
+    /// The composed image is stale when this grew. `preview` says how to compose it quickly.
+    pub revision: u64
+    pub preview: PreviewMode
+    /// Size of the composed image in pixels.
+    pub width: u32
+    pub height: u32
+    /// Where to draw it, and logical pixels per output pixel.
+    pub image: model.Rect
+    pub scale: f32
+    /// The document's frame, for [[PreviewMode.Frame]].
+    pub frame: model.Frame
+    /// Whether the image casts a shadow on the stage.
+    pub shadow: bool
+    pub cursor: Cursor
+    pub overlay: Overlay
+    /// The text being typed.
+    pub text: Option<TextView>
+    /// The color under the pointer, while the color picker shows its magnifier.
+    pub loupe: Option<LoupeView>
+
+    pub tool: Tool
+    pub shape_tool: ShapeTool
+    pub selected: Option<u64>
+    pub can_undo: bool
+    pub can_redo: bool
+    pub unsaved: bool
+    /// `"1280 × 720"`, beside the file name.
+    pub size_label: str
+    pub zoom_label: str
+    /// Whether the image is fitted to the stage.
+    pub fitted: bool
+    pub tray: Vec<TrayItem>
+    pub picker: Option<PickerView>
+    pub format: Format
+    pub format_label: str
+    pub format_menu: bool
+    pub quality: u8
+    /// Whether the Copy button says Copied.
+    pub copied: bool
+    pub notice: Option<NoticeView>
+    pub shortcuts: bool
+    pub discard: Option<DiscardChoice>
+    pub ocr: Option<OcrView>
+    pub star: bool
+}
+
+/// Boxes over the image. Handles are the centers of [[HANDLE]]-sized squares.
+@derive(Eq, Show, std.Json)
+pub struct Overlay {
+    pub crop: Option<CropView>
+    /// Around the selected shape.
+    pub outline: Option<model.Rect>
+    pub handles: Vec<model.Pt>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CropView {
+    pub rect: model.Rect
+    /// Darkened parts of the image.
+    pub dims: Vec<model.Rect>
+    /// One pixel wide lines at the crop's thirds.
+    pub guides: Vec<model.Rect>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TextView {
+    pub text: str
+    pub font_size: f32
+    pub color: u32
+    /// The text's top-left corner. A point `p` of the measured text is at `origin + p * scale`.
+    pub origin: model.Pt
+    pub scale: f32
+    /// Byte ranges, and the same in UTF-16 for the platform.
+    pub selected: Span
+    pub marked: Option<Span>
+    pub selected_utf16: Span
+    pub marked_utf16: Option<Span>
+    /// The conversion clause to underline more strongly.
+    pub clause: Option<Span>
+    /// Whether the platform's text input is on.
+    pub input: bool
+}
+
+/// The caret and composition underlines: see [[Session.text_marks]].
+@derive(Eq, Show, std.Json)
+pub struct TextMarks {
+    pub marked: Vec<model.Rect>
+    pub clause: Vec<model.Rect>
+    pub caret: model.Rect
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LoupeView {
+    pub sample: Sample
+    pub hex: str
+    /// Black or white, for the marked cell and the pointer icon.
+    pub marker: u32
+    /// The panel's top-left corner.
+    pub at: model.Pt
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NoticeView {
+    pub label: str
+    pub tick: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OcrView {
+    pub choice: OcrEngine
+    pub error: Option<str>
+    pub installed: bool
+    /// The panel's left edge.
+    pub left: f32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PickerView {
+    pub hsv: Hsv
+    pub color: u32
+    /// The color of the hue alone.
+    pub hue: u32
+    pub hex: str
+    pub focused: bool
+    pub select_all: bool
+    pub invalid: bool
+    /// Frame backgrounds only.
+    pub gradient: Option<GradientView>
+}
+
+/// The picker's switch between a solid background and a gradient.
+@derive(Eq, Show, std.Json)
+pub struct GradientView {
+    pub active: bool
+    /// What the Solid and Gradient buttons set.
+    pub solid: model.Background
+    pub gradient: model.Background
+    /// The stop the picker changes.
+    pub stop: u64
+    /// What the rotate button sets.
+    pub rotated: Option<model.Background>
+}
+
+/// The tray's items, left to right.
+@derive(Eq, Show, std.Json)
+pub enum TrayItem {
+    /// Buttons of [[SHAPES]].
+    Shapes
+    Label { text: str }
+    Hint { text: str }
+    Divider
+    /// Two buttons: what the swatches change.
+    Ink { ink: str, fill: str, editing_fill: bool }
+    /// The palette and the custom color, with a tick on the `current` one. `clear` is the tip of the
+    /// clear button, if it shows.
+    Swatches { current: Option<u32>, dark_tick: bool, custom: bool, clear: Option<str> }
+    Slider { slider: Slider, label: str, position: f32, value: str }
+    Redact { style: model.RedactStyle, outside: bool }
+    /// Forward, backward, duplicate and delete buttons.
+    Arrange
+    Aspects { index: u64 }
+    CropSize { text: str }
+    CropDone
+    FrameOn { on: bool }
+    Backgrounds { background: model.Background }
+    Shadow { on: bool }
+    Color { color: u32, hex: str, rgb: str }
+    CopyHex { color: u32 }
+}
+
+pub fn Session.view(s: Session) -> View {
+    let place = s.placement()
+    let (width, height) = s.editor.output_size(cropping(s))
+    let cursor = s.cursor()
+    let typed = typed(s)
+    let copied = if s.notice is .Some(n) { n.label == "Copied" } else { false }
+    View {
+        effects: s.effects.clone()
+        asks: asks(s)
+        wake: wake(s)
+        handled: s.handled
+        revision: s.revision
+        preview: s.preview
+        width
+        height
+        image: place.rect
+        scale: s.view_scale()
+        frame: s.editor.doc.frame
+        shadow: !s.editor.doc.frame.enabled || cropping(s)
+        cursor
+        overlay: overlay(s, place.rect)
+        text: text_view(s)
+        loupe: if cursor is .None { loupe_view(s) } else { .None }
+        tool: s.tool
+        shape_tool: s.shape_tool
+        selected: s.selection()
+        can_undo: s.editor.can_undo() || typed
+        can_redo: s.editor.can_redo() && !typed
+        unsaved: s.editor.has_unsaved_edits()
+        size_label: "$width × $height"
+        zoom_label: "${plain((place.zoom * s.scale * 100.0).round())}%"
+        fitted: s.zoom.is_none()
+        tray: tray(s)
+        picker: picker_view(s)
+        format: s.format
+        format_label: format_name(s.format)
+        format_menu: s.format_menu
+        quality: s.settings.quality
+        copied
+        notice: notice_view(s)
+        shortcuts: s.shortcuts
+        discard: s.discard
+        ocr: ocr_view(s)
+        star: s.star_showing
+    }
+}
+
+priv fn asks(s: Session) -> Asks {
+    let texts: Vec<TextRun> = []
+    for shape in s.editor.doc.shapes {
+        let font_size = shape.font_size()
+        if shape.kind is .Text { text, .. } && s.find_size(text, font_size).is_none() {
+            texts.push(TextRun { text: text.clone(), font_size })
+        }
+    }
+    let pixel: Option<PixelAsk> = if s.pixel_wait is .Some(wait) { .Some(wait.pixel) } else { .None }
+    Asks { texts, caret: s.caret_wait.clone(), pixel }
+}
+
+priv fn wake(s: Session) -> Option<u64> {
+    let at = s.star_at
+    if s.notice is .Some(n) { at = .Some(std.num.min(n.until, at ?? std.u64.MAX)) }
+    let .Some(at) = at else { return .None }
+    .Some(at.saturating_sub(s.now))
+}
+
+priv fn notice_view(s: Session) -> Option<NoticeView> {
+    if s.ocr_status is .Some(label) { return .Some(NoticeView { label: label.clone(), tick: false }) }
+    // The Copy button itself says Copied.
+    let .Some(n) = s.notice else { return .None }
+    if n.label == "Copied" { return .None }
+    .Some(NoticeView { label: n.label.clone(), tick: n.label.starts_with("Copied") || n.label == "Saved" })
+}
+
+/// Horizontal position of the OCR popup, aligned with the OCR button's left edge and clamped
+/// inside the viewport so it never clips on narrow windows.
+pub fn ocr_panel_left(viewport_width: f32, right_inset: f32, panel_width: f32) -> f32 {
+    let max_left = (viewport_width - panel_width - OCR_PANEL_MARGIN).max(OCR_PANEL_MARGIN)
+    (viewport_width - right_inset).clamp(OCR_PANEL_MARGIN, max_left)
+}
+
+priv fn ocr_view(s: Session) -> Option<OcrView> {
+    let .Some(prompt) = s.ocr_prompt else { return .None }
+    .Some(OcrView {
+        choice: prompt.choice
+        error: prompt.error.clone()
+        installed: s.settings.paddle ?? false
+        left: ocr_panel_left(s.viewport.w, s.ocr_button ?? 502.0, OCR_PANEL_WIDTH)
+    })
+}
+
+// ---- overlays --------------------------------------------------------------------------------
+
+priv fn overlay(s: Session, image: model.Rect) -> Overlay {
+    if s.tool is .ColorPicker { return Overlay { crop: .None, outline: .None, handles: [] } }
+    if cropping(s) {
+        let crop = rect_view(s, s.crop_rect())
+        let middle = crop.center()
+        let right = crop.right()
+        let bottom = crop.bottom()
+        return Overlay {
+            crop: .Some(crop_view(crop, image.union(crop)))
+            outline: .None
+            handles: [
+                crop.origin(), model.pt(right, crop.y), model.pt(right, bottom), model.pt(crop.x, bottom)
+                model.pt(middle.x, crop.y), model.pt(middle.x, bottom), model.pt(crop.x, middle.y), model.pt(right, middle.y)
+            ]
+        }
+    }
+    let .Some(index) = s.selection() else { return Overlay { crop: .None, outline: .None, handles: [] } }
+    let shape = s.editor.oriented(index)
+    let b = rect_view(s, shape.bounds({ text, font_size => s.measure(text, font_size) }))
+    let handles: Vec<model.Pt> = if s.typing_index() == .Some(index) { [] } else { [s.to_view(p) for p in shape.handles()] }
+    Overlay { crop: .None, outline: .Some(b.grow(OUTLINE)), handles }
+}
+
+/// Dims `whole` around the crop, and guides it with thirds.
+priv fn crop_view(crop: model.Rect, whole: model.Rect) -> CropView {
+    let right = crop.right()
+    let bottom = crop.bottom()
+    let guides: Vec<model.Rect> = []
+    for third in [1.0f32 / 3.0, 2.0 / 3.0] {
+        guides.push(model.Rect { x: crop.x + crop.w * third, y: crop.y, w: 1.0, h: crop.h })
+        guides.push(model.Rect { x: crop.x, y: crop.y + crop.h * third, w: crop.w, h: 1.0 })
+    }
+    CropView {
+        rect: crop
+        dims: [
+            model.Rect.spanning(whole.origin(), model.pt(whole.right(), crop.y))
+            model.Rect.spanning(model.pt(whole.x, bottom), model.pt(whole.right(), whole.bottom()))
+            model.Rect.spanning(model.pt(whole.x, crop.y), model.pt(crop.x, bottom))
+            model.Rect.spanning(model.pt(right, crop.y), model.pt(whole.right(), bottom))
+        ]
+        guides
+    }
+}
+
+priv fn text_view(s: Session) -> Option<TextView> {
+    let .Some(edit) = s.typing else { return .None }
+    let .Some(text) = text_at(s, edit.index) else { return .None }
+    let shape = s.editor.oriented(edit.index)
+    let at = if shape.kind is .Text { at, .. } { at } else { model.pt(0.0, 0.0) }
+    let marked: Option<Span> = if edit.marked is .Some(m) { .Some(range_to_utf16(text, m)) } else { .None }
+    .Some(TextView {
+        font_size: shape.font_size()
+        color: shape.color.hex()
+        origin: s.to_view(at)
+        scale: s.view_scale()
+        selected: edit.selected
+        marked: edit.marked
+        selected_utf16: range_to_utf16(text, edit.selected)
+        marked_utf16: marked
+        clause: active_clause(edit)
+        input: s.takes_text()
+        text
+    })
+}
+
+/// The composition's active conversion clause, when the platform selects a part of it.
+priv fn active_clause(e: TextEdit) -> Option<Span> {
+    let .Some(m) = e.marked else { return .None }
+    let start = std.num.max(e.selected.start, m.start)
+    let end = std.num.min(e.selected.end, m.end)
+    if start < end { .Some(Span { start, end }) } else { .None }
+}
+
+/// Places the caret and the composition's underlines over the text being typed. `marked` and
+/// `clause` are the boxes of those ranges in the measured text, and `caret` the caret's top.
+pub fn Session.text_marks(s: Session, marked: Vec<model.Rect>, clause: Vec<model.Rect>, caret: model.Pt) -> Option<TextMarks> {
+    let .Some(t) = text_view(s) else { return .None }
+    let top = near(model.pt(t.origin.x + caret.x * t.scale, t.origin.y + caret.y * t.scale))
+    let thick = t.scale.max(0.5)
+    .Some(TextMarks {
+        marked: [underline(t, r, (2.0 * thick).min(3.0), 1.5) for r in marked]
+        clause: [underline(t, r, (2.5 * thick).min(3.5), 2.5) for r in clause]
+        caret: model.Rect { x: top.x + 1.0, y: top.y, w: 2.0, h: t.font_size * LINE_HEIGHT * t.scale }
+    })
+}
+
+/// Line height over font size, as the `render` package lays text out.
+const LINE_HEIGHT: f32 = 1.25
+
+priv fn underline(t: TextView, r: model.Rect, up: f32, height: f32) -> model.Rect {
+    let start = near(model.pt(t.origin.x + r.x * t.scale, t.origin.y + r.bottom() * t.scale - up))
+    model.Rect {
+        x: start.x
+        y: start.y
+        w: near_side(r.w * t.scale).max(1.0)
+        h: height
+    }
+}
+
+/// The magnifier's place: beside the pointer, on the side with room.
+priv fn loupe_view(s: Session) -> Option<LoupeView> {
+    let .Some(sample) = s.hover_sample else { return .None }
+    let side = LOUPE_SPAN.to_f32() * LOUPE_CELL
+    let height = side + 4.0 + LOUPE_PILL
+    let p = sample.at
+    let x: f32 = if p.x + LOUPE_GAP + side + 8.0 <= s.viewport.w { p.x + LOUPE_GAP } else { (p.x - LOUPE_GAP - side).max(8.0) }
+    let y: f32 = if p.y + LOUPE_GAP + height + 8.0 <= s.viewport.h { p.y + LOUPE_GAP } else { (p.y - LOUPE_GAP - height).max(HEADER + 8.0) }
+    .Some(LoupeView { sample, hex: format_hex(sample.color), marker: marker_on(sample.color), at: model.pt(x, y) })
+}
+
+// ---- panels ----------------------------------------------------------------------------------
+
+priv fn picker_view(s: Session) -> Option<PickerView> {
+    let .Some(hsv) = s.picker else { return .None }
+    let color = hsv_to_rgb(hsv)
+    .Some(PickerView {
+        hsv
+        color
+        hue: hsv_to_rgb(Hsv { h: hsv.h, s: 1.0, v: 1.0 })
+        hex: if s.hex_focused { s.hex_input.clone() } else { format_hex(color) }
+        focused: s.hex_focused
+        select_all: s.hex_select_all
+        invalid: s.hex_focused && !s.hex_input.is_empty() && parse_hex(s.hex_input).is_none()
+        gradient: if s.tool is .Frame { .Some(gradient_view(s, color)) } else { .None }
+    })
+}
+
+priv fn gradient_view(s: Session, color: u32) -> GradientView {
+    let background = s.editor.doc.frame.background
+    let solid: model.Background = .Solid(model.rgb(color))
+    if background is .Gradient { from, to, angle } {
+        let turned = (angle.to_u32() + 45) % 360
+        let rotated: model.Background = .Gradient { from, to, angle: turned.to_u16() }
+        return GradientView { active: true, solid, gradient: background, stop: s.gradient_stop, rotated: .Some(rotated) }
+    }
+    let (from, to): (u32, u32) = if background is .Preset(index) && index < PRESET_COLORS.len() {
+        PRESET_COLORS[index]
+    } else {
+        (color, if color == 0xf472b6 { 0x6366f1 } else { 0xf472b6 })
+    }
+    GradientView { active: false, solid, gradient: .Gradient { from, to, angle: 135 }, stop: s.gradient_stop, rotated: .None }
+}
+
+priv fn format_name(format: Format) -> str {
+    for f in FORMATS {
+        if f.format == format { return f.label.clone() }
+    }
+    ""
+}
+
+priv fn tool_label(tool: Tool) -> str {
+    // Short names, like edit.here's tray labels.
+    if tool is .Frame { return "Frame" }
+    if tool is .Select { return "Select" }
+    for t in TOOLS {
+        if t.tool == tool { return t.label.clone() }
+    }
+    ""
+}
+
+priv fn slider_item(s: Session, slider: Slider, label: str) -> TrayItem {
+    let (position, value) = s.slider_value(slider)
+    .Slider { slider, label: label.clone(), position: position.clamp(0.0, 1.0), value }
+}
+
+/// The settings of the selected shape, or of the tool when nothing is selected.
+pub fn Session.tray(s: Session) -> Vec<TrayItem> {
+    let items: Vec<TrayItem> = []
+    let selected: Option<view model.Shape> = if s.tool is .Crop | .ColorPicker { .None } else { s.selected_shape() }
+    let styling_text = s.styling_text()
+    if s.tool is .Shapes {
+        items.push(.Shapes)
+    } else if !styling_text {
+        items.push(.Label(if selected.is_some() { "Selection" } else { tool_label(s.tool) }))
+    }
+    // What the selection, or else the tool, can change.
+    let colored = s.tool is .Pen | .Arrow | .Shapes | .Text | .Highlight | .Step
+    let closed = s.tool is .Shapes && !(s.shape_tool is .Line)
+    let highlight = s.tool is .Highlight
+    let redact: Option<(model.RedactStyle, bool)> = if s.tool is .Redact { .Some((s.redact, s.outside)) } else { .None }
+    if selected is .Some(shape) {
+        colored = takes_color(shape.kind)
+        closed = shape.kind is .Rectangle { .. } | .Circle { .. }
+        highlight = shape.kind is .Highlight(_)
+        redact = if shape.kind is .Redact { style, outside, .. } { .Some((style, outside)) } else { .None }
+    }
+    if colored {
+        if closed || styling_text {
+            let (ink, fill): (str, str) = if closed { ("Stroke", "Fill") } else { ("Text", "Background") }
+            items.push(.Ink { ink, fill, editing_fill: s.editing_fill })
+        } else {
+            items.push(.Hint("Color"))
+        }
+        items.push(swatches(s))
+        if !highlight {
+            items.push(.Divider)
+            items.push(slider_item(s, .Size, "Size"))
+        }
+    }
+    if redact is .Some((style, outside)) {
+        items.push(.Redact { style, outside })
+        if !(style is .Black) {
+            items.push(.Divider)
+            items.push(slider_item(s, .Strength, "Strength"))
+        }
+    }
+    if selected.is_some() {
+        items.push(.Divider)
+        items.push(.Arrange)
+    } else {
+        tool_items(s, mut items)
+    }
+    items
+}
+
+priv fn swatches(s: Session) -> TrayItem {
+    let current = s.current_color()
+    let none = s.editing_fill && s.current_fill().is_none()
+    let clear: Option<str> = if !s.editing_fill { .None } else { .Some(if s.styling_text() { "No background" } else { "No fill" }) }
+    let custom = !none && position_of(COLORS.len(), { i => COLORS[i] == current }).is_none()
+    .Swatches { current: if none { .None } else { .Some(current) }, dark_tick: is_light(current), custom, clear }
+}
+
+/// The rest of the tray when nothing is selected.
+priv fn tool_items(s: Session, mut items: Vec<TrayItem>) {
+    let frame = s.editor.doc.frame
+    match s.tool {
+        .Crop => {
+            let crop = s.crop_rect()
+            items.push(.Aspects(s.aspect))
+            items.push(.Divider)
+            items.push(.CropSize("${plain(crop.w)} × ${plain(crop.h)}"))
+            items.push(.CropDone)
+        }
+        .Frame => {
+            items.push(.FrameOn(frame.enabled))
+            items.push(.Backgrounds(frame.background))
+            items.push(.Divider)
+            items.push(slider_item(s, .Padding, "Padding"))
+            items.push(slider_item(s, .Radius, "Radius"))
+            items.push(.Shadow(frame.shadow))
+        }
+        .Select => items.push(.Hint("Click a drawing to select it, then drag to move it"))
+        .Highlight => {
+            items.push(.Divider)
+            items.push(.Hint("Drag across the image"))
+        }
+        .Text => {
+            items.push(.Divider)
+            items.push(.Hint("Click to type"))
+        }
+        .Spotlight => items.push(.Hint("Drag around the area to keep bright"))
+        .Step => {
+            items.push(.Divider)
+            items.push(.Hint("Click to place the next number"))
+        }
+        .ColorPicker => {
+            let shown = if s.hover_sample is .Some(sample) { sample.color } else { s.picked_color ?? s.color }
+            let c = model.rgb(shown)
+            items.push(.Color { color: shown, hex: format_hex(shown), rgb: "rgb(${c.r}, ${c.g}, ${c.b})" })
+            items.push(.Divider)
+            if s.sampling_return.is_some() {
+                items.push(.Hint("Click a pixel to pick its color"))
+            } else {
+                items.push(.CopyHex(shown))
+                items.push(.Divider)
+                items.push(.Hint("Click the image to pick and copy"))
+            }
+        }
+        .Pen | .Arrow | .Shapes | .Redact => {}
+    }
+}

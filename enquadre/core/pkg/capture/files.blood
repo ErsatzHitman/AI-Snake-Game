@@ -1,0 +1,24 @@
+/// Names for saved captures. The app looks on the disk; a dangling symlink counts as taken. It still
+/// creates the file only if it is new, because another save can take the name in between; then it
+/// asks for the next one.
+namespace capture
+
+/// What the editor calls an image that has no file name.
+pub const CAPTURE_NAME: str = "Capture"
+pub const CLIPBOARD_NAME: str = "Clipboard image"
+
+/// The name to try `n`th, from 1: "stem.ext", "stem (2).ext", "stem (3).ext"...
+pub fn numbered_name(stem: str, ext: str, n: u64) -> str {
+    if n <= 1 { "$stem.$ext" } else { "$stem ($n).$ext" }
+}
+
+/// The first numbered name that isn't taken.
+pub fn free_name(stem: str, ext: str, taken: str -> bool) -> str {
+    let n: u64 = 1
+    let name = numbered_name(stem, ext, n)
+    while taken(name) {
+        n += 1
+        name = numbered_name(stem, ext, n)
+    }
+    name
+}

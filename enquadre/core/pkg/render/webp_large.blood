@@ -1,0 +1,231 @@
+/// Lossless WebP files of pictures that are too large for `image`.
+namespace render
+
+/// The file of a picture with sides up to 16384. Each pixel becomes the difference to the one above,
+/// and what repeats is a run.
+priv fn large_webp(w: u32, h: u32, pixels: [u8]) -> Vec<u8> {
+    let bits = LowBits { out: [], held: 0, used: 0 }
+    bits.put(0x2f, 8)
+    bits.put((w - 1).to_u64(), 14)
+    bits.put((h - 1).to_u64(), 14)
+    bits.put(if is_opaque(pixels) { 0 } else { 1 }, 1)
+    bits.put(0, 3)
+    // Red and blue are differences to green.
+    bits.put(0b101, 3)
+    // The rule for all blocks of 512 x 512 pixels is to look at the pixel above.
+    bits.put(0b001, 3)
+    bits.put(7, 3)
+    bits.put(0, 1)
+    for symbol in [2u64, 0, 0, 0, 0] { put_only_symbol(mut bits, symbol) }
+    // No more rules, no color cache and one set of codes.
+    bits.put(0, 3)
+    // How often each symbol comes: green with lengths, red, blue and alpha.
+    let counts: Vec<Vec<u32>> = [Vec.filled<u32>(if i == 0 { 280 } else { 256 }, 0) for i in 0u32..4]
+    let at = Differences { w: w.to_u64(), at: 0 }
+    let end = w.to_u64() * h.to_u64()
+    while at.at < end {
+        let run = at.run(pixels, end)
+        if run > 0 {
+            counts[0][256 + length_code(run).0] += 1
+        } else {
+            let v = at.next(pixels)
+            for i in 0u64..4 { counts[i][(v[i]).to_u64()] += 1 }
+        }
+    }
+    let codes: Vec<Vec<(u32, u32)>> = []
+    for i in 0u64..4 {
+        let lengths = code_lengths(counts[i])
+        put_codes(mut bits, lengths)
+        codes.push(packed_codes(lengths))
+    }
+    // Runs repeat the pixel on the left.
+    put_only_symbol(mut bits, 1)
+    at.at = 0
+    while at.at < end {
+        let run = at.run(pixels, end)
+        if run > 0 {
+            let (code, extra, size) = length_code(run)
+            let (v, n) = codes[0][256 + code]
+            bits.put(v.to_u64(), n)
+            bits.put(extra, size)
+        } else {
+            let v = at.next(pixels)
+            for i in 0u64..4 {
+                let (code, n) = codes[i][v[i].to_u64()]
+                bits.put(code.to_u64(), n)
+            }
+        }
+    }
+    if bits.used > 0 { bits.put(0, 8 - bits.used % 8) }
+    let out = b"RIFF".to_vec()
+    push_webp_size(mut out, bits.out.len() + bits.out.len() % 2 + 12, b"")
+    out.push_bytes(b"WEBP")
+    push_webp_size(mut out, bits.out.len(), b"VP8L")
+    out.push_bytes(bits.out)
+    if out.len() % 2 == 1 { out.push(0) }
+    out
+}
+
+/// Bits from the lowest to the highest.
+struct LowBits {
+    out: Vec<u8>
+    held: u64
+    used: u32
+}
+
+@inline
+fn LowBits.put(mut b: LowBits, v: u64, n: u32) {
+    b.held = b.held | v << b.used
+    b.used += n
+    while b.used >= 8 {
+        b.out.push((b.held & 255).to_u8())
+        b.held = b.held >> 8
+        b.used -= 8
+    }
+}
+
+/// Reads the pixels of a picture as differences to the ones above.
+@derive(Copy)
+priv struct Differences {
+    w: u64
+    at: u64
+}
+
+/// Green, red, blue and alpha of the pixel at `at`.
+@inline
+priv fn Differences.peek(d: Differences, pixels: [u8], at: u64) -> [u8; 4] {
+    let p = at * 4
+    let green = pixels[p + 1]
+    // The first pixel is compared with black, and the others of its row with the one before.
+    let (r, g, b, a): (u8, u8, u8, u8) = if at == 0 { (0, 0, 0, 255) } else {
+        let q = if at < d.w { p - 4 } else { p - d.w * 4 }
+        let g = pixels[q + 1]
+        (pixels[q].wrapping_sub(g), g, pixels[q + 2].wrapping_sub(g), pixels[q + 3])
+    }
+    [
+        green.wrapping_sub(g)
+        pixels[p].wrapping_sub(green).wrapping_sub(r)
+        pixels[p + 2].wrapping_sub(green).wrapping_sub(b)
+        pixels[p + 3].wrapping_sub(a)
+    ]
+}
+
+@inline
+priv fn Differences.next(mut d: Differences, pixels: [u8]) -> [u8; 4] {
+    let v = d.peek(pixels, d.at)
+    d.at += 1
+    v
+}
+
+/// Steps over the pixels that are the same as the one before, if there are a few. Returns how many.
+priv fn Differences.run(mut d: Differences, pixels: [u8], end: u64) -> u64 {
+    if d.at == 0 { return 0 }
+    let v = d.peek(pixels, d.at - 1)
+    let n: u64 = 0
+    while n < 4096 && d.at + n < end && d.peek(pixels, d.at + n) == v { n += 1 }
+    if n < 4 { return 0 }
+    d.at += n
+    n
+}
+
+/// The symbol for a length, and the bits after it with their number.
+priv fn length_code(length: u64) -> (u64, u64, u32) {
+    let v = length - 1
+    if v < 4 { return (v, 0, 0) }
+    let high = 63 - v.leading_zeros()
+    let extra = high - 1
+    (high * 2 + ((v >> extra) & 1), v & ((1u64 << extra) - 1), extra.to_u32())
+}
+
+/// How many bits the code of each symbol has, at most 15: Huffman's rule. More often used symbols
+/// get shorter codes.
+priv fn code_lengths(counts: [u32]) -> Vec<u32> {
+    let weights: Vec<u64> = [n.to_u64() for n in counts]
+    let out = Vec.filled<u32>(counts.len(), 0)
+    while true {
+        // Leaves come first, in the order of their weight, then the joined pairs in the order they
+        // are made, which is by weight too.
+        let order: Vec<(u64, u64)> = [(weights[i], i) for i in 0..weights.len() if weights[i] > 0]
+        order.sort()
+        let leaves = order.len()
+        if leaves < 2 {
+            if leaves == 1 { out[order[0].1] = 1 }
+            break
+        }
+        let sums: Vec<u64> = [o.0 for o in order]
+        let parent = Vec.filled<u64>(leaves * 2 - 1, 0)
+        let leaf: u64 = 0
+        let pair = leaves
+        for node in leaves..leaves * 2 - 1 {
+            let sum: u64 = 0
+            for _ in 0u32..2 {
+                let take = if leaf < leaves && (pair >= node || sums[leaf] <= sums[pair]) { leaf } else { pair }
+                if take < leaves { leaf += 1 } else { pair += 1 }
+                sum += sums[take]
+                parent[take] = node
+            }
+            sums.push(sum)
+        }
+        let depth = Vec.filled<u32>(leaves * 2 - 1, 0)
+        let deepest: u32 = 0
+        for i in 1..leaves * 2 - 1 {
+            let node = leaves * 2 - 2 - i
+            depth[node] = depth[parent[node]] + 1
+            deepest = std.num.max(deepest, depth[node])
+        }
+        if deepest <= 15 {
+            for i in 0..leaves { out[order[i].1] = depth[i] }
+            break
+        }
+        // Less uneven numbers give a flatter tree.
+        for i in 0..weights.len() { if weights[i] > 0 { weights[i] = weights[i] / 4 + 1 } }
+    }
+    out
+}
+
+/// The code of each symbol with its length, ready to be written from its lowest bit on.
+priv fn packed_codes(lengths: [u32]) -> Vec<(u32, u32)> {
+    let used: u64 = 0
+    for n in lengths { if n > 0 { used += 1 } }
+    let out = Vec.filled<(u32, u32)>(lengths.len(), (0, 0))
+    // The only symbol takes no bits.
+    if used < 2 { return out }
+    let code: u32 = 0
+    for size in 1u32..16 {
+        for i in 0..lengths.len() {
+            if lengths[i] != size { continue }
+            let turned: u32 = 0
+            for bit in 0..size { if (code >> bit) & 1 == 1 { turned = turned | 1u32 << (size - 1 - bit) } }
+            out[i] = (turned, size)
+            code += 1
+        }
+        code = code << 1
+    }
+    out
+}
+
+priv fn put_only_symbol(mut bits: LowBits, symbol: u64) {
+    // A short list with one symbol of 8 bits.
+    bits.put(0b101, 3)
+    bits.put(symbol, 8)
+}
+
+/// Writes the lengths of the codes, 4 bits for each.
+priv fn put_codes(mut bits: LowBits, lengths: [u32]) {
+    let used: Vec<u64> = [i for i in 0..lengths.len() if lengths[i] > 0]
+    if used.len() < 2 {
+        put_only_symbol(mut bits, if used.is_empty() { 0 } else { used[0] })
+        return
+    }
+    bits.put(0, 1)
+    // The codes for the lengths themselves: 0 to 15 have 4 bits, repeats aren't used.
+    bits.put(15, 4)
+    for symbol in [17u32, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+        bits.put(if symbol < 16 { 4 } else { 0 }, 3)
+    }
+    bits.put(0, 1)
+    for n in lengths {
+        let turned = (n & 1) << 3 | (n & 2) << 1 | (n & 4) >> 1 | n >> 3
+        bits.put(turned.to_u64(), 4)
+    }
+}

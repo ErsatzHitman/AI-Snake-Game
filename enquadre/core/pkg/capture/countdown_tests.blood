@@ -1,0 +1,21 @@
+namespace capture
+
+test "the countdown shows each second, closes and then captures" {
+    let step = countdown_start(3)
+    let shown: Vec<u8> = []
+    while step is .Show(left) {
+        shown.push(left)
+        step = countdown_tick(left)
+    }
+    assert shown == [3, 2, 1]
+    assert step == .Capture(80)
+    assert countdown_start(0) == .Capture(0)
+    // A tick that comes late still ends it.
+    assert countdown_tick(0) == .Capture(80)
+}
+
+test "the panel goes below-right of the pointer" {
+    assert countdown_place(at(100, 50), 1.0) == at(120, 70)
+    assert countdown_place(at(-100, 50), 1.25) == at(-75, 75)
+    assert countdown_place(at(2147483647, 0), 2.0) == at(2147483647, 40)
+}

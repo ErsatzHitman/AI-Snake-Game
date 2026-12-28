@@ -1,0 +1,46 @@
+/// The first-launch window: the capture shortcut, Start at login, where Enquadre lives, and on
+/// macOS the Screen Recording permission. The tray opens it once, when the settings file says it
+/// hasn't been shown. It marks itself shown at once, so a crash or a closed window never brings it
+/// back on every launch.
+namespace config
+
+/// The window the tray opens as it starts.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Startup {
+    Nothing
+    /// `--welcome`: it sets the shortcut, and its exit registers it.
+    Welcome
+    /// `--settings`: the saved shortcut is taken, even if the default can stand in for it.
+    Settings
+}
+
+pub fn startup(onboarded: bool, shortcut_taken: bool) -> Startup {
+    if !onboarded { .Welcome } else if shortcut_taken { .Settings } else { .Nothing }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Welcome {
+    /// Wayland gives apps no global shortcuts, so the window shows a command to bind in the
+    /// desktop's settings ([[desktop_command]]) instead of the shortcut field.
+    pub offers_command: bool
+    /// The Screen Recording row.
+    pub asks_permission: bool
+    pub login_label: str
+    pub place: str
+    pub width: u32
+    pub height: u32
+}
+
+pub fn welcome(platform: Platform, wayland: bool) -> Welcome {
+    let mac = platform is .Macos
+    let command = platform is .Linux && wayland
+    Welcome {
+        offers_command: command
+        asks_permission: mac
+        login_label: if mac { "Open at login" } else { "Start at login" }
+        place: if mac { "Enquadre lives in your menu bar ↗" } else { "Enquadre lives in your tray ↘" }
+        width: 400
+        // Room for the shortcut field's second line (a problem, or Reset to the default).
+        height: if mac || command { 302 } else { 232 }
+    }
+}
