@@ -56,7 +56,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang libasound2-dev libwayland-dev libxkbcommon-dev \
-            libvulkan1 mesa-vulkan-drivers xvfb xdotool xclip imagemagick dbus
+            libxkbcommon-x11-0 libvulkan1 mesa-vulkan-drivers xvfb xdotool xclip imagemagick dbus
 
       - name: Install Blood
         if: runner.os != 'Windows'
@@ -92,7 +92,7 @@ jobs:
         run: cargo build --workspace --locked
 
       - name: Test the bindings and the app
-        run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} cargo test --locked -p enquadre-core -p enquadre
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} cargo test --locked --no-fail-fast -p enquadre-core -p enquadre
 
       - name: Test the core with Tear
         run: cargo test --locked -p enquadre-tear

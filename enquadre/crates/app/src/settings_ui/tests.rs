@@ -54,6 +54,9 @@ impl Test {
     }
 }
 
+/// Ctrl+Alt+K as the main shortcut: Windows keeps it as a virtual key.
+const MAIN_K: &str = if cfg!(windows) { "shortcut 3 75\n" } else { "hotkey ctrl+alt+KeyK\n" };
+
 const CTRL: Mods = Mods { ctrl: true, cmd: !cfg!(target_os = "macos"), ..Mods::NONE };
 
 #[test]
@@ -135,8 +138,7 @@ fn quick_copy_records_its_own_shortcut() {
 
 #[test]
 fn a_shortcut_in_use_is_refused_with_the_reason() {
-    let text = "hotkey ctrl+alt+KeyK\nquick-copy own\ncopy-shortcut ctrl+alt+KeyC\n";
-    let mut test = Test::new(text, |_| {});
+    let mut test = Test::new(&format!("{MAIN_K}quick-copy own\ncopy-shortcut ctrl+alt+KeyC\n"), |_| {});
     test.click("save-own");
     test.click("save-keys");
     for key in ['k', 'c'] {
@@ -155,8 +157,7 @@ fn a_shortcut_in_use_is_refused_with_the_reason() {
 fn a_shortcut_taken_in_another_window_meanwhile_is_refused() {
     let mut test = Test::new("quick-copy own\ncopy-shortcut ctrl+alt+KeyC\n", |_| {});
     test.click("copy-keys");
-    let other = "hotkey ctrl+alt+KeyK\nquick-copy own\ncopy-shortcut ctrl+alt+KeyC\n";
-    *test.file.0.lock().unwrap() = other.into();
+    *test.file.0.lock().unwrap() = format!("{MAIN_K}quick-copy own\ncopy-shortcut ctrl+alt+KeyC\n");
     let saved = test.press(Key::Command('k'), Mods { alt: true, ..CTRL });
     assert_eq!(saved.copy_shortcut.as_deref(), Some("ctrl+alt+KeyC"));
     assert!(test.window.state.keys_problem.is_some());

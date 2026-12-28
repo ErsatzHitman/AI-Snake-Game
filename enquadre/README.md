@@ -17,6 +17,8 @@ it is a separate project. report its bugs here, and look for signed downloads an
 3. **copy, save, or annotate** with arrows, text, redaction, numbered steps, spotlight, and mesh frames.
 4. **copy text offline** with `Ctrl+Shift+C` using system ocr or optional PaddleOCR.
 
+on linux, the program loads `libxkbcommon`, `libxkbcommon-x11` and `libvulkan` when it starts. most desktops have them; on debian and ubuntu the packages are `libxkbcommon0`, `libxkbcommon-x11-0` and `libvulkan1` with a vulkan driver such as `mesa-vulkan-drivers`.
+
 on wayland, apps get no global shortcuts. bind `Enquadre --capture` in the keyboard settings of your desktop.
 
 there is no account, no cloud drive and no telemetry. a plain build makes no update checks either (see [updates](#updates)). the one download it offers is PaddleOCR, and only when you choose it.
