@@ -204,9 +204,9 @@ pub fn Renderer.preview(
     let dst = canvas.pixels.view_of_mut()
     let at: u64 = 0
     for y in 0..h.to_u32() {
-        let sy = visible.y + ((y.to_f32() + 0.5) * visible.h / h).floor()
+        let sy = sampled(y.to_f32(), visible.y, visible.h, h)
         for x in 0..w.to_u32() {
-            let sx = visible.x + ((x.to_f32() + 0.5) * visible.w / w).floor()
+            let sx = sampled(x.to_f32(), visible.x, visible.w, w)
             if sx >= clip.x0.to_f32() && sy >= clip.y0.to_f32() && sx < clip.x1.to_f32() && sy < clip.y1.to_f32() {
                 let p = orient.inv(model.pt(sx + 0.5, sy + 0.5))
                 let from = p.y.to_u64() * width.to_u64() + p.x.to_u64()
@@ -216,7 +216,10 @@ pub fn Renderer.preview(
         }
     }
     let source_clip: Option<model.Rect> = if layout.source_clip is .Some(c) {
-        .Some(model.Rect { x: c.x * scale, y: c.y * scale, w: c.w * scale, h: c.h * scale })
+        // On the pixels that show the source, or a line of it would show beside a shape that covers it.
+        let (x0, x1) = (first_past(c.x, visible.x, visible.w, w), first_past(c.right(), visible.x, visible.w, w))
+        let (y0, y1) = (first_past(c.y, visible.y, visible.h, h), first_past(c.bottom(), visible.y, visible.h, h))
+        .Some(model.Rect { x: visible.x * scale + x0, y: visible.y * scale + y0, w: x1 - x0, h: y1 - y0 })
     } else {
         .None
     }
@@ -227,6 +230,17 @@ pub fn Renderer.preview(
         padding: (padding * scale).floor()
     }
     .Some(compose_canvas(mut r, move canvas, doc, orient, small, with_frame, scale))
+}
+
+/// The source pixel that pixel `at` of a preview shows, where `count` pixels show `length` from `start`.
+priv fn sampled(at: f32, start: f32, length: f32, count: f32) -> f32 { start + ((at + 0.5) * length / count).floor() }
+
+/// The first pixel of a preview that shows source pixel `edge` or a later one.
+priv fn first_past(edge: f32, start: f32, length: f32, count: f32) -> f32 {
+    let first = edge.round()
+    let at = ((first - start) * count / length - 0.5).ceil()
+    if sampled(at - 1.0, start, length, count) >= first { return at - 1.0 }
+    if sampled(at, start, length, count) < first { at + 1.0 } else { at }
 }
 
 /// Whether every number that sizes something is finite and within reason.

@@ -144,7 +144,7 @@ test "the magnifier shows the pixels around the pointer and flips near the edges
     assert rgba_at(out, 400, x, y) == std.bytes.load_u32_le(o.image, byte_at(o, 97, 98))
     assert rgba_at(out, 400, 120, 120) == ACCENT && rgba_at(out, 400, 121, 121) == LOUPE_LINE
     let marker = rgba_at(out, 400, 120 + 56, 120 + 56)
-    assert marker == BLACK || marker == 0xFFFF_FFFF
+    assert marker == if marker_on(o.color_at(at(100, 100))).r == 0 { BLACK } else { 0xFFFF_FFFF }
     s.pointer_move(at(390, 395), .None)
     o.render(s, true, .Labeled, mut out, false)
     let .Some(l) = o.painted.loupe else { assert false; return }

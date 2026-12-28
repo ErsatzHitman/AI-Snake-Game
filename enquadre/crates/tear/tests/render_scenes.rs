@@ -359,7 +359,10 @@ fn a_large_preview_looks_like_the_output() {
         let small = r.preview(&source.pixels, w, h, &job).unwrap().unwrap();
         prop_assert!(small.width.max(small.height) <= 896);
         let (kx, ky) = (full.width as f32 / small.width as f32, full.height as f32 / small.height as f32);
-        // Sizes are rounded: the last pixels may show a little of what lies past the edge.
+        // Sizes are rounded: the last pixels may show a little of what lies past the edge. The pixels where the
+        // picture meets a frame's padding may be covered in part.
+        let padding = job.layout.padding;
+        let meets = |at: u32, k: f32, len: u32| padding > 0. && ((at as f32 + 0.5) * k - (len as f32 - padding)).abs() <= 1.5 * k;
         for y in (0..small.height - 1).step_by(11) {
             for x in (0..small.width - 1).step_by(11) {
                 let span = |at: u32, k: f32, len: u32| ((at as f32 - 2.) * k).max(0.) as u32..(((at as f32 + 3.) * k).ceil() as u32).min(len);
@@ -373,6 +376,9 @@ fn a_large_preview_looks_like_the_output() {
                     }
                 }
                 let got = pixel(&small, x, y);
+                if meets(x, kx, full.width) || meets(y, ky, full.height) {
+                    low[3] = 0;
+                }
                 // Thin lines and small digits fall on the pixels in another way.
                 let fits = |i: usize| {
                     let by = 12 + (high[i] - low[i]) / 2;
@@ -383,6 +389,44 @@ fn a_large_preview_looks_like_the_output() {
         }
     })
     .runs(15)
+    .check();
+}
+
+/// A shape cropped with the picture ends on the same pixel of a preview as the picture.
+#[tear_pbt::test]
+fn a_covered_picture_shows_nowhere_in_the_preview() {
+    let long = || gens::u32_range(0..=1800);
+    let input = gens::tuple((gens::u32_range(900..=1800), gens::u32_range(4..=60), turn(), gens::tuple((long(), long())), gens::tuple((long(), gens::u32_range(400..=1800))), gens::u32_range(0..=9)));
+    property(input, |cx, (w, h, (turns, flip), (a, b), (start, len), padding)| {
+        let white = vec![255; (w * h * 4) as usize];
+        let all = Rect { x: -9., y: -9., w: w as f32 + 18., h: h as f32 + 18. };
+        let mut cover = plain(Kind::Image { rect: all, layer: 0 });
+        cover.crop_with_source = true;
+        let mut job = job(w, h, turns, flip, vec![]);
+        let along = |from: u32, len: u32| {
+            let (from, len) = (from as f32, len as f32);
+            if turns % 2 == 1 { Rect { x: 0., y: from, w: h as f32, h: len } } else { Rect { x: from, y: 0., w: len, h: h as f32 } }
+        };
+        let (a, b) = (a.min(b).min(w - 1), a.max(b).min(w));
+        job.layout.source_clip = Some(along(a, (b - a).max(1)));
+        job.layout.visible = along(start, len);
+        (job.framed, job.layout.padding) = (padding > 0, padding as f32);
+        job.document.frame = Frame { enabled: true, background: Background::None, padding: padding as f32, radius: 0., shadow: false };
+        let mut r = renderer();
+        r.add_layer(0, 1, 1, &[0, 0, 0, 255]).unwrap();
+        let bare = r.preview(&white, w, h, &job).unwrap().unwrap();
+        job.document.shapes.push(cover);
+        let covered = r.preview(&white, w, h, &job).unwrap().unwrap();
+        let seen = bare.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+        cx.collect(if seen == 0 { "nothing" } else if len > 896 { "smaller" } else { "whole" });
+        let width = bare.width;
+        for (i, (bare, covered)) in bare.pixels.as_chunks::<4>().0.iter().zip(covered.pixels.as_chunks::<4>().0).enumerate() {
+            let want = if bare[3] == 0 { [0; 4] } else { [0, 0, 0, 255] };
+            prop_assert!(*covered == want, "{covered:?} for {want:?} at ({}, {})", i as u32 % width, i as u32 / width);
+        }
+    })
+    .cover("smaller", 20.)
+    .cover("whole", 5.)
     .check();
 }
 
@@ -473,10 +517,10 @@ fn a_step_shows_its_number() {
                 if far > radius + 1. {
                     prop_assert_eq!(got, [128, 128, 128, 255], "({px}, {py}) is outside");
                 } else if far < radius - 1. {
-                    // The stroke of a small digit can be spread over two pixels.
+                    // The disc has one color, so this is ink. The digits of a long number are fainter than others.
                     let by = (light(got) - disc).abs();
                     seen += by;
-                    if by > 40. {
+                    if by > 8. {
                         left = left.min(px as f32);
                         right = right.max(px as f32 + 1.);
                     }

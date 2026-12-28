@@ -4,7 +4,7 @@ mod render_common;
 
 use enquadre_core::render::{Format, Image, decode, decode_dib, encode};
 use image::{DynamicImage, codecs::jpeg::JpegEncoder};
-use render_common::{forms::*, *};
+use render_common::{damage::with_checksums, forms::*, *};
 use tear_pbt::prelude::*;
 
 fn crate_decode(file: &[u8]) -> Image {
@@ -31,6 +31,34 @@ fn png_files_of_every_form_open() {
             shows(&crate_decode(&file), &want);
         }
         shows(&decode(&file).unwrap().expect("a valid file opens"), &want);
+        // The checksum after the pixels is wrong, but the pixels are all there.
+        let mut bad = file;
+        let at = bad.len() - 17;
+        bad[at] ^= 1;
+        shows(&decode(&with_checksums(bad)).unwrap().expect("a file with all its pixels opens"), &want);
+    })
+    .runs(400)
+    .check();
+}
+
+/// A transparency chunk that makes no sense is skipped, as in the original.
+#[tear_pbt::test]
+fn stray_transparency_chunks_do_as_in_the_original() {
+    let stray = gens::vec(gens::tuple((gens::vec(gens::u8_range(0..=3), 0..=9), bool::arbitrary())), 1..=2);
+    property(gens::tuple((png(), stray)), |cx, (png, stray)| {
+        // The core keeps 16 bits, `image` rounds them.
+        assume!(png.form.1 < 16);
+        let (mut file, _) = png.write();
+        cx.collect(format!("type {}{}", png.form.0, if png.clear { " clear" } else { "" }));
+        for (data, early) in stray {
+            // After the header or before the pixels.
+            let at = if early { 33 } else { file.windows(4).position(|name| name == b"IDAT").unwrap() - 4 };
+            let mut part = vec![];
+            chunk(&mut part, b"tRNS", &data);
+            file.splice(at..at, part);
+        }
+        let ours = decode(&file).unwrap().expect("the original opens it");
+        shows(&ours, &crate_decode(&file));
     })
     .runs(400)
     .check();

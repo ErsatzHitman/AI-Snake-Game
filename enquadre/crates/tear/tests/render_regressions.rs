@@ -3,13 +3,13 @@
 mod render_common;
 
 use enquadre_core::{
-    model::{Background, Frame, Kind, Rect, RedactStyle, Rgb, Shape, pt},
+    model::{Background, Frame, Kind, Layout, Rect, RedactStyle, Rgb, Shape, pt},
     render::{Format, HostGlyph, HostLine, Image, Job, decode, decode_dib, encode},
 };
 use render_common::{
     damage::FILES,
-    forms::animated,
-    jpeg::{Colors, Jpeg, Tables},
+    forms::{Png, animated, chunk},
+    jpeg::{Colors, Jpeg, Steps, Tables},
     *,
 };
 
@@ -38,6 +38,20 @@ fn png(extra: &[u8]) -> Vec<u8> {
 fn a_png_with_an_empty_transparency_chunk_opens() {
     let file = png(b"\0\0\0\0tRNS\xcd\xff\x86\xbd");
     assert_eq!(decode(&file).unwrap().unwrap().pixels, RED);
+}
+
+/// Only the first of two transparency chunks counts, and a color that no pixel can have clears nothing.
+#[test]
+fn a_png_with_two_transparency_chunks_opens() {
+    let (plain, _) = Png { w: 1, h: 1, form: (0, 1), interlaced: false, colors: 0, clear: false, cut: 9, seed: 0 }.write();
+    let alpha = |keys: &[[u8; 2]]| {
+        let mut file = plain[..33].to_vec();
+        keys.iter().for_each(|key| chunk(&mut file, b"tRNS", key));
+        file.extend(&plain[33..]);
+        decode(&file).unwrap().unwrap().pixels[3]
+    };
+    let own = if decode(&plain).unwrap().unwrap().pixels[0] == 0 { [0, 0] } else { [0, 1] };
+    assert_eq!([alpha(&[own]), alpha(&[own, own]), alpha(&[[0, 2]]), alpha(&[[0, 2], own])], [0, 0, 255, 255]);
 }
 
 #[test]
@@ -443,6 +457,35 @@ fn a_cut_progressive_jpeg_is_smooth() {
     };
     // Squares have all their steps at their edges.
     assert!(steps(0) < steps(4) * 10.);
+}
+
+/// Black, gray and white, of which only the rough colors are there. The white next to the gray stays white.
+#[test]
+fn a_cut_progressive_jpeg_keeps_its_white() {
+    let form = Jpeg {
+        w: 32, h: 8, colors: Colors::Gray, sampling: [(1, 1); 4], noise: false, base: [0; 4], slope: [(40, 0); 4],
+        steps: Some(Steps { dc_shift: 0, ac_shift: 0, split: 1 }), apart: false, interval: 0, tables: Tables::Long, wide_tables: false, fill: 0,
+    };
+    let file = form.write().file;
+    let shown = opens(&file[..marker(&file, 0xda, 1)]);
+    let row = [0, 8, 12, 15, 16, 31].map(|x| pixel(&shown, x, 4)[0]);
+    assert!(row[0] < 200 && row[1..].iter().all(|v| *v >= 252), "{row:?}");
+}
+
+/// The clip of a shape was rounded in another way than the picture: its last column showed beside the shape.
+#[test]
+fn a_shape_covers_the_picture_in_a_preview_too() {
+    let mut cover = plain(Kind::Image { rect: sized(-9., -9., 444., 1542.), layer: 0 });
+    cover.crop_with_source = true;
+    let mut job = job(426, 1524, 0, false, vec![cover]);
+    // Cropped again, past the picture's right and bottom.
+    job.layout = Layout { visible: sized(65., 16., 375., 1513.), source_clip: Some(sized(0., 0., 426., 1524.)), padding: 23. };
+    job.framed = true;
+    job.document.frame = Frame { enabled: true, background: Background::None, padding: 23., radius: 0., shadow: false };
+    let mut r = renderer();
+    r.add_layer(0, 1, 1, &[0, 0, 0, 255]).unwrap();
+    let small = r.preview(&[255; 426 * 1524 * 4], 426, 1524, &job).unwrap().unwrap();
+    assert!(small.pixels.as_chunks::<4>().0.iter().all(|p| p[..3] == [0; 3]));
 }
 
 /// The numbers of the colors' scan, and the marker of the tables after it.

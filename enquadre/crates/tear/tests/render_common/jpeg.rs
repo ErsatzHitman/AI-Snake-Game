@@ -18,9 +18,9 @@ pub enum Colors {
 /// How a progressive file spreads its bits over scans.
 #[derive(Clone, Copy, Debug)]
 pub struct Steps {
-    dc_shift: u32,
-    ac_shift: u32,
-    split: usize,
+    pub dc_shift: u32,
+    pub ac_shift: u32,
+    pub split: usize,
 }
 
 /// The Huffman tables of a file: with a code for everything, or only for what it uses, as most

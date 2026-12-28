@@ -92,6 +92,25 @@ the core's own tests run per package from the `core` folder:
 cd core && for package in model edit capture render config update media; do blood test pkg/$package; done
 ```
 
+### tear
+
+[Tear](https://github.com/anomalyco/tear) makes up input, checks that a rule holds for it, and shrinks what breaks the rule to a small example. `cargo test -p enquadre-tear` runs every rule with new input each time. a failure prints a `PBT_REPLAY=...` line that runs the same input again, and it runs first in the next test. these change a run:
+
+| variable | does |
+| --- | --- |
+| `PBT_PROFILE=nightly` | 1000 inputs for every rule. takes many minutes, so name one file: `--test edit_state` |
+| `PBT_SEED=7` | the same input every time |
+| `PBT_REPLAY=...` | one input, from the line of a failure |
+| `PBT_STATS=1` | prints how often each kind of input came up. needs `-- --nocapture` |
+
+the folder also has models: random actions against a small copy of what the core should do. they need tear's command line, from its repository:
+
+```bash
+tear test crates/tear                                  # all models
+tear test crates/tear --test edit-session --runs 200 --seeds 1..5
+tear test crates/tear --plant-bug                      # with a bug on purpose, which must fail
+```
+
 on linux, one script runs the real program on a private X11 screen and compares what it copies and saves with the screen, pixel by pixel. it takes half a minute and leaves your settings and clipboard alone. it needs `xvfb`, `xdotool`, `xclip`, `imagemagick` and `dbus`:
 
 ```bash

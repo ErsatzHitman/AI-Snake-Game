@@ -131,10 +131,15 @@ fn highlights_follow_the_standard() {
         // Colors that sRGB doesn't have.
         (1, gens::tuple((bright(), light(1))).map(|(a, b)| [-b / 4., a, b])),
     ]);
-    let input = gens::tuple((gens::vec(pixel, 1..=40), gens::usize_range(1..=100), gens::usize_range(1..=100), gens::u32_range(5..=60).map(|v| v as f32 / 10.)));
-    property(input, |cx, (colors, width, height, scale)| {
+    let input = gens::tuple((gens::vec(pixel, 1..=40), gens::usize_range(1..=100), gens::usize_range(1..=100), gens::u32_range(5..=60).map(|v| v as f32 / 10.), gens::usize_range(0..=9)));
+    property(input, |cx, (colors, width, height, scale, sparks)| {
         let at = |i: usize| (i * 7 + i / width * 3) % colors.len();
-        let light: Vec<[f64; 3]> = (0..width * height).map(|i| colors[at(i)]).collect();
+        let mut light: Vec<[f64; 3]> = (0..width * height).map(|i| colors[at(i)]).collect();
+        // A few pixels brighter than all others don't count in a large picture. Every fourth is looked at.
+        for i in 0..sparks {
+            let (x, y) = (i * 28 % width / 4 * 4, i * 20 % height / 4 * 4);
+            light[y * width + x] = [110.; 3];
+        }
         let halves = |v: f64| if v < 0. { half(-v) | 0x8000 } else { half(v) };
         let pixels: Vec<Pixel> = light.iter().map(|c| [halves(c[0]), halves(c[1]), halves(c[2]), 0x3c00]).collect();
         let out = mapped(&pixels, width as u32, scale);

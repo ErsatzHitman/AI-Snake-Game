@@ -96,20 +96,21 @@ fn moving_the_crop_keeps_its_size() {
 
 #[tear_pbt::test]
 fn an_edge_of_the_crop_moves_alone() {
-    let step = gens::tuple((gens::usize_range(4..=7), gens::i32_range(-120..=120), gens::i32_range(-30..=30)));
+    // Taken a little beside its middle, an edge doesn't jump to the pointer.
+    let step = gens::tuple((gens::usize_range(4..=7), gens::i32_range(-120..=120), gens::i32_range(-30..=30), gens::i32_range(-5..=5)));
     let (a, b) = ((gens::i32_range(35..=70), gens::i32_range(25..=50)), (gens::i32_range(-10..=15), gens::i32_range(-10..=10)));
     property((scale(), gens::tuple(a), gens::tuple(b), gens::vec(step, 1..=4), gens::constant_from([0, 0, 1, 2, 3, 4])), |cx, (scale, a, b, steps, aspect)| {
         let mut stage = zoomed(60, 40, scale);
         cropped(&mut stage, [a, b]);
         stage.act(Action::Aspect { index: aspect });
-        for (handle, along, across) in steps {
+        for (handle, along, across, beside) in steps {
             let (before, zoom) = (crop(&stage), stage.view.scale);
             // Corners and edges can't be told apart on a small crop.
             if before.w * zoom < 40. || before.h * zoom < 40. {
                 continue;
             }
-            let from = stage.view.overlay.handles[handle];
-            let sideways = handle >= 6;
+            let (middle, sideways, beside) = (stage.view.overlay.handles[handle], handle >= 6, beside as f32);
+            let from = if sideways { pt(middle.x + beside, middle.y) } else { pt(middle.x, middle.y + beside) };
             let to = if sideways { pt(from.x + along as f32, from.y + across as f32) } else { pt(from.x + across as f32, from.y + along as f32) };
             stage.drag(from, to);
             let after = crop(&stage);
@@ -547,6 +548,37 @@ fn steps_count_on_from_the_highest() {
         }
     })
     .cover("several", 30.)
+    .check();
+}
+
+/// Duplicating a picture that the crop cuts shows all of the copy.
+#[tear_pbt::test]
+fn a_copy_of_a_cut_picture_is_whole() {
+    let place = || gens::tuple((gens::i32_range(5..=54), gens::i32_range(5..=34)));
+    property((place(), place(), place()), |cx, (at, a, b)| {
+        assume!((a.0 - b.0).abs() > 4 && (a.1 - b.1).abs() > 4);
+        let mut stage = Stage::new(60, 40);
+        let on = stage.on(at.0 as f32 + 0.5, at.1 as f32 + 0.5);
+        stage.layer(9, 9, &[255, 0, 0, 255].repeat(81), Some(on));
+        cropped(&mut stage, [a, b]);
+        let clip = crop(&stage);
+        stage.act(Action::CropDone);
+        stage.act(Action::Tool { tool: Tool::Select });
+        let red = |stage: &mut Stage| stage.output().pixels.chunks(4).filter(|p| **p == [255, 0, 0, 255]).count();
+        let seen = red(&mut stage);
+        // The middle of the part that shows.
+        let part = |at: i32, start: f32, size: f32| ((at as f32 - 4.).max(start) + (at as f32 + 5.).min(start + size)) / 2. - start;
+        let (x, y) = (part(at.0, clip.x, clip.w), part(at.1, clip.y, clip.h));
+        cx.collect(match seen { 0 => "hidden", 81 => "whole", _ => "cut" });
+        assume!(seen > 0);
+        let spot = stage.on(x, y);
+        stage.drag(spot, spot);
+        prop_assert_eq!(stage.view.selected, Some(0));
+        stage.act(Action::Duplicate);
+        // It lies 10 pixels further, so the two don't meet.
+        prop_assert_eq!(red(&mut stage), seen + 81);
+    })
+    .cover("cut", 20.)
     .check();
 }
 

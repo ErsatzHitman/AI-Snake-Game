@@ -74,6 +74,10 @@ The after-capture command never gets a path that a shell could misread. A comman
 | `crates/app` | Windows without a screen (Rune's headless runtime), files, processes, updates in a temporary folder |
 | `scripts/e2e-x11.sh` | The real program on a private X11 screen: captures, editor, tray and Settings, checked pixel by pixel in half a minute |
 
+`crates/tear/tests` holds the properties, one file per area: `edit_*`, `capture_*`, `render_*` and `update*`. `*_regressions.rs` pins what they found, as plain tests. `crates/tear/src` holds the models that `tear test crates/tear` drives: `capture-screen`, `edit-session`, `renderer-caches`, `sound-queue` and `updates`. The app has properties of its own, for its windows, next to its other tests. The README says how to run them, with other seeds and longer.
+
+A failure is fixed in the code, and its shrunk input becomes a plain test. A property changes only when it was wrong about what the program should do.
+
 `ENQUADRE_TRACE=1` prints when each step of a capture happened, in microseconds. The end-to-end script waits for those lines.
 
 Windows and macOS code can be checked from Linux without the core: `ENQUADRE_SKIP_CORE=1 cargo clippy --all-targets --target x86_64-pc-windows-msvc -p enquadre`. GitHub Actions builds and tests both and takes a real screen capture there. Nothing has run on a Wayland compositor yet.

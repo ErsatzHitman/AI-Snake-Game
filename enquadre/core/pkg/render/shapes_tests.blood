@@ -231,6 +231,8 @@ test "redaction cells grow with the strength and the image" {
 test "step numbers read on their disc" {
     assert step_ink(model.rgb(0xffe000)) == model.rgb(0x1c1c1e)
     assert step_ink(model.rgb(0x2050c0)) == model.rgb(0xffffff)
+    // 140 is still dark.
+    assert step_ink(model.rgb(0x8c8c8c)) == model.rgb(0xffffff) && step_ink(model.rgb(0x8d8d8d)) == model.rgb(0x1c1c1e)
 }
 
 test "no shape draws outside the image or traps" (seed: u64) {

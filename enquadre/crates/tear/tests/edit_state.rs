@@ -73,8 +73,11 @@ fn a_dropped_drag_leaves_nothing_behind() {
                 window.perform(step);
             }
             if let Some(action) = tool { window.act(action); }
-            // Finishes a text, which any press would.
-            if window.stage.view.text.is_some() { window.key("escape"); }
+            // Finishes a text, which any press would. The first Escape may end the sampling of a color.
+            for _ in 0..2 {
+                if window.stage.view.text.is_some() { window.key("escape"); }
+            }
+            assert!(window.stage.view.text.is_none());
             window
         };
         let (mut window, mut still) = (prepared(), prepared());

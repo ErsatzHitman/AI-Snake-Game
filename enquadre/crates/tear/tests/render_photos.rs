@@ -15,7 +15,15 @@ fn opens(file: &[u8]) -> Image {
 fn jpeg_files_of_every_form_open() {
     property(jpeg(), |cx, j| {
         cx.collect(j.name());
-        same(&opens(&j.write().file), &j.image(), if j.is_sampled() { 10 } else { 4 }, "the picture");
+        let file = j.write().file;
+        let shown = opens(&file);
+        // A color sampled every four pixels is up to four levels off, of which blue shows 1.8 times as many.
+        same(&shown, &j.image(), if j.is_sampled() { 11 } else { 4 }, "the picture");
+        if let Ok(theirs) = image::load_from_memory(&file) {
+            let theirs = theirs.into_rgba8();
+            let theirs = Image { width: theirs.width(), height: theirs.height(), pixels: theirs.into_raw() };
+            same(&shown, &theirs, 3, "the original's picture");
+        }
     })
     .cover("Ycc progressive", 3.)
     .cover("Ycc plain apart", 3.)

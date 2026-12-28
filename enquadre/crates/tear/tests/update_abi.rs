@@ -537,7 +537,9 @@ fn make(call: &Call, table: &mut Table, meanwhile: Option<(&'static Export, bool
             _ if export.ret.starts_with('i') => -1,
             _ => 0,
         };
-        if !frame.told.is_empty() || !(result == refusal || result == 0 || export.ret.starts_with('i') && result < 0) {
+        // A lost queue is idle, or the app would wait for it.
+        let refused = result == refusal || refusal != 1 && (result == 0 || export.ret.starts_with('i') && result < 0);
+        if !frame.told.is_empty() || !refused {
             return fail("a handle that isn't open worked");
         }
         return Ok(if table.open.contains_key(&handle) { "foreign" } else if table.closed.contains(&handle) { "stale" } else { "unknown" });

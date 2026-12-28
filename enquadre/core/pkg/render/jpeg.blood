@@ -315,13 +315,19 @@ priv fn smooth(mut plane: Plane) {
                 0.020266 * (colors[up + left] - colors[up + right] - colors[down + left] + colors[down + right]).to_f32()
                 0.034851 * (colors[at + left] + colors[at + right] - 2 * here).to_f32()
             ]
+            // A block can't vary by more than it is away from black and white: clipping would change its color.
+            let color = (here.to_f32() * plane.scale[0].to_f32() / 8.0 + 128.0).max(0.0).min(255.0)
+            let sides = guesses[1].abs() + guesses[2].abs() + guesses[3].abs() + guesses[5].abs()
+            // How far these frequencies go at the corners of a block.
+            let reach = (sides * 0.175 + guesses[4].abs() * 0.241) * plane.scale[0].to_f32()
+            let share = color.min(255.0 - color) / reach.max(1.0)
             for k in 1u64..6 {
                 let place = (at + x) * 64 + k
                 let (read, left) = plane.begun[k]
                 let missing = if y * plane.wide + x < read { left } else { plane.missing[k] }
                 if missing == 0 || plane.blocks[place] != 0 { continue }
                 let most = (power(missing) - 1).to_f32()
-                let v = guesses[k] * plane.scale[0].to_f32() / std.num.max(plane.scale[k], 1).to_f32()
+                let v = guesses[k] * share.min(1.0) * plane.scale[0].to_f32() / std.num.max(plane.scale[k], 1).to_f32()
                 plane.blocks[place] = v.max(-most).min(most).round().to_i16()
             }
         }

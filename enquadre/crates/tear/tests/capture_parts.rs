@@ -53,7 +53,13 @@ fn screen(options: Options, output: &Output) -> Session {
 fn a_displays_targets_are_its_windows_scaled() {
     let scale = gens::constant_from([1., 1.25, 1.5, 2., 3.]);
     let display = rect_in(-600, 900).filter(|r| r.width() > 0 && r.height() > 0);
-    property((gens::vec(rect_in(-700, 1000), 0..=6), display, scale), |cx, (windows, display, scale)| {
+    // Some are about as thin as those that are left out.
+    let window = gens::tuple((rect_in(-700, 1000), gens::option(gens::i32_range(7..=10)), gens::bool())).map(|(r, thin, flat)| match thin {
+        None => r,
+        Some(side) if flat => Rect::new(r.left, r.top, r.right, r.top + side),
+        Some(side) => Rect::new(r.left, r.top, r.left + side, r.bottom),
+    });
+    property((gens::vec(window, 0..=6), display, scale), |cx, (windows, display, scale)| {
         let targets = display_targets(&windows, display, scale).unwrap();
         let px = |v: i32| (v as f32 * scale) as i32;
         let mut expected = vec![];

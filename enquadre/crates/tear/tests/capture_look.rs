@@ -438,8 +438,14 @@ fn the_magnifiers_middle_is_the_pixel_under_the_pointer() {
         }
         let around = [at(left, top), at(left + line, top + line), at(left + 7 * cell, top + 7 * cell)];
         prop_assert!(around[0] == ACCENT && around[1] != ACCENT, "{around:?}");
+        // Black on a light pixel, white on a dark one.
+        let light = pixels[from..from + 3].iter().zip([299, 587, 114]).map(|(v, part)| u32::from(*v) * part).sum::<u32>() / 1000 > 140;
+        cx.collect(if light { "light" } else { "dark" });
+        prop_assert_eq!(around[2], if light { &[0; 3] } else { &[255; 3] }, "the marker on {:?}", &pixels[from..from + 3]);
     })
     .cover("beyond", 5.)
+    .cover("light", 5.)
+    .cover("dark", 5.)
     .check();
 }
 

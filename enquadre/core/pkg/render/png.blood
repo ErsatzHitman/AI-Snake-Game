@@ -3,14 +3,15 @@
 namespace render
 
 /// A PNG file with only the chunks that make up the picture, or `None` for another format. `image`
-/// refuses an empty or damaged `tRNS` chunk, bytes after the end and a missing or damaged end. Other
-/// readers don't.
+/// refuses a `tRNS` chunk that doesn't fit the picture, bytes after the end and a missing or damaged
+/// end. Other readers don't.
 priv fn tidy_png(file: [u8]) -> Option<Vec<u8>> {
     if file.len() < 8 || !std.bytes.eq(file[..8], b"\x89PNG\x0d\x0a\x1a\x0a") { return .None }
     let out: Vec<u8> = Vec.with_capacity(file.len() + 12)
     out.push_bytes(file[..8])
     let at: u64 = 8
     let any = false
+    let clear = false
     while at + 12 <= file.len() {
         let end = at + std.bytes.load_u32_be(file, at).to_u64() + 12
         let name = file[at + 4..at + 8]
@@ -18,17 +19,59 @@ priv fn tidy_png(file: [u8]) -> Option<Vec<u8>> {
         // The pixel data is in one piece, and nothing matters after it.
         if any && !pixels { break }
         any = pixels
-        let needed = pixels || std.bytes.eq(name, b"IHDR") || std.bytes.eq(name, b"PLTE") || end > at + 12 && std.bytes.eq(name, b"tRNS") && (end > file.len() || is_sound(file[at..end]))
+        let needed = pixels || std.bytes.eq(name, b"IHDR") || std.bytes.eq(name, b"PLTE")
         if end > file.len() {
             // A cut chunk: leave it for `image` to refuse.
             if needed { out.push_bytes(file[at..]) }
             break
         }
         if needed { out.push_bytes(file[at..end]) }
+        if std.bytes.eq(name, b"tRNS") && is_sound(file[at..end]) { push_clear(mut out, mut clear, file[at + 8..end - 4]) }
         at = end
     }
     out.push_bytes(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
     .Some(move out)
+}
+
+/// Adds what counts of a `tRNS` chunk to `out`, which has the chunks before it. Only the first that
+/// is long enough does, unless it's longer than the palette or a color that no pixel can have.
+priv fn push_clear(mut out: Vec<u8>, mut seen: bool, body: [u8]) {
+    if seen || out.len() < 33 || body.is_empty() || body.len() > 256 { return }
+    let depth = out[24]
+    let count: u64 = match out[25] {
+        0 => 2
+        2 => 6
+        3 => body.len()
+        _ => return
+    }
+    if body.len() < count { return }
+    let key = body[..count].to_vec()
+    if out[25] == 3 {
+        let colors = palette_len(out)
+        // Before the palette it doesn't count.
+        seen = colors > 0
+        if count > colors { return }
+    } else {
+        seen = true
+        // Only the lower byte of each number is looked at.
+        if depth < 16 {
+            for i in 0..count {
+                if i % 2 == 0 { key[i] = 0 } else if depth < 8 && key[i] >> depth != 0 { return }
+            }
+        }
+    }
+    push_chunk(mut out, b"tRNS", key)
+}
+
+/// How many colors the palette of a PNG file has.
+priv fn palette_len(file: [u8]) -> u64 {
+    let at: u64 = 8
+    while at + 12 <= file.len() {
+        let len = word(file, at).to_u64()
+        if std.bytes.eq(file[at + 4..at + 8], b"PLTE") { return len / 3 }
+        at += len + 12
+    }
+    0
 }
 
 /// Whether a whole chunk has the right checksum.
@@ -43,6 +86,7 @@ priv fn mended_png(file: [u8]) -> Option<Vec<u8>> {
     let out = file[..8].to_vec()
     let data: Vec<u8> = []
     let need: u64 = 0
+    let clear = false
     let at: u64 = 8
     while at + 12 <= file.len() {
         let end = at + word(file, at).to_u64() + 12
@@ -57,8 +101,10 @@ priv fn mended_png(file: [u8]) -> Option<Vec<u8>> {
             if body.len() != 13 { return .None }
             need = png_size(body)
             out.push_bytes(file[at..end])
-        } else if std.bytes.eq(name, b"PLTE") || !body.is_empty() && std.bytes.eq(name, b"tRNS") {
+        } else if std.bytes.eq(name, b"PLTE") {
             out.push_bytes(file[at..end])
+        } else if std.bytes.eq(name, b"tRNS") {
+            push_clear(mut out, mut clear, body)
         }
         at = end
     }
