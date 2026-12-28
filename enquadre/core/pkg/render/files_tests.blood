@@ -1,0 +1,56 @@
+namespace render
+
+test "lossless files give the same pixels back" {
+    let source = picture(37, 21)
+    for x in 0u32..37 { fill_span(mut source, 3, x, x + 1, rgba(x.to_u8(), 9, 200, (x * 7).to_u8())) }
+    for format in [Format.Png, Format.Webp] {
+        let again = decode(encode(source, format, 90)?)?
+        assert again.w == 37 && again.h == 21
+        assert again.pixels == source.pixels
+    }
+}
+
+test "jpeg flattens transparency onto white" {
+    let clear = blank(16, 16)
+    let again = decode(encode(clear, .Jpeg, 92)?)?
+    assert again.pixels == filled(16, 16, WHITE).pixels
+    // Half-transparent black over white, rounded down.
+    assert at(on_white(filled(1, 1, 0x80000000)), 0, 0) == 0xff7f7f7f
+    // Any quality is held between 1 and 100.
+    assert encode(solid(16, 16), .Jpeg, 0)? == encode(solid(16, 16), .Jpeg, 1)?
+    assert encode(solid(16, 16), .Jpeg, 4000)? == encode(solid(16, 16), .Jpeg, 100)?
+}
+
+test "only the formats the app opens are read" {
+    let source = picture(12, 8)
+    assert decode(image.bmp_encode(source)?)?.pixels == source.pixels
+    let gray = solid(12, 8)
+    assert decode(image.gif_encode(gray)?)?.pixels == gray.pixels
+    assert !opens(std.bytes.of_str("P6 1 1 255 abc"))
+    assert !opens([])
+}
+
+priv fn opens(file: [u8]) -> bool { (try decode(file)).ok().is_some() }
+
+test "damaged files are errors" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for format in Format.all() {
+        let file = encode(picture(20, 14), format, 80)?
+        for _ in 0..30 {
+            let bad = file.clone()
+            for _ in 0..1 + rng.below(5) { bad[rng.below(bad.len())] = rng.next().to_u8() }
+            if rng.below(3) == 0 { bad.truncate(rng.below(bad.len())) }
+            if (try decode(bad)).ok() is .Some(img) { assert is_image(img.w, img.h, img.pixels) }
+        }
+    }
+}
+
+test "pixels that don't fit their size are not encoded" {
+    assert encode_pixels(3, 3, [0, 0, 0, 0], .Png, 90) is .None
+    assert encode_pixels(1, 1, [1, 2, 3, 255], .Png, 90) is .Some(_)
+}
+
+test "formats name themselves" {
+    assert [f.label() for f in Format.all()] == ["PNG", "JPEG", "WebP"]
+    assert [f.extension() for f in Format.all()] == ["png", "jpg", "webp"]
+}

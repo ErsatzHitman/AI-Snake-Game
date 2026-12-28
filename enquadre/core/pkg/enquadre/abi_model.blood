@@ -1,0 +1,138 @@
+/// Exports of the `model` package. The app reaches the model through the editor; these let the
+/// bindings' tests and Tear hold the shared types and their geometry to account on their own.
+///
+/// Every argument is JSON unless it is a number. Bad JSON gets false (or -1) and no output.
+namespace enquadre
+
+@export("enq_model_document_new")
+pub fn model_document_new(
+    width: u32,
+    height: u32,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(model.Document.new(width, height)))) }
+    }
+    true
+}
+
+/// Decodes a document and emits it again.
+@export("enq_model_document_echo")
+pub fn model_document_echo(
+    json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(d) = model_decode<model.Document>(json) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(d))) }
+    }
+    true
+}
+
+/// Rotates or flips the document of a `width` x `height` capture and emits it.
+@export("enq_model_document_turn")
+pub fn model_document_turn(
+    json: [u8],
+    flip: bool,
+    width: u32,
+    height: u32,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(d) = model_decode<model.Document>(json) else { return false }
+    let size = d.orient(width, height).size()
+    if flip { d.flip(size) } else { d.rotate(size) }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(d))) }
+    }
+    true
+}
+
+/// Emits the point `(x, y)` mapped from source to oriented space, or back when `inverse`.
+@export("enq_model_orient")
+pub fn model_orient(
+    json: [u8],
+    x: f32,
+    y: f32,
+    inverse: bool,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(o) = model_decode<model.Orient>(json) else { return false }
+    let p = model.pt(x, y)
+    let mapped = if inverse { o.inv(p) } else { o.fwd(p) }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(mapped))) }
+    }
+    true
+}
+
+/// What [[model.Shape]] says about one shape whose text measures `text_w` x `text_h`.
+@derive(std.Json)
+priv struct ModelFacts {
+    bounds: model.Rect
+    rect: Option<model.Rect>
+    handles: Vec<model.Pt>
+    visible: bool
+}
+
+@export("enq_model_shape_facts")
+pub fn model_shape_facts(
+    json: [u8],
+    text_w: f32,
+    text_h: f32,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(s) = model_decode<model.Shape>(json) else { return false }
+    let text = model.Size { w: text_w, h: text_h }
+    let facts = ModelFacts { bounds: s.bounds({ _, _ => text }), rect: s.rect(), handles: s.handles(), visible: s.is_visible() }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(facts))) }
+    }
+    true
+}
+
+/// 1 when `(x, y)` touches the shape, 0 when it misses, -1 for bad JSON.
+@export("enq_model_shape_hit")
+pub fn model_shape_hit(json: [u8], x: f32, y: f32, tolerance: f32, text_w: f32, text_h: f32) -> i32 {
+    let .Some(s) = model_decode<model.Shape>(json) else { return -1 }
+    let text = model.Size { w: text_w, h: text_h }
+    if s.hit(model.pt(x, y), tolerance, { _, _ => text }) { 1 } else { 0 }
+}
+
+/// The arguments of [[model.Shape.drag_handle]].
+@derive(std.Json)
+priv struct ModelDrag {
+    shape: model.Shape
+    index: u64
+    fixed: model.Pt
+    from: model.Pt
+    to: model.Pt
+    orient: model.Orient
+    bitmap_width: u32
+    bitmap_height: u32
+}
+
+/// Takes a [[ModelDrag]] and emits the resized shape.
+@export("enq_model_shape_drag")
+pub fn model_shape_drag(
+    json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(d) = model_decode<ModelDrag>(json) else { return false }
+    let s = d.shape.clone()
+    s.drag_handle(d.index, d.fixed, d.from, d.to, d.orient, (d.bitmap_width, d.bitmap_height))
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(s))) }
+    }
+    true
+}
+
+priv fn model_decode<T: std.Json>(json: [u8]) -> Option<T> {
+    let .Ok(text) = try std.text.from_utf8_slice(json) else { return .None }
+    (try std.json.decode<T>(text)).ok()
+}

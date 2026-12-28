@@ -1,0 +1,54 @@
+namespace config
+
+test "finds links bare and in JSON" {
+    assert link_in("https://x.dev/a.png\n") == .Some("https://x.dev/a.png")
+    assert link_in(r#"{"files":["https:\/\/img.example.com\/Ab3.png"],"ok":true}"#) == .Some("https://img.example.com/Ab3.png")
+    assert link_in("uploaded") is .None && link_in("") is .None
+}
+
+test "keeps the first link and its commas" {
+    assert link_in("http://example.com/a,b.png https://example.com/help") == .Some("http://example.com/a,b.png")
+    assert link_in("ok https://b/1 http://a/2") == .Some("https://b/1")
+    assert link_in("<a href='http://é.example/ü'>") == .Some("http://é.example/ü")
+    assert link_in("see http://\u{a0}x") == .Some("http://")
+    assert link_in("xhttp://a\u{3000}b") == .Some("http://a")
+}
+
+priv fn sh(line: str) -> ShellLine { ShellLine { program: "sh", flag: "-c", line: line.clone() } }
+
+test "the image replaces its placeholder or goes last" {
+    assert shell_line(.Linux, "curl -F file=@{file} x", "/tmp/a b.png") == sh("curl -F file=@'/tmp/a b.png' x")
+    assert shell_line(.Macos, "echo", "/tmp/it's.png") == sh(r"echo '/tmp/it'\''s.png'")
+    assert shell_line(.Linux, "cmp {file} {file}", "a") == sh("cmp 'a' 'a'")
+    let windows = shell_line(.Windows, "echo", r"C:\it's & co.png")
+    assert windows == ShellLine { program: "cmd", flag: "/C", line: r#"echo "C:\it's & co.png""# }
+}
+
+test "a file name holding the placeholder is used once" {
+    assert shell_line(.Linux, "echo {file}", "/{file}.png").line == "echo '/{file}.png'"
+}
+
+test "a failed command reports its first error line" {
+    assert command_outcome(true, "https://a.b/c", "warning") == .Ok(.Some("https://a.b/c"))
+    assert command_outcome(true, "", "") == .Ok(.None)
+    assert command_outcome(false, "https://a.b/c", " curl: (6) no host \nmore") == .Err("curl: (6) no host")
+    assert command_outcome(false, "", "") == .Err("the command failed")
+    assert command_outcome(false, "", "\nmore") == .Err("")
+}
+
+test "failure message states what failed and what to check" {
+    assert command_failed("upload failed") == "After-capture command failed: upload failed. Check the After capture command in Settings."
+    assert command_failed(" curl timed out... ") == "After-capture command failed: curl timed out. Check the After capture command in Settings."
+    assert command_failed("   ") == "After-capture command failed. Check the After capture command in Settings."
+    assert command_failed("...") == command_failed("")
+}
+
+test "a typed command is one line" {
+    assert command_setting("  curl x ") == .Ok(.Some("curl x"))
+    assert command_setting(" \t") == .Ok(.None)
+    for typed in ["a\nb", "a\r", "\n"] {
+        assert command_setting(typed) == .Err("Paste a single-line command. The current command was not changed.")
+    }
+    assert Settings {}.command() is .None && Settings { after: .Some("  ") }.command() is .None
+    assert Settings { after: .Some(" x ") }.command() == .Some(" x ")
+}

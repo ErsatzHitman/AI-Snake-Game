@@ -1,0 +1,179 @@
+namespace render
+
+test "frames draw what the original draws" {
+    let presets: [u64] = [
+        0xb545cc6601d86c04, 0x66f8f922d05ec235, 0x81caab2c1ba63eff, 0x05c43284c9db10eb, 0xdf07b0a5f6ac0f06
+        0x411cfbc01075559f, 0xa3ab6f3d9fb9b88d, 0x87c967bc724b7525, 0x6d8d282b59d19c42, 0xccab3e12a1945a1b
+    ]
+    let r = stocked()?
+    for i in 0..presets.len() {
+        let out = output(mut r, picture(64, 48), document([], frame_of(.Preset { index: i }, 9.0, 8.0, true)))?
+        std.test.assert_eq("preset $i", hash(out.pixels), presets[i])
+    }
+    let solid = output(mut r, picture(64, 48), document([], frame_of(.Solid { color: model.rgb(0x010203) }, 70.0, 14.5, true)))?
+    assert hash(solid.pixels) == 0xbb69c725f2ada7d8
+    let sweep = frame_of(.Gradient { from: 0xff8800, to: 0x0044cc, angle: 135 }, 20.0, 6.0, false)
+    assert hash(output(mut r, picture(64, 48), document([], sweep))?.pixels) == 0x182715d401959cfe
+}
+
+test "framed shapes draw what the original draws" {
+    let r = stocked()?
+    let all = specimens()
+    let out = output(mut r, picture(64, 48), document(all, frame_of(.Preset { index: 3 }, 40.0, 12.0, true)))?
+    assert out.w == 144 && out.h == 128
+    assert hash(out.pixels) == 0x6fd16b8700dee240
+    let mixed = [all[10].clone(), all[14].clone(), all[0].clone()]
+    let out = output(mut r, picture(64, 48), document(mixed, frame_of(.None, 10.0, 12.0, true)))?
+    assert hash(out.pixels) == 0xd84e06ab6e036623
+}
+
+test "the drag backdrop draws what the original draws" {
+    let .Some(a) = preview_backdrop(400, 300, frame_of(.Preset { index: 4 }, 64.0, 20.0, true)) else { fail std.NotFound {} }
+    assert a.w == 160 && a.h == 120
+    assert hash(a.pixels) == 0x5531a56e02029842
+    let .Some(b) = preview_backdrop(90, 120, frame_of(.None, 12.0, 99.0, true)) else { fail std.NotFound {} }
+    assert hash(b.pixels) == 0xa06057f92db11075
+    assert preview_backdrop(0, 5, no_frame()) is .None
+    assert preview_backdrop(5, 5, frame_of(.None, -1.0, 0.0, true)) is .None
+}
+
+test "the drag shadow uses the finished frame's geometry" {
+    let scale: f32 = 160.0 / 2560.0
+    let near = shadow_layers(32, scale)
+    assert near[0] == Shadow { blur: 19.0 * scale, offset: 6.0 * scale, opacity: 0.3 }
+    assert near[1] == Shadow { blur: 3.0 * scale, offset: scale, opacity: 0.2 }
+    for padding in [1u32, 32, 63, 64, 96, 154, 400] {
+        let step = backdrop_step(padding).to_f32()
+        let full = shadow_layers(padding, 1.0 / step)
+        let small = shadow_layers(padding, scale)
+        for i in 0u64..2 {
+            assert small[i].blur == full[i].blur * step * scale
+            assert small[i].offset == full[i].offset * step * scale
+            assert small[i].opacity == full[i].opacity
+        }
+    }
+}
+
+test "a frame adds padding and keeps transparent corners" {
+    let r = renderer()?
+    let out = output(mut r, solid(100, 60), document([], frame_of(.None, 10.0, 8.0, false)))?
+    assert out.w == 120 && out.h == 80
+    assert at(out, 0, 0) >> 24 == 0
+    assert at(out, 10, 10) >> 24 == 0
+    assert at(out, 60, 40) == GRAY
+}
+
+test "a square frame keeps the source opaque" {
+    let r = renderer()?
+    let out = output(mut r, solid(10, 6), document([], frame_of(.None, 2.0, 0.0, false)))?
+    assert at(out, 1, 2) == 0
+    assert at(out, 2, 2) == GRAY
+    assert at(out, 6, 4) == GRAY
+}
+
+test "skipping the covered backdrop changes nothing" {
+    let r = renderer()?
+    let frame = frame_of(.Preset { index: 2 }, 128.0, 24.0, true)
+    let out = output(mut r, solid(300, 200), document([], frame))?
+    let full = backdrop(556, 456, 128, 24.0, frame, .None)
+    let expected = image.Image { w: 556, h: 456, pixels: full.pixels.clone() }
+    lay(mut expected, solid(300, 200), 128)
+    cut_corners(mut expected, full, 128, 300, 200, 24.0)
+    assert out.pixels == expected.pixels
+}
+
+test "changing the frame's settings draws a new backdrop" {
+    let r = renderer()?
+    let a = document([], frame_of(.Solid { color: model.rgb(0x112233) }, 6.0, 2.0, false))
+    let b = document([], frame_of(.Solid { color: model.rgb(0x445566) }, 6.0, 2.0, false))
+    let first = output(mut r, solid(20, 20), a)?
+    assert at(first, 0, 0) == 0xff332211
+    assert at(output(mut r, solid(20, 20), b)?, 0, 0) == 0xff665544
+    assert output(mut r, solid(20, 20), a)?.pixels == first.pixels
+}
+
+test "pasted pixels respect rounded corners, and ink over the padding" {
+    let r = renderer()?
+    assert r.add_layer(1, 40, 40, filled(40, 40, RED).pixels.clone())
+    let frame = frame_of(.None, 5.0, 12.0, false)
+    let pasted = shape(.Image { rect: box(0.0, 0.0, 40.0, 40.0), layer: 1 }, 0, 0.0)
+    let expected = output(mut r, filled(40, 40, RED), document([], frame))?
+    assert output(mut r, solid(40, 40), document([pasted.clone()], frame))?.pixels == expected.pixels
+    let ink = shape(.Pen([model.pt(-4.0, 20.0), model.pt(20.0, 20.0)]), 0x00ff00, 4.0)
+    let out = output(mut r, solid(40, 40), document([ink, pasted], frame))?
+    assert at(out, 2, 25) == 0xff00ff00
+    for y in 0u32..50 {
+        if y >= 22 && y <= 28 { continue }
+        for x in 0u32..50 { assert at(out, x, y) == at(expected, x, y) }
+    }
+    assert at(out, 25, 5) == RED && at(out, 25, 25) == RED
+}
+
+test "text respects rounding above and below annotations" {
+    let r = renderer()?
+    let text = shape(.Text { at: model.pt(0.0, 0.0), text: "HH", background: .None }, 0xff0000, 5.0)
+    let frame = frame_of(.None, 4.0, 40.0, false)
+    let plain = output(mut r, solid(80, 80), document([text.clone()], no_frame()))?
+    let expected = output(mut r, plain, document([], frame))?
+    assert output(mut r, solid(80, 80), document([text.clone()], frame))?.pixels == expected.pixels
+    let dot = shape(.Pen([model.pt(-2.0, 40.0)]), 0x00ff00, 2.0)
+    let out = output(mut r, solid(80, 80), document([dot, text], frame))?
+    for y in 0u32..35 {
+        for x in 0u32..88 { assert at(out, x, y) == at(expected, x, y) }
+    }
+    assert has_ink(out.pixels, RED)
+}
+
+test "corner filters keep the hidden source out of the padding" {
+    let r = renderer()?
+    for style in [model.RedactStyle.Pixelate, model.RedactStyle.Blur] {
+        let corner = shape(.Redact { rect: box(-1.0, -1.0, 3.0, 3.0), style, strength: 0.0, outside: false }, 0, 4.0)
+        let out = output(mut r, solid(40, 40), document([corner], frame_of(.None, 5.0, 12.0, false)))?
+        for y in 4u32..7 {
+            for x in 4u32..7 { assert at(out, x, y) == 0 }
+        }
+    }
+}
+
+test "a layer in the opposite corner keeps filtered pixels" {
+    let r = renderer()?
+    assert r.add_layer(1, 8, 8, filled(8, 8, RED).pixels.clone())
+    for style in [model.RedactStyle.Pixelate, model.RedactStyle.Blur] {
+        let corner = shape(.Redact { rect: box(0.0, 0.0, 12.0, 12.0), style, strength: 0.0, outside: false }, 0, 4.0)
+        let pasted = shape(.Image { rect: box(32.0, 32.0, 8.0, 8.0), layer: 1 }, 0, 0.0)
+        let frame = frame_of(.None, 5.0, 12.0, false)
+        let before = output(mut r, solid(40, 40), document([corner.clone()], frame))?
+        let after = output(mut r, solid(40, 40), document([corner, pasted], frame))?
+        for y in 5u32..17 {
+            for x in 5u32..17 { assert at(before, x, y) == at(after, x, y) }
+        }
+    }
+}
+
+test "filters under a pasted layer sample the full frame" {
+    let r = renderer()?
+    assert r.add_layer(1, 400, 400, solid(400, 400).pixels.clone())
+    let frame = frame_of(.Preset { index: 2 }, 4.0, 3.0, false)
+    let full = backdrop(408, 408, 4, 3.0, frame, .None)
+    let clear = box(150.0, 150.0, 100.0, 100.0)
+    for style in [model.RedactStyle.Pixelate, model.RedactStyle.Blur] {
+        let filter = shape(.Redact { rect: clear, style, strength: 1.0, outside: true }, 0, 4.0)
+        let pasted = shape(.Image { rect: box(0.0, 0.0, 400.0, 400.0), layer: 1 }, 0, 0.0)
+        let expected = image.Image { w: 408, h: 408, pixels: full.pixels.clone() }
+        lay(mut expected, solid(400, 400), 4)
+        let outside = image.Image { w: 408, h: 408, pixels: full.pixels.clone() }
+        redact(mut outside, clear.offset(model.pt(4.0, 4.0)), style, redaction_cell(1.0, 400.0), true)
+        cut_corners(mut expected, outside, 4, 400, 400, 3.0)
+        let out = output(mut r, solid(400, 400), document([filter, pasted], frame))?
+        assert at(out, 4, 4) == at(expected, 4, 4)
+    }
+}
+
+test "ink crosses from the frame to the image" {
+    let r = renderer()?
+    let ink = shape(.Pen([model.pt(-6.0, 10.0), model.pt(8.0, 10.0)]), 0x00ff00, 4.0)
+    let out = output(mut r, solid(20, 20), document([ink], frame_of(.Gradient { from: 0xff0000, to: 0x0000ff, angle: 90 }, 8.0, 0.0, false)))?
+    assert at(out, 0, 0) == RED
+    assert at(out, 35, 0) == 0xffff0000
+    for x in 3u32..15 { assert at(out, x, 18) == 0xff00ff00 }
+}

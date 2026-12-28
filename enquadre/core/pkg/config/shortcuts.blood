@@ -1,0 +1,454 @@
+/// Global shortcut parsing, formatting, validation, and platform virtual-key conversion.
+///
+/// Shortcuts are stored as accelerators ("shift+super+KeyS"). macOS and Linux store their main
+/// shortcut that way too; Windows stores it as `(modifiers, virtual key)` for RegisterHotKey and
+/// converts with [[to_virtual_key]] and [[from_virtual_key]], so quick shortcuts share one string
+/// representation across every platform.
+namespace config
+
+/// Ctrl+Print Screen, ShareX's region-capture key. Bare Print Screen is the classic choice
+/// (Greenshot, Lightshot), but since Windows 11 23H2 it opens the Snipping Tool by default and a
+/// registered hotkey on it silently never fires; Ctrl+Print Screen always reaches us.
+pub const DEFAULT_KEY: VirtualKey = VirtualKey { mods: 0x2, key: 0x2c }
+
+/// The default capture shortcut on macOS and Linux. Cinnamon reserves Super shortcuts;
+/// Ctrl+Shift+F9 avoids its desklets binding.
+pub fn default_hotkey(platform: Platform) -> str {
+    if platform is .Macos { "super+shift+Digit1" } else { "control+shift+F9" }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Mods {
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    /// The Windows, Command or Super key.
+    pub meta: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PhysicalKey {
+    pub code: str
+    pub mods: Mods
+}
+
+/// One key-down event: the key's name in lower case ("f5", "pageup"), as the layout gives it.
+@derive(Eq, Show, std.Json)
+pub struct KeyPress {
+    pub key: str
+    pub mods: Mods
+    /// The key's code and raw modifiers, when the windowing system tells them. They keep top-row
+    /// digits on `Digit0`..`Digit9` with Shift, where the layout would make "!" of Shift+1.
+    pub physical: Option<PhysicalKey> = .None
+}
+
+/// A key press as an accelerator, or why it can't be one.
+pub fn accelerator(platform: Platform, press: KeyPress) -> Answer<str> {
+    let (code, m): (str, Mods) = if press.physical is .Some(p) {
+        (p.code.clone(), p.mods)
+    } else {
+        let .Some(code) = code_of(press.key) else { return .Err("That key can't be a global shortcut.") }
+        (code.clone(), press.mods)
+    }
+    let out = ""
+    if m.ctrl { out.push("ctrl+") }
+    if m.alt { out.push("alt+") }
+    if m.shift { out.push("shift+") }
+    if m.meta { out.push("super+") }
+    if out.is_empty() && !works_alone(platform, code) {
+        return .Err("Add a modifier key: that key is needed for typing.")
+    }
+    out.push(code)
+    .Ok(out)
+}
+
+priv fn code_of(key: str) -> Option<str> {
+    if key.len() == 1 {
+        let c = key.byte(0)
+        if std.text.is_ascii_alpha(c) { return .Some("Key${std.text.ascii_upper_str(key)}") }
+        if std.text.is_ascii_digit(c) { return .Some("Digit$key") }
+        return .None
+    }
+    if key.starts_with("f") {
+        for n in 1u64..=24 { if key == "f$n" { return .Some("F$n") } }
+        return .None
+    }
+    match key {
+        "space" => .Some("Space")
+        // With a modifier only (works_alone leaves it out); the old Windows shortcut dialog
+        // allowed Ctrl+Backspace, so saved shortcuts can hold it.
+        "backspace" => .Some("Backspace")
+        "delete" => .Some("Delete")
+        "insert" => .Some("Insert")
+        "home" => .Some("Home")
+        "end" => .Some("End")
+        "pageup" => .Some("PageUp")
+        "pagedown" => .Some("PageDown")
+        "up" => .Some("ArrowUp")
+        "down" => .Some("ArrowDown")
+        "left" => .Some("ArrowLeft")
+        "right" => .Some("ArrowRight")
+        "printscreen" | "print" => .Some("PrintScreen")
+        _ => .None
+    }
+}
+
+/// Keys nothing types with. Windows also allows the navigation keys (people pick Delete); macOS
+/// and Linux desktops use them too much.
+priv fn works_alone(platform: Platform, code: str) -> bool {
+    if code.starts_with("F") || code == "PrintScreen" || code == "Insert" { return true }
+    platform is .Windows && code is "Delete" | "Home" | "End" | "PageUp" | "PageDown"
+}
+
+/// `part` of an accelerator with the modifiers' other names replaced.
+priv fn canonical_part(platform: Platform, part: str) -> str {
+    let part = trimmed(part)
+    match std.text.ascii_lower_str(part) {
+        "control" => "ctrl"
+        "option" => "alt"
+        "cmd" | "command" | "meta" => "super"
+        "cmdorctrl" | "cmdorcontrol" | "commandorctrl" | "commandorcontrol" => if platform is .Macos { "super" } else { "ctrl" }
+        _ => part
+    }
+}
+
+/// A shortcut as shown in menus and the settings window: "Shift+Cmd+1" on macOS,
+/// "Shift+Super+S" on Linux, "Shift+Win+S" on Windows.
+pub fn hotkey_label(platform: Platform, accelerator: str) -> str {
+    let labels: Vec<str> = []
+    for part in accelerator.split("+") {
+        let part = std.text.ascii_lower_str(canonical_part(platform, part))
+        labels.push(match part {
+            "super" => match platform {
+                .Macos => "Cmd"
+                .Windows => "Win"
+                .Linux => "Super"
+            }
+            "ctrl" => "Ctrl"
+            "alt" => if platform is .Macos { "Option" } else { "Alt" }
+            "shift" => "Shift"
+            _ => key_label(part)
+        })
+    }
+    std.text.join(labels, "+")
+}
+
+/// A lower-case key code without its "key" or "digit", and with a capital first letter.
+priv fn key_label(code: str) -> str {
+    let from: u64 = 0
+    while code[from..].starts_with("key") { from += 3 }
+    if code[from..].starts_with("digit") { from += 5 }
+    let label = ""
+    for c in code[from..].chars() {
+        if label.is_empty() { label.push_scalar(std.text.upper_char(c)) } else { label.push_scalar(c) }
+    }
+    label
+}
+
+/// The main capture shortcut as an accelerator. None on Windows for a saved key without a name.
+pub fn main_accelerator(platform: Platform, s: Settings) -> Option<str> {
+    if platform is .Windows { return from_virtual_key(s.shortcut ?? DEFAULT_KEY) }
+    .Some(s.hotkey.clone() ?? default_hotkey(platform))
+}
+
+/// The main capture shortcut as the settings window shows it. On Windows a saved key that
+/// [[from_virtual_key]] has no name for (set in the settings file by hand) shows under Windows'
+/// own name for it, `key_name`, as in the tray menu, so the key caps are never blank.
+pub fn main_label(platform: Platform, s: Settings, key_name: Option<str>) -> str {
+    if main_accelerator(platform, s) is .Some(keys) { return hotkey_label(platform, keys) }
+    virtual_key_label(s.shortcut ?? DEFAULT_KEY, key_name)
+}
+
+/// A Windows shortcut as the tray menu shows it: modifiers in Windows' usual order, then the key
+/// under the name `GetKeyNameText` has for it.
+pub fn virtual_key_label(k: VirtualKey, key_name: Option<str>) -> str {
+    let out = ""
+    if k.mods & 0x2 != 0 { out.push("Ctrl+") }
+    if k.mods & 0x1 != 0 { out.push("Alt+") }
+    if k.mods & 0x4 != 0 { out.push("Shift+") }
+    if k.mods & 0x8 != 0 { out.push("Win+") }
+    let name = key_name.clone() ?? ""
+    if !name.is_empty() {
+        out.push(name)
+    } else if k.key == DEFAULT_KEY.key {
+        // GetKeyNameText has no name for Print Screen on some layouts.
+        out.push("Print Screen")
+    } else {
+        out.push("Key ${k.key}")
+    }
+    out
+}
+
+/// Whether two accelerators are the same shortcut. One that can't be registered equals nothing.
+pub fn same_accelerator(platform: Platform, left: str, right: str) -> bool {
+    if platform is .Windows {
+        let .Some(key) = to_virtual_key(left) else { return false }
+        return to_virtual_key(right) == .Some(key)
+    }
+    let .Some(key) = parse_hotkey(platform, left) else { return false }
+    parse_hotkey(platform, right) == .Some(key)
+}
+
+/// A quick shortcut: the saved one, or the main shortcut plus a modifier it doesn't already use
+/// (the macOS and Linux defaults already hold Shift): the first of Shift, Alt and Ctrl for quick
+/// copy, the second for quick save, so the two defaults never collide.
+pub fn quick_accelerator(platform: Platform, s: Settings, trigger: Trigger) -> Option<str> {
+    let saving = trigger is .Save
+    let own = if saving { s.save_shortcut.clone() } else { s.copy_shortcut.clone() }
+    if own.is_some() { return own }
+    quick_default(platform, main_accelerator(platform, s)?, if saving { 1 } else { 0 })
+}
+
+priv fn quick_default(platform: Platform, main: str, nth: u64) -> Option<str> {
+    let used = [std.text.ascii_lower_str(canonical_part(platform, part)) for part in main.split("+")]
+    let spare: u64 = 0
+    for extra in ["shift", "alt", "ctrl"] {
+        if !used.contains(extra) {
+            if spare == nth { return .Some("$extra+$main") }
+            spare += 1
+        }
+    }
+    .None
+}
+
+/// Why `candidate`, the settings with a new main shortcut, can't be kept. The quick shortcuts
+/// without keys of their own derive from the main one, so they are derived again here, as the
+/// tray will when it registers them: each enabled Own one must still get keys (a main shortcut
+/// with two or three modifiers leaves too few spare ones), and no two enabled shortcuts may be
+/// the same.
+pub fn main_shortcut_problem(platform: Platform, candidate: Settings) -> Option<str> {
+    let taken: Vec<str> = []
+    if main_accelerator(platform, candidate) is .Some(main) { taken.push(main.clone()) }
+    for trigger in [Trigger.Copy, .Save] {
+        let quick = if trigger is .Save { candidate.quick_save } else { candidate.quick_copy }
+        if !(quick is .Own) { continue }
+        let .Some(keys) = quick_accelerator(platform, candidate, trigger) else {
+            let name = if trigger is .Save { "Quick save" } else { "Quick copy" }
+            return .Some("$name would have no shortcut left. Give it its own keys first, or pick a main shortcut with fewer modifiers.")
+        }
+        for i in 0..taken.len() {
+            if !same_accelerator(platform, taken[i], keys) { continue }
+            if i == 0 { return .Some("That shortcut is already taken here.") }
+            return .Some("Quick copy and quick save would both be ${hotkey_label(platform, keys)}.")
+        }
+        taken.push(keys.clone())
+    }
+    .None
+}
+
+/// Why `keys` can't be the shortcut for quick `trigger`: it is the main shortcut, or the other
+/// quick shortcut while that one has keys of its own. (A new main shortcut is checked by
+/// [[main_shortcut_problem]], which also re-derives the quick ones.)
+pub fn shortcut_conflict(platform: Platform, s: Settings, trigger: Trigger, keys: str) -> Option<str> {
+    if main_accelerator(platform, s) is .Some(main) {
+        if same_accelerator(platform, keys, main) { return .Some("That's the main capture shortcut.") }
+    }
+    for other in [Trigger.Copy, .Save] {
+        let mode = if other is .Save { s.quick_save } else { s.quick_copy }
+        if other == trigger || !(mode is .Own) { continue }
+        if quick_accelerator(platform, s, other) is .Some(theirs) {
+            if same_accelerator(platform, keys, theirs) { return .Some("That shortcut is already taken here.") }
+        }
+    }
+    .None
+}
+
+/// Settings with `keys` as the capture shortcut. The caller has already registered them for a
+/// moment, which tells whether the system or another app holds them. Call it inside the write, on
+/// the file as it is then: another Settings window may have changed the quick shortcuts since.
+pub fn with_main_shortcut(platform: Platform, s: Settings, keys: str) -> Answer<Settings> {
+    let candidate = s.clone()
+    if platform is .Windows {
+        candidate.shortcut = to_virtual_key(keys)
+        if candidate.shortcut is .None { return .Err(shortcut_taken(platform, keys)) }
+    } else {
+        if parse_hotkey(platform, keys) is .None { return .Err(shortcut_taken(platform, keys)) }
+        candidate.hotkey = .Some(keys.clone())
+    }
+    if main_shortcut_problem(platform, candidate) is .Some(problem) { return .Err(problem.clone()) }
+    .Ok(candidate)
+}
+
+/// Settings with quick `trigger` on its own shortcut: `keys` if given, else the one it has or
+/// derives. Call it inside the write, like [[with_main_shortcut]].
+pub fn with_own_shortcut(platform: Platform, s: Settings, trigger: Trigger, keys: Option<str>) -> Answer<Settings> {
+    let candidate = s.clone()
+    if trigger is .Save {
+        if keys.is_some() { candidate.save_shortcut = keys.clone() }
+        candidate.quick_save = .Own
+    } else {
+        if keys.is_some() { candidate.copy_shortcut = keys.clone() }
+        candidate.quick_copy = .Own
+    }
+    let .Some(own) = quick_accelerator(platform, candidate, trigger) else {
+        return .Err("Record a shortcut to turn on Own shortcut.")
+    }
+    if shortcut_conflict(platform, candidate, trigger, own) is .Some(problem) { return .Err(problem.clone()) }
+    .Ok(candidate)
+}
+
+/// What the settings window says when registering `keys` fails.
+pub fn shortcut_taken(platform: Platform, keys: str) -> str {
+    let owner = if platform is .Windows { "Windows" } else { "the system" }
+    "${hotkey_label(platform, keys)} is taken by $owner or another app."
+}
+
+/// What the tray says when it can't register the shortcut labelled `main`. The default stands in
+/// for it if that could be registered: `standing_in` is its label.
+pub fn main_taken(platform: Platform, main: str, standing_in: Option<str>) -> str {
+    if standing_in is .Some(other) {
+        return "The capture shortcut $main is taken, so $other captures for now. Choose another in Settings."
+    }
+    let now = if platform is .Windows { "" } else { " now" }
+    "The capture shortcut $main is taken$now. Choose another in Settings."
+}
+
+/// The sentence under the shortcuts in the settings window.
+pub fn main_shortcut_hint(s: Settings) -> str {
+    let actions = s.quick_actions(.Main)
+    let what = match (actions.copy, actions.save) {
+        (true, true) => "copies and saves the selection as soon as you let go"
+        (true, false) => "copies the selection as soon as you let go"
+        (false, true) => "saves the selection to the save folder as soon as you let go"
+        (false, false) => "shows Copy, Save and Edit under the selection"
+    }
+    "The main shortcut $what."
+}
+
+/// The virtual key of an accelerator's part, for the keys [[accelerator]] accepts.
+priv fn virtual_key_of(name: str) -> Option<u32> {
+    let name = std.text.ascii_lower_str(name)
+    if name.len() == 4 && name.starts_with("key") && std.text.is_ascii_lower(name.byte(3)) {
+        return .Some(std.text.ascii_upper(name.byte(3)).to_u32())
+    }
+    if name.len() == 6 && name.starts_with("digit") && std.text.is_ascii_digit(name.byte(5)) {
+        return .Some(name.byte(5).to_u32())
+    }
+    for (known, vk) in NAMED_KEYS { if std.text.ascii_lower_str(known) == name { return .Some(vk) } }
+    for n in 1u32..=24 { if name == "f$n" { return .Some(0x6f + n) } }
+    .None
+}
+
+priv const NAMED_KEYS: [(str, u32); 13] = [
+    ("Backspace", 0x08), ("Space", 0x20), ("PageUp", 0x21), ("PageDown", 0x22), ("End", 0x23), ("Home", 0x24),
+    ("ArrowLeft", 0x25), ("ArrowUp", 0x26), ("ArrowRight", 0x27), ("ArrowDown", 0x28),
+    ("PrintScreen", 0x2c), ("Insert", 0x2d), ("Delete", 0x2e),
+]
+
+/// An accelerator as RegisterHotKey's modifiers and virtual key.
+pub fn to_virtual_key(accelerator: str) -> Option<VirtualKey> {
+    let mods: u32 = 0
+    let key: Option<u32> = .None
+    for part in accelerator.split("+") {
+        let part = canonical_part(.Windows, part)
+        match std.text.ascii_lower_str(part) {
+            "ctrl" => mods |= 0x2
+            "alt" => mods |= 0x1
+            "shift" => mods |= 0x4
+            "super" => mods |= 0x8
+            _ => key = virtual_key_of(part)
+        }
+    }
+    .Some(VirtualKey { mods, key: key? })
+}
+
+/// RegisterHotKey's modifiers and virtual key as an accelerator, if the key is one it names.
+pub fn from_virtual_key(k: VirtualKey) -> Option<str> {
+    let out = ""
+    if k.mods & 0x2 != 0 { out.push("ctrl+") }
+    if k.mods & 0x1 != 0 { out.push("alt+") }
+    if k.mods & 0x4 != 0 { out.push("shift+") }
+    if k.mods & 0x8 != 0 { out.push("super+") }
+    if (k.key >= 'A' && k.key <= 'Z') || (k.key >= '0' && k.key <= '9') {
+        out.push(if k.key >= 'A' { "Key" } else { "Digit" })
+        out.push_scalar(k.key)
+        return .Some(out)
+    }
+    if k.key >= 0x70 && k.key <= 0x87 { return .Some("${out}F${k.key - 0x6f}") }
+    for (name, vk) in NAMED_KEYS { if vk == k.key { return .Some("$out$name") } }
+    .None
+}
+
+/// A parsed accelerator, as macOS and X11 register it.
+@derive(Eq, Show, std.Json)
+pub struct Hotkey {
+    pub mods: Mods
+    /// The key's code, in its one spelling ("KeyS").
+    pub code: str
+}
+
+/// Reads an accelerator: modifiers first, then one key, in any case and with spaces around the
+/// parts. None when it isn't one.
+pub fn parse_hotkey(platform: Platform, text: str) -> Option<Hotkey> {
+    let parts = text.split("+")
+    let mods = Mods {}
+    if parts.len() == 1 { return .Some(Hotkey { mods, code: key_named(text)?.code.clone() }) }
+    for i in 0..parts.len() {
+        let part = std.text.upper(trimmed(parts[i]))
+        match part {
+            "OPTION" | "ALT" => mods.alt = true
+            "CONTROL" | "CTRL" => mods.ctrl = true
+            "COMMAND" | "CMD" | "SUPER" | "META" => mods.meta = true
+            "SHIFT" => mods.shift = true
+            "COMMANDORCONTROL" | "COMMANDORCTRL" | "CMDORCTRL" | "CMDORCONTROL" => {
+                if platform is .Macos { mods.meta = true } else { mods.ctrl = true }
+            }
+            _ => {
+                let key = key_named(part)?
+                // Something after the key: a second key, or the wrong order.
+                if i + 1 < parts.len() { return .None }
+                return .Some(Hotkey { mods, code: key.code.clone() })
+            }
+        }
+    }
+    .None
+}
+
+priv fn key_named(name: str) -> Option<Key> {
+    let name = std.text.upper(name)
+    if name.is_empty() || name.contains(" ") { return .None }
+    for key in KEYS {
+        if key.names.contains(name) {
+            for known in key.names.split(" ") { if known == name { return .Some(key.clone()) } }
+        }
+    }
+    .None
+}
+
+/// A shortcut in the numbers the platform registers.
+@derive(Copy, Eq, Show, std.Json)
+pub struct NativeKey {
+    /// RegisterHotKey's flags, Carbon's modifiers, or X11's modifier mask.
+    pub mods: u32
+    /// The Windows virtual key, the Carbon virtual key, or the X11 keysym. A macOS media key has
+    /// none (0): it only arrives through an event tap.
+    pub key: u32
+    pub media: bool = false
+}
+
+/// What to register for an accelerator, or none when the platform has no such key.
+pub fn native_key(platform: Platform, accelerator: str) -> Option<NativeKey> {
+    if platform is .Windows {
+        let k = to_virtual_key(accelerator)?
+        return .Some(NativeKey { mods: k.mods, key: k.key })
+    }
+    let hotkey = parse_hotkey(platform, accelerator)?
+    let m = hotkey.mods
+    let key = key_named(hotkey.code)?
+    if platform is .Linux { return .Some(NativeKey { mods: mask(m, 1, 4, 8, 64), key: key.x11? }) }
+    let mods = mask(m, 512, 4096, 2048, 256)
+    if key.mac is .Some(code) { return .Some(NativeKey { mods, key: code }) }
+    if hotkey.code is "MediaPlayPause" | "MediaTrackNext" | "MediaTrackPrevious" | "MediaFastForward" | "MediaRewind" {
+        return .Some(NativeKey { mods, key: 0, media: true })
+    }
+    .None
+}
+
+priv fn mask(m: Mods, shift: u32, ctrl: u32, alt: u32, meta: u32) -> u32 {
+    let out: u32 = 0
+    if m.shift { out |= shift }
+    if m.ctrl { out |= ctrl }
+    if m.alt { out |= alt }
+    if m.meta { out |= meta }
+    out
+}

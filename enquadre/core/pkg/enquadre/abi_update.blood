@@ -1,5 +1,516 @@
 /// Exports of the `update` package.
+///
+/// Every argument is UTF-8 text or, where it says so, JSON. A bad argument gets false (or the
+/// number named below) and no output.
 namespace enquadre
 
-@export("enq_update_ready")
-pub fn update_ready() -> bool { update.ready() }
+priv fn update_text(bytes: [u8]) -> Option<str> { (try std.text.from_utf8_slice(bytes)).ok() }
+
+priv fn update_decode<T: std.Json>(json: [u8]) -> Option<T> {
+    let text = std.text.from_utf8_slice(json) catch { std.Malformed { .. } => return .None }
+    (try std.json.decode<T>(text)).ok()
+}
+
+/// Emits the version in a tag such as `v0.1.3`.
+@export("enq_update_version_parse")
+pub fn update_version_parse(
+    tag_text: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(tag) = update_text(tag_text) else { return false }
+    let .Some(version) = update.Version.parse(tag) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(version))) }
+    }
+    true
+}
+
+/// Compares two JSON versions: -1, 0 or 1, and -2 for bad JSON.
+@export("enq_update_version_order")
+pub fn update_version_order(a_json: [u8], b_json: [u8]) -> i32 {
+    let .Some(a) = update_decode<update.Version>(a_json) else { return -2 }
+    let .Some(b) = update_decode<update.Version>(b_json) else { return -2 }
+    match a.order(b) {
+        .Less => -1,
+        .Equal => 0,
+        .Greater => 1,
+    }
+}
+
+/// Whether the JSON configuration names a server to check.
+@export("enq_update_is_enabled")
+pub fn update_is_enabled(config_json: [u8]) -> bool {
+    let .Some(config) = update_decode<update.Config>(config_json) else { return false }
+    config.is_enabled()
+}
+
+/// Emits `url`, or the releases page if `url` leads anywhere else. Without a releases page that is
+/// nothing.
+@export("enq_update_safe_release_url")
+pub fn update_safe_release_url(
+    config_json: [u8],
+    url_text: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(config) = update_decode<update.Config>(config_json) else { return false }
+    let .Some(url) = update_text(url_text) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(config.safe_release_url(url))) }
+    }
+    true
+}
+
+/// Emits how to fetch the manifest, or gets false when updates are off.
+@export("enq_update_manifest_request")
+pub fn update_manifest_request(
+    config_json: [u8],
+    platform_json: [u8],
+    agent_text: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(config) = update_decode<update.Config>(config_json) else { return false }
+    let .Some(platform) = update_decode<update.Platform>(platform_json) else { return false }
+    let .Some(agent) = update_text(agent_text) else { return false }
+    let .Some(request) = config.manifest_request(platform, agent) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(request))) }
+    }
+    true
+}
+
+/// Emits the manifest in a response, or gets false and emits the error.
+@export("enq_update_manifest_response")
+pub fn update_manifest_response(
+    status: u32,
+    body: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let (ok, text) = match try update.manifest_response(status, body) {
+        .Ok(text) => (true, text),
+        .Err(e) => (false, e.message),
+    }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(text)) }
+    }
+    ok
+}
+
+/// Emits the manifest in `curl`'s output, or gets false and emits the error.
+@export("enq_update_manifest_output")
+pub fn update_manifest_output(
+    output: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let (ok, text) = match try update.manifest_output(output) {
+        .Ok(text) => (true, text),
+        .Err(e) => (false, e.message),
+    }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(text)) }
+    }
+    ok
+}
+
+/// Emits the first line of a tool's error output, or `fallback`.
+@export("enq_update_first_line")
+pub fn update_first_line(
+    output: [u8],
+    fallback_text: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(fallback) = update_text(fallback_text) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(update.first_line(std.text.from_utf8_lossy(output), fallback))) }
+    }
+    true
+}
+
+/// Emits the release in a manifest that is newer than `current`: 1 when there is one, 0 when up to
+/// date, -1 with the error for a bad manifest, and -2 for bad arguments.
+@export("enq_update_evaluate")
+pub fn update_evaluate(
+    config_json: [u8],
+    current_json: [u8],
+    manifest: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> i32 {
+    let .Some(config) = update_decode<update.Config>(config_json) else { return -2 }
+    let .Some(current) = update_decode<update.Version>(current_json) else { return -2 }
+    let (code, text) = match try update.evaluate_release(config, current, std.text.from_utf8_lossy(manifest)) {
+        .Ok(.Some(release)) => (1i32, std.json.encode(release)),
+        .Ok(.None) => (0i32, ""),
+        .Err(e) => (-1i32, e.message),
+    }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(text)) }
+    }
+    code
+}
+
+/// Whether the copy at `site` can install `release` in place.
+@export("enq_update_can_install")
+pub fn update_can_install(config_json: [u8], release_json: [u8], site_json: [u8]) -> bool {
+    let .Some(config) = update_decode<update.Config>(config_json) else { return false }
+    let .Some(release) = update_decode<update.Release>(release_json) else { return false }
+    let .Some(site) = update_decode<update.Site>(site_json) else { return false }
+    release.can_install(config, site.package())
+}
+
+/// Emits the SHA-256 digest that signed sums give an asset, or gets false and emits the error.
+@export("enq_update_verify_sums")
+pub fn update_verify_sums(
+    key_text: [u8],
+    version_json: [u8],
+    sums_text: [u8],
+    signature_text: [u8],
+    asset_text: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(key) = update_text(key_text) else { return false }
+    let .Some(version) = update_decode<update.Version>(version_json) else { return false }
+    let .Some(sums) = update_text(sums_text) else { return false }
+    let .Some(signature) = update_text(signature_text) else { return false }
+    let .Some(asset) = update_text(asset_text) else { return false }
+    let (ok, text) = match try update.verify_signed_sums(key, version, sums, signature, asset) {
+        .Ok(text) => (true, text),
+        .Err(e) => (false, e.message),
+    }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(text)) }
+    }
+    ok
+}
+
+/// Emits how the copy at `exe` was installed and what updates it.
+@export("enq_update_install_method")
+pub fn update_install_method(
+    platform_json: [u8],
+    exe_text: [u8],
+    found_json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(platform) = update_decode<update.Platform>(platform_json) else { return false }
+    let .Some(exe) = update_text(exe_text) else { return false }
+    let .Some(found) = update_decode<update.InstallContext>(found_json) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(update.describe_install(platform, exe, found)))) }
+    }
+    true
+}
+
+/// Emits the places where Homebrew may keep `version`.
+@export("enq_update_cask_probes")
+pub fn update_cask_probes(
+    prefix_text: [u8],
+    version_text: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(prefix) = update_text(prefix_text) else { return false }
+    let .Some(version) = update_text(version_text) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(update.cask_probes(prefix, version)))) }
+    }
+    true
+}
+
+/// Emits the release package that updates the copy at `site`, or `null`.
+@export("enq_update_package")
+pub fn update_package(
+    site_json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(site) = update_decode<update.Site>(site_json) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(site.package()))) }
+    }
+    true
+}
+
+// ---- background checks ----
+
+/// Whether a copy installed by `method` checks on its own.
+@export("enq_update_checks_in_background")
+pub fn update_checks_in_background(config_json: [u8], method_json: [u8]) -> bool {
+    let .Some(config) = update_decode<update.Config>(config_json) else { return false }
+    let .Some(method) = update_decode<update.InstallMethod>(method_json) else { return false }
+    update.checks_in_background(config, method)
+}
+
+/// `saved` is the text of the `update-check` file. Any thread may use the checker, one at a time.
+@export("enq_update_checker_new")
+pub fn update_checker_new(saved: [u8]) -> u64 {
+    std.hot.box_new_shared<update.Checker>(update.Checker.new(std.text.from_utf8_lossy(saved)))
+}
+
+@export("enq_update_checker_free")
+pub fn update_checker_free(handle: u64) -> bool {
+    std.hot.try_box_drop<update.Checker>(handle)
+}
+
+/// 0 to sleep, 1 to log that `curl` is missing, 2 to check, and -1 for a bad handle.
+@export("enq_update_checker_poll")
+pub fn update_checker_poll(handle: u64, has_transport: bool, is_allowed: bool, saved: [u8], now_secs: u64) -> i32 {
+    let text = std.text.from_utf8_lossy(saved)
+    let .Some(poll) = std.hot.try_with_box_mut<update.Checker, update.Poll>(handle, { mut c => c.poll(has_transport, is_allowed, text, now_secs) }) else {
+        return -1
+    }
+    match poll {
+        .Sleep => 0,
+        .LogMissingTransport => 1,
+        .Check => 2,
+    }
+}
+
+/// Whether to tell the user about this version.
+@export("enq_update_checker_announce")
+pub fn update_checker_announce(handle: u64, version_json: [u8]) -> bool {
+    let .Some(version) = update_decode<update.Version>(version_json) else { return false }
+    std.hot.try_with_box_mut<update.Checker, bool>(handle, { mut c => c.announce(version) }) ?? false
+}
+
+// ---- installing ----
+
+/// An update from `current` to `release`, or 0 for bad JSON. Any thread may drive it, one at a time.
+@export("enq_update_installer_new")
+pub fn update_installer_new(config_json: [u8], current_json: [u8], release_json: [u8], site_json: [u8]) -> u64 {
+    let .Some(config) = update_decode<update.Config>(config_json) else { return 0 }
+    let .Some(current) = update_decode<update.Version>(current_json) else { return 0 }
+    let .Some(release) = update_decode<update.Release>(release_json) else { return 0 }
+    let .Some(site) = update_decode<update.Site>(site_json) else { return 0 }
+    std.hot.box_new_shared<update.Installer>(update.Installer.new(config, current, release, site))
+}
+
+@export("enq_update_installer_free")
+pub fn update_installer_free(handle: u64) -> bool {
+    std.hot.try_box_drop<update.Installer>(handle)
+}
+
+/// Emits the first action.
+@export("enq_update_installer_start")
+pub fn update_installer_start(
+    handle: u64,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(action) = std.hot.try_with_box_mut<update.Installer, update.Action>(handle, { mut i => i.start() }) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(action))) }
+    }
+    true
+}
+
+/// Emits the action after the last one's JSON reply.
+@export("enq_update_installer_next")
+pub fn update_installer_next(
+    handle: u64,
+    reply_json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(reply) = update_decode<update.Reply>(reply_json) else { return false }
+    let .Some(action) = std.hot.try_with_box_mut<update.Installer, update.Action>(handle, { mut i => i.next(reply) }) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(action))) }
+    }
+    true
+}
+
+/// A running SHA-256 for a download.
+@export("enq_update_sha256_new")
+pub fn update_sha256_new() -> u64 {
+    std.hot.box_new_shared<std.crypto.Sha256>(std.crypto.Sha256.new())
+}
+
+@export("enq_update_sha256_push")
+pub fn update_sha256_push(handle: u64, bytes: [u8]) -> bool {
+    std.hot.try_with_box_mut<std.crypto.Sha256, ()>(handle, { mut h => h.update(bytes) }) is .Some(_)
+}
+
+/// Emits the digest as lowercase hex and frees the handle.
+@export("enq_update_sha256_finish")
+pub fn update_sha256_finish(
+    handle: u64,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(h) = std.hot.try_box_into_inner<std.crypto.Sha256>(handle) else { return false }
+    let digest = h.finish()
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.enc.hex_str(digest[..]))) }
+    }
+    true
+}
+
+@export("enq_update_sha256_free")
+pub fn update_sha256_free(handle: u64) -> bool {
+    std.hot.try_box_drop<std.crypto.Sha256>(handle)
+}
+
+// ---- the live tray ----
+
+/// Emits what to do after looking for the tray.
+@export("enq_update_tray_dispatch")
+pub fn update_tray_dispatch(
+    is_running: bool,
+    sight_json: [u8],
+    waited_ms: u64,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(sight) = update_decode<update.TraySight>(sight_json) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(update.tray_dispatch(is_running, sight, waited_ms)))) }
+    }
+    true
+}
+
+/// Gets true when the tray accepted a `WM_COPYDATA` request, or false and emits the error.
+@export("enq_update_copydata_result")
+pub fn update_copydata_result(
+    was_answered: bool,
+    result: u64,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let answer = if was_answered { Option<u64>.Some(result) } else { Option<u64>.None }
+    let .Some(error) = update.copydata_error(answer) else { return true }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(error)) }
+    }
+    false
+}
+
+/// Emits the path of the tray's socket, or gets false when none is usable.
+@export("enq_update_tray_socket")
+pub fn update_tray_socket(
+    preferred_text: [u8],
+    runtime_dir_text: [u8],
+    private_dir_text: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(preferred) = update_text(preferred_text) else { return false }
+    let .Some(runtime_dir) = update_text(runtime_dir_text) else { return false }
+    let .Some(private_dir) = update_text(private_dir_text) else { return false }
+    let .Some(path) = update.tray_socket(preferred, runtime_dir, private_dir) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(path)) }
+    }
+    true
+}
+
+/// Emits a release as the line a `--settings` process sends to the socket, without its newline.
+@export("enq_update_release_line")
+pub fn update_release_line(
+    release_json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(release) = update_decode<update.Release>(release_json) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(release.to_json())) }
+    }
+    true
+}
+
+/// Emits the release in a line from the socket.
+@export("enq_update_socket_request")
+pub fn update_socket_request(
+    config_json: [u8],
+    line: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(config) = update_decode<update.Config>(config_json) else { return false }
+    let .Some(release) = update.parse_socket_request(config, line) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(release))) }
+    }
+    true
+}
+
+/// Emits a `WM_COPYDATA` request for a JSON `TrayRequest`.
+@export("enq_update_tray_request_encode")
+pub fn update_tray_request_encode(
+    request_json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(request) = update_decode<update.TrayRequest>(request_json) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(request.encode())) }
+    }
+    true
+}
+
+/// Emits the `TrayRequest` in a `WM_COPYDATA` payload.
+@export("enq_update_tray_request")
+pub fn update_tray_request(
+    config_json: [u8],
+    bytes: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(config) = update_decode<update.Config>(config_json) else { return false }
+    let .Some(request) = update.TrayRequest.parse(config, bytes) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(request))) }
+    }
+    true
+}
+
+/// Emits the tray's answer. An empty `error` means the update is in place.
+@export("enq_update_tray_reply")
+pub fn update_tray_reply(
+    error_text: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(error) = update_text(error_text) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(update.tray_reply(error))) }
+    }
+    true
+}
+
+/// Emits the outcome in the tray's answer; `has_reply` is false when none came.
+@export("enq_update_read_tray_reply")
+pub fn update_read_tray_reply(
+    platform_json: [u8],
+    has_reply: bool,
+    reply_text: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(platform) = update_decode<update.Platform>(platform_json) else { return false }
+    let .Some(reply) = update_text(reply_text) else { return false }
+    let answer = if has_reply { Option<str>.Some(reply) } else { Option<str>.None }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(update.read_tray_reply(platform, answer)))) }
+    }
+    true
+}
+
+@export("enq_update_is_reply_id")
+pub fn update_is_reply_id(id: [u8]) -> bool {
+    let .Some(text) = update_text(id) else { return false }
+    update.is_reply_id(text)
+}
+
+/// Whether tray startup leaves a file of the `updates` folder alone.
+@export("enq_update_keeps_leftover")
+pub fn update_keeps_leftover(name: [u8], has_age: bool, age_secs: u64) -> bool {
+    let .Some(text) = update_text(name) else { return false }
+    update.keeps_leftover(text, if has_age { Option<u64>.Some(age_secs) } else { Option<u64>.None })
+}

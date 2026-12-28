@@ -1,5 +1,128 @@
 /// Exports of the `edit` package.
+///
+/// An editor is a handle from `enq_edit_new` until `enq_edit_free`. Its other calls answer false
+/// for a stale handle or bad input, and then change nothing. `now` is any clock in milliseconds.
 namespace enquadre
 
-@export("enq_edit_ready")
-pub fn edit_ready() -> bool { edit.ready() }
+priv fn edit_decode<T: std.Json>(json: [u8]) -> Option<T> {
+    let .Ok(text) = try std.text.from_utf8_slice(json) else { return .None }
+    (try std.json.decode<T>(text)).ok()
+}
+
+/// Opens an editor for a `width` x `height` image. `prefs` is the line an earlier editor stored
+/// and `settings` an [[edit.Settings]]. Returns 0 for an impossible size or bad settings.
+@export("enq_edit_new")
+pub fn edit_new(width: u32, height: u32, prefs: [u8], settings: [u8], now: u64) -> u64 {
+    if width == 0 || height == 0 || width > edit.MAX_SIDE || height > edit.MAX_SIDE { return 0 }
+    let .Some(s) = edit_decode<edit.Settings>(settings) else { return 0 }
+    std.hot.box_new_shared<edit.Session>(edit.Session.new(width, height, std.text.from_utf8_lossy(prefs), s, now))
+}
+
+@export("enq_edit_free")
+pub fn edit_free(handle: u64) -> bool { std.hot.try_box_drop<edit.Session>(handle) }
+
+/// Emits the [[edit.View]].
+@export("enq_edit_view")
+pub fn edit_view(handle: u64, sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(s) = std.hot.try_box_take<edit.Session>(handle) else { return false }
+    defer { std.hot.box_put<edit.Session>(handle, move s) }
+    let answer = std.json.encode(s.view())
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+/// Runs an [[edit.Command]] and emits the new [[edit.View]].
+@export("enq_edit_update")
+pub fn edit_update(handle: u64, now: u64, json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(command) = edit_decode<edit.Command>(json) else { return false }
+    let .Some(s) = std.hot.try_box_take<edit.Session>(handle) else { return false }
+    defer { std.hot.box_put<edit.Session>(handle, move s) }
+    s.update(now, command)
+    let answer = std.json.encode(s.view())
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+/// Adds a picture where it was `dropped`, else in the middle of the view, and emits the new
+/// [[edit.View]].
+@export("enq_edit_add_layer")
+pub fn edit_add_layer(handle: u64, now: u64, width: u32, height: u32, pixels: [u8], dropped: bool, x: f32, y: f32, sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(s) = std.hot.try_box_take<edit.Session>(handle) else { return false }
+    defer { std.hot.box_put<edit.Session>(handle, move s) }
+    if !s.add_layer(now, width, height, pixels, if dropped { .Some(model.pt(x, y)) } else { .None }) { return false }
+    let answer = std.json.encode(s.view())
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+/// Emits the [[edit.Scene]] for Copy and Save when `output`, else the one the window shows.
+@export("enq_edit_scene")
+pub fn edit_scene(handle: u64, output: bool, sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(s) = std.hot.try_box_take<edit.Session>(handle) else { return false }
+    defer { std.hot.box_put<edit.Session>(handle, move s) }
+    let answer = std.json.encode(s.scene(output))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+/// Emits the pixels of an image layer and returns its size as `width << 32 | height`, or 0.
+@export("enq_edit_layer")
+pub fn edit_layer(handle: u64, id: u64, sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> u64 {
+    let .Some(s) = std.hot.try_box_take<edit.Session>(handle) else { return 0 }
+    defer { std.hot.box_put<edit.Session>(handle, move s) }
+    let .Some(layer) = s.editor.layer(id) else { return 0 }
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, layer.pixels) } }
+    layer.width.to_u64() << 32 | layer.height.to_u64()
+}
+
+@derive(std.Json)
+priv struct EditTextBoxes {
+    marked: Vec<model.Rect>
+    clause: Vec<model.Rect>
+    caret: model.Pt
+}
+
+/// Emits the [[edit.TextMarks]] over the text being typed.
+@export("enq_edit_text_marks")
+pub fn edit_text_marks(handle: u64, json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(boxes) = edit_decode<EditTextBoxes>(json) else { return false }
+    let .Some(s) = std.hot.try_box_take<edit.Session>(handle) else { return false }
+    defer { std.hot.box_put<edit.Session>(handle, move s) }
+    let .Some(marks) = s.text_marks(boxes.marked, boxes.clause, boxes.caret) else { return false }
+    let answer = std.json.encode(marks)
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+/// The color of a pixel as `0xRRGGBB`, or -1 outside the image.
+@export("enq_edit_pixel")
+pub fn edit_pixel(pixels: [u8], width: u32, height: u32, x: i64, y: i64) -> i64 {
+    if edit.pixel_rgb(pixels, width, height, x, y) is .Some(color) { color.to_i64() } else { -1 }
+}
+
+/// Fills `out` with the colors around a pixel.
+@export("enq_edit_loupe")
+pub fn edit_loupe(pixels: [u8], width: u32, height: u32, x: u32, y: u32, mut out: [u32]) -> bool {
+    edit.loupe(pixels, width, height, x, y, mut out)
+}
+
+/// The window size for a `width` x `height` image, as a [[model.Size]].
+@export("enq_edit_preferred_size")
+pub fn edit_preferred_size(width: u32, height: u32, scale: f32, sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) {
+    let answer = std.json.encode(edit.preferred_size(width, height, scale))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+}
+
+/// Emits the [[edit.Catalog]].
+@export("enq_edit_catalog")
+pub fn edit_catalog(sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) {
+    let answer = std.json.encode(edit.Catalog.new())
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+}
+
+/// Converts a UTF-16 offset in `text` to UTF-8, or back. Text that isn't UTF-8 gets 0.
+@export("enq_edit_text_offset")
+pub fn edit_text_offset(text: [u8], offset: u64, from_utf16: bool) -> u64 {
+    let .Ok(t) = try std.text.from_utf8_slice(text) else { return 0 }
+    if from_utf16 { edit.offset_from_utf16(t, offset) } else { edit.offset_to_utf16(t, offset) }
+}

@@ -1,0 +1,812 @@
+/// An editor window's state, and how commands change it.
+///
+/// The layout, tools and styling follow edit.here's image editor (MIT, Copyright (c) 2026 OpenCore,
+/// https://github.com/opencoredev/edit.here).
+///
+/// This file: the state, its small changes and the clock. `pointer.blood`: the stage and the
+/// sliders. `actions.blood`: buttons and keys. `view.blood`: what the window shows.
+namespace edit
+
+/// Height of the window's header. Presses on it never reach the stage.
+pub const HEADER: f32 = 52.0
+/// Space between the header and the image, reserved for the dock and the tool tray so the image
+/// does not move when the tray changes.
+pub const STAGE_TOP: f32 = 116.0
+pub const STAGE_PAD: f32 = 32.0
+/// Hit tolerance and handle size, in view pixels.
+pub const GRAB: f32 = 6.0
+pub const HANDLE: f32 = 9.0
+/// Smallest size the editor opens at (it can still be resized below).
+const OPEN_WIDTH: f32 = 1080.0
+const OPEN_HEIGHT: f32 = 700.0
+
+/// Pointer positions are held within this many pixels, far past any screen, so no arithmetic on
+/// them can overflow.
+const FAR: f32 = 1e6
+
+const REPOSITORY_URL: str = "https://github.com/Microck/enquadre"
+
+/// Copies and saves (across sessions) before the one-time star reminder may show.
+const STAR_AFTER: u32 = 5
+/// How long the editor must sit without input before the reminder shows, in milliseconds.
+const STAR_IDLE: u64 = 10_000
+/// How long "Copied" and other notices show, in milliseconds.
+const NOTICE_TIME: u64 = 1600
+/// Unfinished saves remembered at once. A forgotten one only means that closing asks again.
+const SAVES_MAX: u64 = 16
+
+/// Whether a drag shows a quick preview instead of the composed image, which would lag.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PreviewMode {
+    None
+    /// Only the frame around the image changes: keep the image composed without it, and repaint the
+    /// padding, corners, shadow and backdrop.
+    Frame
+    /// Compose a small version.
+    Composite
+}
+
+/// A color under the color picker.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Sample {
+    /// The pointer's position in the window.
+    pub at: model.Pt
+    /// The pixel of the composed image.
+    pub x: u32
+    pub y: u32
+    pub color: u32
+}
+
+@derive(Eq, Show)
+priv struct OcrPrompt {
+    choice: OcrEngine
+    error: Option<str>
+}
+
+@derive(Eq, Show)
+priv struct Notice {
+    label: str
+    until: u64
+}
+
+/// Why a pixel's color was asked for.
+@derive(Copy, Eq, Show)
+priv enum PixelUse {
+    Hover
+    Press
+    Scrub
+}
+
+@derive(Copy, Eq, Show)
+priv struct PixelWait {
+    at: model.Pt
+    pixel: PixelAsk
+    why: PixelUse
+}
+
+priv struct Snapshot {
+    id: u64
+    document: model.Document
+}
+
+pub struct Session {
+    pub editor: Editor
+    settings: Settings
+    /// The last preferences line handed out, to skip unchanged writes.
+    stored_prefs: str
+    tool: Tool
+    shape_tool: ShapeTool
+    /// Stroke color and size for new drawings.
+    color: u32
+    fill: Option<u32>
+    text_background: Option<u32>
+    editing_fill: bool
+    highlight: u32
+    size: f32
+    redact: model.RedactStyle
+    outside: bool
+    gradient_stop: u64
+    strength: f32
+    aspect: u64
+    format: Format
+    selected: Option<u64>
+    /// Text shape receiving keyboard and input method text; its edit is one undo step.
+    typing: Option<TextEdit>
+    drag: Drag
+    /// Logical pixels per output pixel. `None` fits the image to the stage.
+    zoom: Option<f32>
+    pan: model.Pt
+    /// Where each [[Slider]] was last painted.
+    sliders: [model.Rect; 6]
+    ocr_button: Option<f32>
+    picker: Option<Hsv>
+    /// The editable hex field inside the custom color picker.
+    hex_focused: bool
+    hex_input: str
+    hex_select_all: bool
+    /// When sampling was launched from the custom color picker, return to this tool on pick/Esc.
+    sampling_return: Option<Tool>
+    hover_sample: Option<Sample>
+    /// Last color picked with the Color picker tool, shown in its tray.
+    picked_color: Option<u32>
+    format_menu: bool
+    shortcuts: bool
+    discard: Option<DiscardChoice>
+    ocr_prompt: Option<OcrPrompt>
+    ocr_status: Option<str>
+    notice: Option<Notice>
+    /// Pending OCR may write only if no newer clipboard request occurred.
+    copy_request: u64
+    saves: Vec<Snapshot>
+    next_save: u64
+
+    viewport: model.Size
+    /// Device pixels per logical pixel.
+    scale: f32
+    pointer: Option<model.Pt>
+    /// Milliseconds on the host's clock, which never runs backwards here.
+    now: u64
+    last_input: u64
+    star_showing: bool
+    /// When to look again whether the star reminder may show.
+    star_at: Option<u64>
+
+    /// Grows when the image on screen has to be composed again.
+    revision: u64
+    preview: PreviewMode
+    /// Measured texts, for hit tests and outlines: every text in the document once it's measured.
+    text_sizes: Vec<TextSize>
+    pixel_wait: Option<PixelWait>
+    caret_wait: Option<CaretAsk>
+    effects: Vec<Effect>
+    handled: bool
+}
+
+/// An editor for a `width` x `height` image with the preferences an earlier editor stored.
+pub fn Session.new(width: u32, height: u32, prefs: str, move settings: Settings, now: u64) -> Session {
+    let window = preferred_size(width, height, 1.0)
+    let nowhere = model.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let s = Session {
+        editor: Editor.new(width, height)
+        settings
+        stored_prefs: prefs.clone()
+        tool: .Arrow
+        shape_tool: .Rectangle
+        color: COLORS[0]
+        fill: .None
+        text_background: .None
+        editing_fill: false
+        highlight: COLORS[2]
+        // The ShareX profile's 4 px strokes.
+        size: 4.0
+        redact: .Pixelate
+        outside: false
+        gradient_stop: 0
+        strength: 0.5
+        aspect: 0
+        format: .Png
+        selected: .None
+        typing: .None
+        drag: .None
+        zoom: .None
+        pan: model.pt(0.0, 0.0)
+        sliders: [nowhere; 6]
+        ocr_button: .None
+        picker: .None
+        hex_focused: false
+        hex_input: ""
+        hex_select_all: false
+        sampling_return: .None
+        hover_sample: .None
+        picked_color: .None
+        format_menu: false
+        shortcuts: false
+        discard: .None
+        ocr_prompt: .None
+        ocr_status: .None
+        notice: .None
+        copy_request: 0
+        saves: []
+        next_save: 1
+        viewport: window
+        scale: 1.0
+        pointer: .None
+        now
+        last_input: now
+        star_showing: false
+        star_at: .None
+        revision: 1
+        preview: .None
+        text_sizes: []
+        pixel_wait: .None
+        caret_wait: .None
+        effects: []
+        handled: false
+    }
+    load_prefs(mut s, prefs)
+    arm_star(mut s)
+    s
+}
+
+/// Logical window size that shows an image at 1:1 with the editor around it, before clamping to
+/// the work area.
+pub fn preferred_size(width: u32, height: u32, scale: f32) -> model.Size {
+    // Open with room around the capture for the dock, tray and drawing past its edges; small
+    // captures get a comfortable window instead of the resize minimum.
+    let room: f32 = 160.0
+    let pixels: f32 = if scale > 0.0 { scale } else { 1.0 }
+    model.Size {
+        w: (width.to_f32() / pixels + 2.0 * STAGE_PAD + room).clamp(OPEN_WIDTH, 1600.0)
+        h: (height.to_f32() / pixels + HEADER + STAGE_TOP + STAGE_PAD + room / 2.0).clamp(OPEN_HEIGHT, 1040.0)
+    }
+}
+
+/// Runs one command. `now` is the host's clock in milliseconds.
+pub fn Session.update(mut s: Session, now: u64, command: Command) {
+    begin(mut s, now, command is .Answer { .. })
+    match command {
+        .Tick => {}
+        .Viewport { width, height, scale } => {
+            s.viewport = model.Size { w: width.clamp(0.0, FAR), h: height.clamp(0.0, FAR) }
+            s.scale = if scale > 0.0 { scale.clamp(0.01, 100.0) } else { 1.0 }
+        }
+        .Settings(settings) => {
+            s.settings = settings.clone()
+            arm_star(mut s)
+        }
+        .Press { at, clicks } => {
+            let at = near(at)
+            s.pointer = .Some(at)
+            // The last release never arrived.
+            release(mut s, .None)
+            if at.y > HEADER && !is_covered(s) { press(mut s, at, clicks) }
+        }
+        .Move { at, held, shift } => {
+            let at = near(at)
+            s.pointer = .Some(at)
+            if s.drag != .None {
+                if held is .Left { drag_to(mut s, at, shift) } else { release(mut s, .None) }
+            }
+            if held is .None && s.tool is .ColorPicker && !is_covered(s) { hover_color(mut s, at) }
+        }
+        .Release(at) => {
+            let at = near(at)
+            s.pointer = .Some(at)
+            release(mut s, .Some(at))
+        }
+        .Slide { slider, at, bounds } => {
+            release(mut s, .None)
+            s.sliders[slider_slot(slider)] = bounds
+            if slider is .Hue | .Shade { focus_editor(mut s) } else { s.hex_focused = false }
+            s.drag = .Slider(slider)
+            slide(mut s, slider, near(at))
+            preview_slider(mut s)
+        }
+        .SliderBounds { slider, bounds } => s.sliders[slider_slot(slider)] = bounds
+        .Wheel { dx, dy, ctrl } => {
+            if !is_covered(s) { wheel(mut s, dx, dy, ctrl) }
+        }
+        .Key { key, ctrl, shift, alt, text } => {
+            let stroke = Stroke { key: key.clone(), ctrl, shift, alt }
+            if s.hex_focused && s.picker.is_some() { hex_key(mut s, stroke, text ?? "") } else { press_key(mut s, stroke) }
+        }
+        .InsertText { text, range } => {
+            input(mut s)
+            if edit_text(mut s, { mut e, mut buffer => e.replace_text(mut buffer, range, text) }) { changed(mut s) }
+        }
+        .MarkText { text, range, selected } => {
+            input(mut s)
+            if edit_text(mut s, { mut e, mut buffer => e.replace_and_mark(mut buffer, range, text, selected) }) { changed(mut s) }
+        }
+        .UnmarkText => {
+            if s.typing is .Some(edit) {
+                let edit = edit
+                edit.unmark()
+                s.typing = .Some(edit)
+            }
+        }
+        .PastedText(text) => paste_text(mut s, text)
+        .PastedHex(text) => {
+            if s.picker.is_some() { paste_hex(mut s, text) }
+        }
+        .PressHex => press_hex(mut s)
+        .BlurHex => s.hex_focused = false
+        .Act(action) => apply(mut s, action)
+        .Discard(choice) => answer_discard(mut s, choice)
+        .DismissOcr => s.ocr_prompt = .None
+        .OcrButton(inset) => s.ocr_button = .Some(inset)
+        .ImageCopied { request, ok } => {
+            if ok {
+                if request == s.copy_request { confirm(mut s, "Copied") }
+                exported(mut s)
+            }
+        }
+        .ImageSaved { snapshot, ask, ok } => image_saved(mut s, snapshot, ask, ok)
+        .TextRead { request, engine, text, error } => text_read(mut s, request, engine, text, error)
+        .Confirm(label) => confirm(mut s, label)
+        .Close => close(mut s)
+        .Answer { sizes, caret, color } => {
+            for size in sizes { keep_size(mut s, size) }
+            if s.pixel_wait is .Some(wait) { sampled_pixel(mut s, wait, color) }
+            if s.caret_wait is .Some(_) && caret is .Some(offset) { place_caret(mut s, offset) }
+            s.pixel_wait = .None
+            s.caret_wait = .None
+        }
+    }
+    finish(mut s)
+}
+
+/// An image file or the clipboard's image arrived. It goes where it was `dropped`, else in the
+/// middle of what the stage shows. False when `pixels` isn't a `width` x `height` image.
+pub fn Session.add_layer(mut s: Session, now: u64, width: u32, height: u32, pixels: [u8], dropped: Option<model.Pt>) -> bool {
+    begin(mut s, now, false)
+    let ok = is_image(pixels, width, height)
+    // The discard question covers the stage.
+    if ok && !(dropped.is_some() && s.discard.is_some()) {
+        input(mut s)
+        let center = if dropped is .Some(at) { s.to_work(near(at)) } else { s.visible_center() }
+        finish_text(mut s)
+        s.drag = .None
+        s.selected = s.editor.add_layer(width, height, pixels, center)
+        set_tool(mut s, .Select)
+    }
+    finish(mut s)
+    ok
+}
+
+/// What to compose: the result when `output`, for Copy and Save, else what the window shows, which
+/// is the whole canvas while cropping.
+pub fn Session.scene(s: Session, output: bool) -> Scene { s.editor.scene(!output && cropping(s)) }
+
+/// An answer continues the command that asked, so it adds to that command's effects.
+priv fn begin(mut s: Session, now: u64, answer: bool) {
+    s.now = std.num.max(s.now, now)
+    if !answer {
+        s.effects.clear()
+        s.handled = false
+        s.pixel_wait = .None
+        s.caret_wait = .None
+    }
+    if s.notice is .Some(n) && s.now >= n.until { s.notice = .None }
+    if s.star_at is .Some(at) && s.now >= at { check_star(mut s) }
+}
+
+priv fn finish(mut s: Session) {
+    // Closing the picker removes the hex field; its keys belong to the editor again.
+    if s.hex_focused && s.picker.is_none() { focus_editor(mut s) }
+    // Keep only the sizes the document still uses.
+    let texts = std.mem.take(mut s.text_sizes)
+    for t in move texts {
+        if uses_text(s.editor.doc, t.text, t.font_size) { s.text_sizes.push(t) }
+    }
+}
+
+priv fn uses_text(d: model.Document, text: str, font_size: f32) -> bool {
+    for shape in d.shapes {
+        if shape.font_size() == font_size && is_text(shape, text) { return true }
+    }
+    false
+}
+
+priv fn is_text(shape: model.Shape, other: str) -> bool {
+    if shape.kind is .Text { text, .. } { text == other } else { false }
+}
+
+priv fn keep_size(mut s: Session, t: TextSize) {
+    if s.find_size(t.text, t.font_size).is_none() { s.text_sizes.push(t.clone()) }
+}
+
+pub fn Session.find_size(s: Session, text: str, font_size: f32) -> Option<model.Size> {
+    for t in s.text_sizes {
+        if t.font_size == font_size && t.text == text { return .Some(t.size) }
+    }
+    .None
+}
+
+/// The measure for [[model.Shape.bounds]]. A text the host hasn't measured has no size yet.
+pub fn Session.measure(s: Session, text: str, font_size: f32) -> model.Size {
+    s.find_size(text, font_size) ?? model.Size { w: 0.0, h: 0.0 }
+}
+
+pub fn Session.hit(s: Session, p: model.Pt, tolerance: f32) -> Option<u64> {
+    s.editor.hit(p, tolerance, { text, font_size => s.measure(text, font_size) })
+}
+
+/// A dialog or sheet is over the stage.
+priv fn is_covered(s: Session) -> bool { s.shortcuts || s.discard.is_some() || s.ocr_prompt.is_some() }
+
+priv fn near(p: model.Pt) -> model.Pt { model.pt(near_side(p.x), near_side(p.y)) }
+
+priv fn near_side(v: f32) -> f32 { if v.is_nan() { 0.0 } else { v.clamp(-FAR, FAR) } }
+
+priv fn slider_slot(slider: Slider) -> u64 {
+    match slider {
+        .Size => 0
+        .Strength => 1
+        .Padding => 2
+        .Radius => 3
+        .Hue => 4
+        .Shade => 5
+    }
+}
+
+// ---- small changes ---------------------------------------------------------------------------
+
+priv fn effect(mut s: Session, move e: Effect) { s.effects.push(e) }
+
+priv fn focus_editor(mut s: Session) {
+    s.hex_focused = false
+    if !s.effects.contains(.FocusEditor) { effect(mut s, .FocusEditor) }
+}
+
+/// The composed image changed.
+priv fn changed(mut s: Session) {
+    s.preview = .None
+    s.revision += 1
+}
+
+/// Notes user input, which postpones the star reminder by [[STAR_IDLE]].
+priv fn input(mut s: Session) { s.last_input = s.now }
+
+/// Shows `label` in the Copy button or header notice for a moment.
+priv fn confirm(mut s: Session, label: str) {
+    s.notice = .Some(Notice { label: label.clone(), until: s.now.saturating_add(NOTICE_TIME) })
+}
+
+/// The document is safe up to `snapshot`, which an edit since then doesn't change.
+priv fn image_saved(mut s: Session, snapshot: u64, ask: bool, ok: bool) {
+    let saves = std.mem.take(mut s.saves)
+    for save in move saves {
+        if save.id != snapshot {
+            s.saves.push(save)
+        } else if ok {
+            s.editor.mark_saved(move save.document)
+        }
+    }
+    if !ok { return }
+    if s.discard.is_some() && !s.editor.has_unsaved_edits() { s.discard = .None }
+    if !ask { confirm(mut s, "Saved") }
+    exported(mut s)
+}
+
+/// Closes the editor window, answering the star reminder if it shows.
+priv fn close(mut s: Session) {
+    if s.star_showing { answer_star(mut s) }
+    effect(mut s, .CloseWindow)
+}
+
+priv fn answer_discard(mut s: Session, choice: DiscardChoice) {
+    if choice is .Cancel { s.discard = .None } else { close(mut s) }
+}
+
+/// Stores the preferences when they changed. Called after discrete changes (a tool, a color, a
+/// slider released), not on every slider move.
+priv fn store_prefs(mut s: Session) {
+    let line = s.prefs_line()
+    if line == s.stored_prefs { return }
+    s.stored_prefs = line.clone()
+    effect(mut s, .StorePrefs(line))
+}
+
+// ---- star reminder ---------------------------------------------------------------------------
+
+/// How long until the one-time GitHub star reminder may show: `None` when it never will (fewer
+/// than [[STAR_AFTER]] copies and saves, or already answered), zero when it is due. It waits for
+/// [[STAR_IDLE]] after the last input, so it never interrupts a task.
+pub fn star_wait(exports: u32, answered: bool, last_input: u64, now: u64) -> Option<u64> {
+    if exports < STAR_AFTER || answered { return .None }
+    let idle = now.saturating_sub(last_input)
+    .Some(STAR_IDLE.saturating_sub(idle))
+}
+
+priv fn star_due(s: Session) -> Option<u64> {
+    star_wait(s.settings.exports, s.settings.star_answered, s.last_input, s.now)
+}
+
+/// Starts waiting for the star reminder if it may show and no wait is running.
+priv fn arm_star(mut s: Session) {
+    if s.star_at.is_none() && !s.star_showing && star_due(s).is_some() { check_star(mut s) }
+}
+
+/// Shows the reminder once the editor has been idle long enough, or waits again after any input
+/// and while a text or drag is unfinished.
+priv fn check_star(mut s: Session) {
+    s.star_at = .None
+    let .Some(wait) = star_due(s) else { return }
+    let busy = s.typing.is_some() || s.drag != .None
+    if wait == 0 && !busy {
+        s.star_showing = true
+        return
+    }
+    s.star_at = .Some(s.now.saturating_add(if wait == 0 { STAR_IDLE } else { wait }))
+}
+
+/// Counts a successful copy or save toward the star reminder. The count lives in the settings so
+/// every editor, now and later, adds to the same total.
+priv fn exported(mut s: Session) {
+    if s.settings.star_answered { return }
+    s.settings.exports = s.settings.exports.saturating_add(1)
+    effect(mut s, .CountExport)
+    arm_star(mut s)
+}
+
+/// Records the reminder as answered (starred, declined, or closed while showing), so it never
+/// shows again in any editor.
+priv fn answer_star(mut s: Session) {
+    s.star_showing = false
+    s.settings.star_answered = true
+    effect(mut s, .AnswerStar)
+}
+
+// ---- preferences -----------------------------------------------------------------------------
+
+/// Preferences as `key=value` pairs: the tool, stroke and highlight colors, size, redaction style
+/// and strength, and export format.
+pub fn Session.prefs_line(s: Session) -> str {
+    let tool = position_of(TOOLS.len(), { i => TOOLS[i].tool == s.tool }) ?? 3
+    let shape = position_of(SHAPES.len(), { i => SHAPES[i].shape == s.shape_tool }) ?? 0
+    let redact = position_of(REDACT_STYLES.len(), { i => REDACT_STYLES[i].style == s.redact }) ?? 0
+    let format = position_of(FORMATS.len(), { i => FORMATS[i].format == s.format }) ?? 0
+    let color = std.text.fmt_hex_u64(s.color.to_u64(), 6)
+    let highlight = std.text.fmt_hex_u64(s.highlight.to_u64(), 6)
+    let size = plain(s.size)
+    let strength = plain(s.strength)
+    let line = "tool=$tool shape=$shape color=$color highlight=$highlight size=$size redact=$redact strength=$strength format=$format"
+    if s.fill is .Some(c) { line.push(" fill=${std.text.fmt_hex_u64(c.to_u64(), 6)}") }
+    if s.text_background is .Some(c) { line.push(" text-bg=${std.text.fmt_hex_u64(c.to_u64(), 6)}") }
+    line
+}
+
+/// Applies a line from [[Session.prefs_line]]; unknown or invalid pairs keep their defaults. Crop
+/// and Frame aren't restored: an editor should open ready to mark up, not mid-crop.
+priv fn load_prefs(mut s: Session, line: str) {
+    for pair in line.split_whitespace() {
+        let .Ok(entry) = try pair.split_once("=") else { continue }
+        let value = entry.after
+        let index = (try std.num.parse_u64(value)).ok() ?? std.u64.MAX
+        let color = hex_value(value)
+        let number = parse_finite(value)
+        match entry.before {
+            "tool" => {
+                if index < TOOLS.len() && !(TOOLS[index].tool is .Crop | .Frame | .ColorPicker) { s.tool = TOOLS[index].tool }
+            }
+            "shape" => {
+                if index < SHAPES.len() { s.shape_tool = SHAPES[index].shape }
+            }
+            "color" => s.color = color ?? s.color
+            "highlight" => s.highlight = color ?? s.highlight
+            "fill" => s.fill = color
+            "text-bg" => s.text_background = color
+            "size" => s.size = (number ?? s.size).clamp(1.0, 24.0)
+            "strength" => s.strength = (number ?? s.strength).clamp(0.0, 1.0)
+            "redact" => {
+                if index < REDACT_STYLES.len() { s.redact = REDACT_STYLES[index].style }
+            }
+            "format" => {
+                if index < FORMATS.len() { s.format = FORMATS[index].format }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn parse_finite(text: str) -> Option<f32> {
+    let .Ok(v) = try std.num.parse_f32(text) else { return .None }
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+/// The first index below `count` that `is_it`.
+priv fn position_of(count: u64, is_it: u64 -> bool) -> Option<u64> {
+    for i in 0..count {
+        if is_it(i) { return .Some(i) }
+    }
+    .None
+}
+
+/// A number without a trailing `.0`.
+priv fn plain(v: f32) -> str {
+    let text = "$v"
+    if !text.ends_with(".0") { return text }
+    text[..text.len() - 2].clone()
+}
+
+// ---- the selection and typing ----------------------------------------------------------------
+
+pub fn Session.typing_index(s: Session) -> Option<u64> { if s.typing is .Some(e) { .Some(e.index) } else { .None } }
+
+/// The selected shape's index, checked against the document.
+pub fn Session.selection(s: Session) -> Option<u64> {
+    if s.selected is .Some(i) && i < s.editor.doc.shapes.len() { .Some(i) } else { .None }
+}
+
+pub fn Session.selected_shape(s: Session) -> Option<view model.Shape> {
+    let .Some(i) = s.selection() else { return .None }
+    s.editor.doc.shapes.get_view(i)
+}
+
+pub fn Session.styling_text(s: Session) -> bool {
+    if s.selected_shape() is .Some(shape) { shape.kind is .Text { .. } } else { s.tool is .Text }
+}
+
+/// The text of shape `index`, if it is one.
+priv fn text_at(s: Session, index: u64) -> Option<str> {
+    if index >= s.editor.doc.shapes.len() { return .None }
+    if s.editor.doc.shapes[index].kind is .Text { text, .. } { .Some(text.clone()) } else { .None }
+}
+
+/// Changes the text being typed. False when there is none or `change` answers false.
+priv fn try_edit_text(mut s: Session, change: (mut TextEdit, mut str) -> bool) -> bool {
+    let .Some(edit) = s.typing else { return false }
+    let .Some(text) = text_at(s, edit.index) else { return false }
+    let edit = edit
+    let text = text
+    s.editor.edit()
+    if !change(mut edit, mut text) { return false }
+    s.typing = .Some(edit)
+    let shape = s.editor.doc.shapes[edit.index].clone()
+    if shape.kind is .Text { at, background, .. } {
+        s.editor.doc.shapes[edit.index].kind = .Text { at, text, background }
+    }
+    true
+}
+
+priv fn edit_text(mut s: Session, change: (mut TextEdit, mut str) -> ()) -> bool {
+    try_edit_text(mut s, { mut e, mut text =>
+        change(mut e, mut text)
+        true
+    })
+}
+
+priv fn move_caret(mut s: Session, step: (mut TextEdit, str) -> bool) {
+    let .Some(edit) = s.typing else { return }
+    let .Some(text) = text_at(s, edit.index) else { return }
+    let edit = edit
+    step(mut edit, text)
+    s.typing = .Some(edit)
+}
+
+/// Starts editing text shape `index` with the caret at the end of its content. A same-shape
+/// re-entry is a no-op so double-clicking does not discard active composition.
+priv fn begin_typing(mut s: Session, index: u64) {
+    if s.typing_index() == .Some(index) { return }
+    finish_text(mut s)
+    let .Some(text) = text_at(s, index) else { return }
+    s.typing = .Some(TextEdit.at_end(index, text))
+    s.editor.edit()
+}
+
+/// Commits any in-progress composition into the current text shape and discards the platform's
+/// preedit state before moving the keyboard away from the text.
+priv fn commit_composition(mut s: Session) {
+    let .Some(edit) = s.typing else { return }
+    let edit = edit
+    edit.unmark()
+    s.typing = .Some(edit)
+    effect(mut s, .ResetIme)
+}
+
+/// Finishes typing: ends composition, drops empty text, and commits one undo step.
+priv fn finish_text(mut s: Session) {
+    let .Some(edit) = s.typing else { return }
+    s.typing = .None
+    effect(mut s, .ResetIme)
+    if edit.index < s.editor.doc.shapes.len() && !s.editor.doc.shapes[edit.index].is_visible() {
+        s.editor.edit()
+        let _ = s.editor.doc.shapes.try_remove(edit.index)
+        s.selected = .None
+        s.picker = .None
+        s.editing_fill = false
+    }
+    s.editor.commit()
+}
+
+/// Drops the typing state without committing, for commands that replace the document.
+priv fn stop_typing(mut s: Session) {
+    if s.typing.is_none() { return }
+    s.typing = .None
+    effect(mut s, .ResetIme)
+}
+
+/// Ends a change that typing keeps open until the text is finished.
+priv fn commit_unless_typing(mut s: Session) {
+    if s.typing.is_none() { s.editor.commit() }
+}
+
+/// Applies `f` to the selected shape as one undo step.
+priv fn restyle(mut s: Session, f: (mut model.Shape) -> ()) {
+    let .Some(i) = s.selection() else { return }
+    s.editor.edit()
+    f(mut s.editor.doc.shapes[i])
+    commit_unless_typing(mut s)
+}
+
+priv fn set_tool(mut s: Session, tool: Tool) {
+    finish_text(mut s)
+    if tool is .Frame && !s.editor.doc.frame.enabled {
+        // The first visit turns the frame on, since that is what the tool is for.
+        s.editor.edit()
+        s.editor.doc.frame.enabled = true
+        s.editor.commit()
+    }
+    if tool != s.tool && !(tool is .Select) { s.selected = .None }
+    s.sampling_return = .None
+    s.hover_sample = .None
+    s.picker = .None
+    s.tool = tool
+    s.editing_fill = false
+    store_prefs(mut s)
+    changed(mut s)
+}
+
+// ---- colors ----------------------------------------------------------------------------------
+
+/// The fill of a shape, or the background of a text.
+priv fn fill_of(kind: model.Kind) -> Option<u32> {
+    match kind {
+        .Rectangle { fill, .. } | .Circle { fill, .. } => fill
+        .Text { background, .. } => background
+        _ => .None
+    }
+}
+
+priv fn takes_fill(kind: model.Kind) -> bool { kind is .Rectangle { .. } | .Circle { .. } | .Text { .. } }
+
+pub fn Session.current_fill(s: Session) -> Option<u32> {
+    if s.selected_shape() is .Some(shape) { return if takes_fill(shape.kind) { fill_of(shape.kind) } else { s.fill } }
+    if s.tool is .Text { s.text_background } else { s.fill }
+}
+
+/// The color the swatches show as chosen.
+pub fn Session.current_color(s: Session) -> u32 {
+    if s.editing_fill && s.current_fill() is .Some(fill) { return fill }
+    if s.tool is .Frame {
+        return match s.editor.doc.frame.background {
+            .Gradient { from, to, .. } => if s.gradient_stop == 0 { from } else { to }
+            .Solid(color) => color.hex()
+            _ => 0x6366f1
+        }
+    }
+    if s.selected_shape() is .Some(shape) { return shape.color.hex() }
+    if s.tool is .Highlight { s.highlight } else { s.color }
+}
+
+priv fn set_fill(mut s: Session, fill: Option<u32>, commit: bool) {
+    if s.styling_text() { s.text_background = fill } else { s.fill = fill }
+    let .Some(i) = s.selection() else { return }
+    let kind = s.editor.doc.shapes[i].kind.clone()
+    let kind: model.Kind = match kind {
+        .Rectangle { rect, .. } => .Rectangle { rect, fill }
+        .Circle { rect, .. } => .Circle { rect, fill }
+        .Text { at, text, .. } => .Text { at, text: text.clone(), background: fill }
+        _ => return
+    }
+    s.editor.edit()
+    s.editor.doc.shapes[i].kind = kind
+    if commit { commit_unless_typing(mut s) }
+}
+
+/// Keep a picker drag live until release so it produces a single undo step.
+priv fn pick(mut s: Session, color: u32, commit: bool) {
+    if s.editing_fill {
+        set_fill(mut s, .Some(color), commit)
+        return
+    }
+    if s.tool is .Frame {
+        s.editor.edit()
+        s.editor.doc.frame.enabled = true
+        s.editor.doc.frame.background = match s.editor.doc.frame.background {
+            .Gradient { from, to, angle } => {
+                if s.gradient_stop == 0 { .Gradient { from: color, to, angle } } else { .Gradient { from, to: color, angle } }
+            }
+            _ => .Solid(model.rgb(color))
+        }
+        if commit { s.editor.commit() }
+        return
+    }
+    let highlighted = if s.selected_shape() is .Some(shape) { shape.kind is .Highlight(_) } else { false }
+    if s.tool is .Highlight || highlighted { s.highlight = color } else { s.color = color }
+    let .Some(i) = s.selection() else { return }
+    s.editor.edit()
+    s.editor.doc.shapes[i].color = model.rgb(color)
+    if commit { commit_unless_typing(mut s) }
+}

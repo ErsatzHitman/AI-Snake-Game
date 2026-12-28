@@ -1,0 +1,425 @@
+/// Optional capture and completion sounds, off by default (`sound on|off` in `settings.txt`).
+///
+/// Instead of shipping ~167 KB of pre-rendered stereo WAVs, the two cues are synthesized on first
+/// play from Cuelume's exact `mech` `tap` (shutter) and `success` (done) recipes, as 48 kHz 16-bit
+/// stereo PCM WAVs with zero audio asset bytes in the binary.
+///
+/// Sound recipes and synthesis parameters adapted from Cuelume (https://github.com/danielwh2/cuelume):
+///
+/// MIT License
+///
+/// Copyright (c) 2026 Daniel Belyi
+///
+/// Permission is hereby granted, free of charge, to any person obtaining a copy
+/// of this software and associated documentation files (the "Software"), to deal
+/// in the Software without restriction, including without limitation the rights
+/// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+/// copies of the Software, and to permit persons to whom the Software is
+/// furnished to do so, subject to the following conditions:
+///
+/// The above copyright notice and this permission notice shall be included in all
+/// copies or substantial portions of the Software.
+///
+/// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+/// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+/// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+/// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+/// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+/// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+/// SOFTWARE.
+namespace media
+
+/// Which capture cue to play.
+@derive(Copy, Eq, Show)
+pub enum Cue {
+    /// Short mechanical shutter click when a capture region is confirmed (`mech/tap`).
+    Shutter
+    /// Short mechanical chord when a copy or save finishes (`mech/success`).
+    Done
+}
+
+pub const SAMPLE_RATE: u64 = 48_000
+/// Short silent lead-in (25 ms) so waking an idle OS audio sink or Bluetooth/USB DAC does not
+/// swallow the 1 ms shutter transient at sample 0.
+pub const LEAD_IN_FRAMES: u64 = 1200
+/// Bytes before the first sample of a WAV.
+pub const WAV_HEADER: u64 = 44
+
+priv const SR: f64 = 48_000.0
+priv const PI: f64 = std.f64.PI
+priv const LN_10: f64 = 2.302_585_092_994_046
+priv const SOURCE_STOP_PADDING: f64 = 0.05
+priv const OUTPUT_GAIN: f64 = 5.8
+priv const SUBSONIC_HZ: f64 = 40.0
+priv const FLAT_Q: f64 = -3.0
+priv const NOISE_SAMPLES: u64 = 96_000
+priv const NOISE_SEED: u32 = 1
+priv const ROOM_SECONDS: f64 = 0.25
+priv const ROOM_PREDELAY: f64 = 0.008
+priv const ROOM_LOWPASS: f64 = 3500.0
+priv const ROOM_SEND: f64 = 0.08
+priv const ROOM_DECAY_DB: f64 = 60.0
+priv const ROOM_SEEDS: [u32; 2] = [3110, 5639]
+/// Peak normalization target (-2.2 dBFS): clear at normal desktop volume without clipping.
+priv const NORMALIZE_PEAK: f64 = 0.78
+/// Trim trailing silence below -66 dB after room convolution, with a 5 ms fade-out.
+priv const TRIM_THRESHOLD: f64 = 5e-4
+priv const FADE_OUT_FRAMES: u64 = 240
+
+@derive(Copy, Eq)
+priv enum Filter {
+    Lowpass
+    Highpass
+    Bandpass
+}
+
+/// A pitch slide to `to` over `seconds`.
+@derive(Copy)
+priv struct Glide {
+    to: f64
+    seconds: f64
+}
+
+@derive(Copy)
+priv enum Source {
+    Tone { freq: f64, glide: Option<Glide> }
+    Noise { filter: Filter, freq: f64, q: f64 }
+}
+
+@derive(Copy)
+priv struct Layer {
+    source: Source
+    attack: f64
+    decay: f64
+    peak: f64
+}
+
+priv fn layer_end(l: Layer) -> f64 { l.attack + l.decay + SOURCE_STOP_PADDING }
+
+priv fn noise(filter: Filter, freq: f64, q: f64, decay: f64, peak: f64) -> Layer {
+    Layer { source: .Noise { filter, freq, q }, attack: 0.001, decay, peak }
+}
+
+/// One mode of a struck bar.
+priv fn mode(freq: f64, decay: f64, peak: f64) -> Layer {
+    Layer { source: .Tone { freq, glide: .None }, attack: 0.003, decay, peak }
+}
+
+/// Cuelume `mech/tap` (normal emphasis): machined shutter click over a short housing knock.
+priv fn shutter_layers() -> Vec<Layer> {
+    [
+        noise(.Bandpass, 2650.0, 1.5, 0.00413, 0.08),
+        Layer {
+            source: .Tone { freq: 455.0 * 1.6, glide: .Some(Glide { to: 455.0, seconds: 0.018 }) }
+            attack: 0.001
+            decay: 0.0156
+            peak: 0.02
+        },
+        noise(.Bandpass, 4600.0, 2.0, 0.00222, 0.05),
+    ]
+}
+priv const SHUTTER_GAIN: f64 = 0.964
+
+/// Cuelume `mech/success` (normal emphasis): dry struck F-C-A bar chord (modes <= 5 kHz).
+/// Each struck bar uses free-bar modal ratios [1, 2.76, 5.40], levels [1, 0.3, 0.1],
+/// and damping decay / ratio^0.75 (clamped to >= 0.028 s).
+priv fn done_layers() -> Vec<Layer> {
+    [
+        noise(.Lowpass, 2200.0, FLAT_Q, 0.0035, 0.05),
+        // struck(698.46, 0.121, 0.03, BAR)
+        mode(698.46, 0.121, 0.03),
+        mode(1927.7496, 0.05650717, 0.009),
+        mode(3771.684, 0.03415781, 0.003),
+        // struck(1046.5, 0.149, 0.026, BAR)
+        mode(1046.5, 0.149, 0.026),
+        mode(2888.34, 0.06958321, 0.0078),
+        // struck(1760.0, 0.106, 0.018, BAR)
+        mode(1760.0, 0.106, 0.018),
+        mode(4857.6, 0.04950215, 0.0054),
+    ]
+}
+priv const DONE_GAIN: f64 = 0.662
+
+/// One step of Mulberry32, the deterministic PRNG matching Cuelume's `seeded()`: in `[0, 1)`.
+@overflow(wrap)
+priv fn rng_next(mut state: u32) -> f64 {
+    state = state + 0x6d2b_79f5
+    let mixed: u32 = (state ^ (state >> 15)) * (1 | state)
+    mixed = (mixed + (mixed ^ (mixed >> 7)) * (61 | mixed)) ^ mixed
+    (mixed ^ (mixed >> 14)).to_f64() / 4_294_967_296.0
+}
+
+@overflow(wrap)
+priv fn seed_of(text: str) -> u32 {
+    let hash: u32 = 2_166_136_261
+    let bytes: [u8] = text
+    for byte in bytes { hash = (hash ^ byte.to_u32()) * 16_777_619 }
+    hash
+}
+
+/// The coefficients `[b0, b1, b2, a1, a2]` of a Web Audio biquad.
+priv fn biquad(kind: Filter, freq: f64, q: f64) -> [f64; 5] {
+    let w = 2.0 * PI * std.f64.min(freq, SR / 2.0 - 1.0) / SR
+    let (s, c) = std.f64.sin_cos(w)
+    match kind {
+        .Bandpass => {
+            let a = s / (2.0 * q)
+            let a0 = 1.0 + a
+            [a / a0, 0.0, -a / a0, (-2.0 * c) / a0, (1.0 - a) / a0]
+        },
+        .Lowpass | .Highpass => {
+            // Web Audio interprets lowpass/highpass Q in dB.
+            let a = s / (2.0 * std.f64.pow(10.0, q / 20.0))
+            let a0 = 1.0 + a
+            let (edge, middle) = if kind == .Lowpass { ((1.0 - c) / 2.0, 1.0 - c) } else { ((1.0 + c) / 2.0, -(1.0 + c)) }
+            [edge / a0, middle / a0, edge / a0, (-2.0 * c) / a0, (1.0 - a) / a0]
+        },
+    }
+}
+
+/// A running filter: its coefficients and the last two inputs and outputs.
+priv struct Biquad {
+    k: [f64; 5]
+    x1: f64 = 0.0
+    x2: f64 = 0.0
+    y1: f64 = 0.0
+    y2: f64 = 0.0
+}
+
+@inline
+priv fn filter_next(mut f: Biquad, x: f64) -> f64 {
+    let y = f.k[0] * x + f.k[1] * f.x1 + f.k[2] * f.x2 - f.k[3] * f.y1 - f.k[4] * f.y2
+    f.x2 = f.x1
+    f.x1 = x
+    f.y2 = f.y1
+    f.y1 = y
+    y
+}
+
+priv fn apply_biquad(mut samples: [f64], k: [f64; 5]) {
+    let f = Biquad { k }
+    for x in mut samples { x = filter_next(mut f, x) }
+}
+
+priv fn envelope(l: Layer, t: f64) -> f64 {
+    if t < l.attack {
+        l.peak * t / l.attack
+    } else {
+        // 60 dB exponential fall: tau = decay / (3 * ln(10)).
+        l.peak * std.f64.exp((l.attack - t) / (l.decay / (3.0 * LN_10)))
+    }
+}
+
+priv fn shared_noise() -> Vec<f32> {
+    let rng = NOISE_SEED
+    let out: Vec<f32> = Vec.with_capacity(NOISE_SAMPLES)
+    for _ in 0..NOISE_SAMPLES { out.push((2.0 * rng_next(mut rng) - 1.0).to_f32()) }
+    out
+}
+
+priv fn room_impulse(seed: u32) -> Vec<f64> {
+    let len = (ROOM_SECONDS * SR).to_u64()
+    let rng = seed
+    let fall = (ROOM_DECAY_DB / 20.0) * LN_10
+    let raw: Vec<f64> = Vec.with_capacity(len)
+    let energy = 0.0f64
+    for i in 0..len {
+        let t = i.to_f64() / SR
+        let v = 0.0f64
+        if t >= ROOM_PREDELAY {
+            v = (2.0 * rng_next(mut rng) - 1.0) * std.f64.exp(-fall * t / ROOM_SECONDS)
+            energy += v * v
+        }
+        raw.push(v)
+    }
+    let scale = 1.0 / std.f64.sqrt(energy)
+    for v in mut raw { v *= scale }
+    apply_biquad(mut raw, biquad(.Lowpass, ROOM_LOWPASS, FLAT_Q))
+    raw
+}
+
+/// In-place radix-2 FFT of a power-of-two length.
+priv fn fft(mut re: [f64], mut im: [f64]) requires re.len == im.len {
+    let n = re.len()
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while j & bit != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j ^= bit
+        if i < j {
+            let r = re[i]
+            re[i] = re[j]
+            re[j] = r
+            let m = im[i]
+            im[i] = im[j]
+            im[j] = m
+        }
+    }
+    let sines: Vec<f64> = Vec.filled(n / 2, 0.0)
+    let cosines: Vec<f64> = Vec.filled(n / 2, 0.0)
+    let len: u64 = 2
+    while len <= n {
+        let half = len / 2
+        let angle = -2.0 * PI / len.to_f64()
+        for k in 0..half {
+            let (s, c) = std.f64.sin_cos(angle * k.to_f64())
+            sines[k] = s
+            cosines[k] = c
+        }
+        let start: u64 = 0
+        while start < n {
+            for k in 0..half {
+                let s = sines[k]
+                let c = cosines[k]
+                let u = start + k
+                let v = u + half
+                let tr = re[v] * c - im[v] * s
+                let ti = re[v] * s + im[v] * c
+                re[v] = re[u] - tr
+                im[v] = im[u] - ti
+                re[u] += tr
+                im[u] += ti
+            }
+            start += len
+        }
+        len <<= 1
+    }
+}
+
+priv fn padded(x: [f64], n: u64) -> Vec<f64> {
+    let out = Vec.filled<f64>(n, 0.0)
+    for i in 0..x.len() { out[i] = x[i] }
+    out
+}
+
+/// The first `x.len()` samples of `x * h`.
+priv fn convolve(x: [f64], h: [f64]) -> Vec<f64> {
+    let n: u64 = 1
+    while n < x.len() + h.len() { n <<= 1 }
+    let ar = padded(x, n)
+    let ai = Vec.filled<f64>(n, 0.0)
+    let br = padded(h, n)
+    let bi = Vec.filled<f64>(n, 0.0)
+    fft(mut ar, mut ai)
+    fft(mut br, mut bi)
+    for i in 0..n {
+        let r = ar[i] * br[i] - ai[i] * bi[i]
+        let m = ar[i] * bi[i] + ai[i] * br[i]
+        ar[i] = r
+        ai[i] = -m
+    }
+    fft(mut ar, mut ai)
+    let inv = 1.0 / n.to_f64()
+    ar.truncate(x.len())
+    for v in mut ar { v *= inv }
+    ar
+}
+
+/// The layers of a cue mixed together, before the room and the master chain.
+priv fn dry_mix(layers: [Layer], seed: u32) -> Vec<f64> {
+    let max_end = 0.0f64
+    for l in layers { max_end = std.f64.max(max_end, layer_end(l)) }
+    let dry = Vec.filled<f64>(std.f64.ceil((max_end + ROOM_SECONDS + 0.05) * SR).to_u64(), 0.0)
+    let noise = shared_noise()
+    let rng = seed
+    for l in layers {
+        let limit = std.num.min(std.f64.round(layer_end(l) * SR).to_u64(), dry.len())
+        let noise_from = std.f64.floor(rng_next(mut rng) * noise.len().to_f64()).to_u64()
+        match l.source {
+            .Tone { freq, glide } => {
+                let phase = 0.0f64
+                for i in 0..limit {
+                    let t = i.to_f64() / SR
+                    let f = match glide {
+                        .Some(g) => if t < g.seconds { freq * std.f64.pow(g.to / freq, t / g.seconds) } else { g.to },
+                        .None => freq,
+                    }
+                    phase += 2.0 * PI * f / SR
+                    dry[i] += envelope(l, t) * std.f64.sin(phase)
+                }
+            },
+            .Noise { filter, freq, q } => {
+                let running = Biquad { k: biquad(filter, freq, q) }
+                for i in 0..limit {
+                    let x = noise[(noise_from + i) % noise.len()].to_f64()
+                    dry[i] += envelope(l, i.to_f64() / SR) * filter_next(mut running, x)
+                }
+            },
+        }
+    }
+    dry
+}
+
+/// One ear: the dry mix with a little of `seed`'s room, through the master gain and high-pass.
+priv fn channel(dry: [f64], seed: u32, gain: f64) -> Vec<f64> {
+    let out = convolve(dry, room_impulse(seed))
+    for i in 0..dry.len() { out[i] = (dry[i] + out[i] * ROOM_SEND) * gain }
+    apply_biquad(mut out, biquad(.Highpass, SUBSONIC_HZ, FLAT_Q))
+    out
+}
+
+/// The WAV file of a cue. It takes tens of milliseconds, so the caller keeps the result.
+pub fn synthesize(cue: Cue) -> Vec<u8> {
+    let (layers, master_gain, seed_label) = match cue {
+        .Shutter => (shutter_layers(), SHUTTER_GAIN, "mech.tap.normal.both.0"),
+        .Done => (done_layers(), DONE_GAIN, "mech.success.normal.both.0"),
+    }
+    let dry = dry_mix(layers, seed_of(seed_label))
+    let gain = master_gain * OUTPUT_GAIN
+    let left = channel(dry, ROOM_SEEDS[0], gain)
+    let right = channel(dry, ROOM_SEEDS[1], gain)
+
+    let peak = 0.0f64
+    for v in left { peak = std.f64.max(peak, v.abs()) }
+    for v in right { peak = std.f64.max(peak, v.abs()) }
+    if peak > 0.0 {
+        let scale = NORMALIZE_PEAK / peak
+        for v in mut left { v *= scale }
+        for v in mut right { v *= scale }
+    }
+
+    let frames = left.len()
+    while frames > 1 && std.f64.max(left[frames - 1].abs(), right[frames - 1].abs()) < TRIM_THRESHOLD { frames -= 1 }
+    let fade = std.num.min(FADE_OUT_FRAMES, frames)
+    for i in 0..fade {
+        let w = (fade - 1 - i).to_f64() / fade.to_f64()
+        left[frames - fade + i] *= w
+        right[frames - fade + i] *= w
+    }
+    encode_wav(left.view_of()[..frames], right.view_of()[..frames])
+}
+
+/// The nearest 16-bit sample.
+priv fn quantize(v: f64) -> i16 { std.f64.round(v * 32767.0).to_i16() }
+
+priv fn encode_wav(left: [f64], right: [f64]) -> Vec<u8> requires left.len == right.len {
+    let data_bytes = (LEAD_IN_FRAMES + left.len()) * 4
+    let out = std.bytes.Bytes.with_capacity(WAV_HEADER + data_bytes)
+    out.push_str("RIFF")
+    out.push_u32_le((36 + data_bytes).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1) // PCM
+    out.push_u16_le(2) // stereo
+    out.push_u32_le(SAMPLE_RATE.to_u32())
+    out.push_u32_le((SAMPLE_RATE * 4).to_u32())
+    out.push_u16_le(4) // block align
+    out.push_u16_le(16) // bits per sample
+    out.push_str("data")
+    out.push_u32_le(data_bytes.to_u32())
+    out.resize(WAV_HEADER + LEAD_IN_FRAMES * 4, 0)
+    for i in 0..left.len() {
+        out.push_u16_le(quantize(left[i]).to_u16())
+        out.push_u16_le(quantize(right[i]).to_u16())
+    }
+    out.into_vec()
+}
+
+/// How long the WAV of [[synthesize]] plays, in microseconds.
+pub fn wav_duration_us(wav: [u8]) -> u64 {
+    if wav.len() < WAV_HEADER { return 0 }
+    (wav.len() - WAV_HEADER) / 4 * 1_000_000 / SAMPLE_RATE
+}

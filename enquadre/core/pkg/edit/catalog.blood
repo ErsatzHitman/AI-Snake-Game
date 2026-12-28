@@ -1,0 +1,149 @@
+/// The editor's fixed tables: tools with their keys, shapes, aspects, and the shortcuts sheet.
+namespace edit
+
+@derive(Eq, Show, std.Json)
+pub struct ToolInfo {
+    pub tool: Tool
+    pub icon: str
+    pub label: str
+    /// The number key, if it has one, and the letter key.
+    pub number: str
+    pub letter: str
+}
+
+/// The dock, in order. Keys follow edit.here; Spotlight, Step and Color picker are Enquadre's.
+pub const TOOLS: [ToolInfo; 12] = [
+    ToolInfo { tool: .Select, icon: "select.svg", label: "Select and move", number: "1", letter: "V" }
+    ToolInfo { tool: .Pen, icon: "pen.svg", label: "Pen", number: "2", letter: "P" }
+    ToolInfo { tool: .Highlight, icon: "highlight.svg", label: "Highlight", number: "3", letter: "H" }
+    ToolInfo { tool: .Arrow, icon: "arrow.svg", label: "Arrow", number: "4", letter: "A" }
+    ToolInfo { tool: .Shapes, icon: "rectangle.svg", label: "Shapes", number: "5", letter: "U" }
+    ToolInfo { tool: .Text, icon: "text.svg", label: "Text", number: "6", letter: "X" }
+    ToolInfo { tool: .Redact, icon: "redact.svg", label: "Redact", number: "7", letter: "R" }
+    ToolInfo { tool: .Crop, icon: "crop.svg", label: "Crop", number: "8", letter: "C" }
+    ToolInfo { tool: .Frame, icon: "frame.svg", label: "Frame and background", number: "9", letter: "B" }
+    ToolInfo { tool: .Spotlight, icon: "spotlight.svg", label: "Spotlight", number: "", letter: "S" }
+    ToolInfo { tool: .Step, icon: "step.svg", label: "Numbered step", number: "", letter: "N" }
+    ToolInfo { tool: .ColorPicker, icon: "eyedropper.svg", label: "Color picker", number: "", letter: "I" }
+]
+
+@derive(Eq, Show, std.Json)
+pub struct ShapeInfo {
+    pub shape: ShapeTool
+    pub icon: str
+    pub label: str
+}
+
+pub const SHAPES: [ShapeInfo; 3] = [
+    ShapeInfo { shape: .Rectangle, icon: "rectangle.svg", label: "Rectangle" }
+    ShapeInfo { shape: .Circle, icon: "circle.svg", label: "Circle" }
+    ShapeInfo { shape: .Line, icon: "line.svg", label: "Line" }
+]
+
+@derive(Eq, Show, std.Json)
+pub struct RedactInfo {
+    pub style: model.RedactStyle
+    pub icon: str
+    pub label: str
+}
+
+pub const REDACT_STYLES: [RedactInfo; 3] = [
+    RedactInfo { style: .Pixelate, icon: "pixels.svg", label: "Pixels" }
+    RedactInfo { style: .Blur, icon: "blur.svg", label: "Blur" }
+    RedactInfo { style: .Black, icon: "black.svg", label: "Black" }
+]
+
+@derive(Eq, Show, std.Json)
+pub struct FormatInfo {
+    pub format: Format
+    pub label: str
+    pub extension: str
+}
+
+pub const FORMATS: [FormatInfo; 3] = [
+    FormatInfo { format: .Png, label: "PNG", extension: "png" }
+    FormatInfo { format: .Jpeg, label: "JPEG", extension: "jpg" }
+    FormatInfo { format: .Webp, label: "WebP", extension: "webp" }
+]
+
+/// Crop presets. `Free` has no ratio.
+pub const ASPECTS: [str; 5] = ["Free", "1:1", "4:3", "16:9", "9:16"]
+
+/// Width over height of crop preset `index`.
+pub fn aspect_ratio(index: u64) -> Option<f32> {
+    match index {
+        1 => .Some(1.0)
+        2 => .Some(4.0 / 3.0)
+        3 => .Some(16.0 / 9.0)
+        4 => .Some(9.0 / 16.0)
+        _ => .None
+    }
+}
+
+/// The two main colors of each frame preset, where the custom gradient starts from. They are the
+/// first two blobs of the `render` package's presets, in the same order.
+const PRESET_COLORS: [(u32, u32); 10] = [
+    (0x5c78ee, 0xc95ca4)
+    (0x4da3f5, 0x5cd2e8)
+    (0x2e82bc, 0x2bc4b2)
+    (0x5ca678, 0xdbe094)
+    (0x7b2d68, 0xe85d75)
+    (0x823ec4, 0xdf4f8e)
+    (0x233e7a, 0x372c6b)
+    (0x37404f, 0x282e3b)
+    (0xb3ccf0, 0xcfcfeb)
+    (0xe3c4b8, 0xeed0b2)
+]
+
+@derive(Eq, Show, std.Json)
+pub struct KeyHelp {
+    pub label: str
+    pub keys: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct KeyGroup {
+    pub title: str
+    pub rows: Vec<KeyHelp>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Catalog {
+    pub tools: Vec<ToolInfo>
+    pub shapes: Vec<ShapeInfo>
+    pub redact_styles: Vec<RedactInfo>
+    pub formats: Vec<FormatInfo>
+    pub aspects: Vec<str>
+    pub colors: Vec<u32>
+    /// The keyboard shortcuts sheet, with Windows key names.
+    pub shortcuts: Vec<KeyGroup>
+}
+
+pub fn Catalog.new() -> Catalog {
+    Catalog {
+        tools: [t.clone() for t in TOOLS]
+        shapes: [s.clone() for s in SHAPES]
+        redact_styles: [r.clone() for r in REDACT_STYLES]
+        formats: [f.clone() for f in FORMATS]
+        aspects: [a.clone() for a in ASPECTS]
+        colors: [c for c in COLORS]
+        shortcuts: [
+            key_group("Tools", [
+                ("Select and move", "1 · V"), ("Pen", "2 · P"), ("Highlight", "3 · H"), ("Arrow", "4 · A")
+                ("Shapes", "5 · U"), ("Text", "6 · X"), ("Redact", "7 · R"), ("Crop", "8 · C"), ("Frame", "9 · B")
+                ("Spotlight", "S"), ("Numbered step", "N"), ("Color picker", "I")
+            ])
+            key_group("Edit", [
+                ("Undo / redo", "Ctrl+Z · Ctrl+Y"), ("Copy image", "Ctrl+C"), ("Copy text (OCR)", "Ctrl+Shift+C")
+                ("Save / Save as", "Ctrl+S · Ctrl+Shift+S"), ("Paste an image as a layer", "Ctrl+V")
+                ("Delete selection", "Del"), ("Duplicate", "Ctrl+D"), ("Forward / backward", "Ctrl+] · Ctrl+[")
+                ("Nudge (Shift: 10 px)", "Arrows"), ("Rotate / flip / reset", "] · F · 0"), ("Finish crop or text", "Enter · Esc")
+            ])
+            key_group("View", [("Zoom in / out", "= · -"), ("Fit / 100%", "Z · Ctrl+1"), ("Pan when zoomed", "Wheel")])
+        ]
+    }
+}
+
+priv fn key_group(title: str, rows: Vec<(str, str)>) -> KeyGroup {
+    KeyGroup { title: title.clone(), rows: [KeyHelp { label: r.0.clone(), keys: r.1.clone() } for r in rows] }
+}

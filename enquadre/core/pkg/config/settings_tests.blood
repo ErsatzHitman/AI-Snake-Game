@@ -1,0 +1,251 @@
+namespace config
+
+test "a malformed region does not clear an unnamed output" {
+    let saved = parse("region  1 2 3 4\nregion screen 5 6 broken 8\nregion bad\rname 5 6 7 8\n")
+    assert saved.last_region == .Some(Region { name: "", left: 1, top: 2, right: 3, bottom: 4 })
+    assert parse("region 1 2 3 4").last_region is .None
+    assert parse("region a 1 2 3 2147483648").last_region is .None
+}
+
+test "a region keeps a monitor name with spaces and negative coordinates" {
+    let named = Region { name: "HDMI 1  é", left: -56, top: 48, right: -2147483648, bottom: 2147483647 }
+    let saved = parse(format(Settings { last_region: .Some(named.clone()) }))
+    assert saved.last_region == .Some(named)
+}
+
+test "monitor names cannot add settings lines" {
+    for name in ["screen\nafter echo", "screen\r", "a\rb"] {
+        let s = Settings { last_region: .Some(Region { name: name.clone(), left: 5, top: 6, right: 7, bottom: 8 }) }
+        assert file_text(s) == .Err("monitor name contains a line break")
+        assert parse(format(s)) == Settings {}
+    }
+}
+
+test "file names with a line break stay out of the file" {
+    let s = Settings { last_save: .Some("/tmp/a\nafter rm -rf ~"), folder: .Some("/tmp/b\r"), editor: .Some("a\r\nb") }
+    assert parse(format(s)) == Settings {}
+    let s = Settings { last_save: .Some("/tmp/a\rb.png") }
+    assert parse(format(s)) == s
+}
+
+test "round trips every field" {
+    let settings = Settings {
+        shortcut: .Some(VirtualKey { mods: 2, key: 46 })
+        hotkey: .Some("shift+super+KeyS")
+        snap: false
+        magnifier: false
+        guides: true
+        cursor: true
+        icon_only: true
+        quality: 80
+        folder: .Some(r"C:\Users\me\Pictures\Shots and more")
+        ask_save: false
+        confirm_discard: false
+        editor: .Some("tool=4 color=ff3b30")
+        last_region: .Some(Region { name: "DP-1", left: 1, top: 2, right: 300, bottom: 400 })
+        after: .Some("curl -F file=@{file} https://example.com")
+        sound: true
+        notifications: true
+        dock_icon: true
+        quick_copy: .Own
+        copy_shortcut: .Some("shift+KeyC")
+        quick_save: .Main
+        save_shortcut: .Some("alt+KeyS")
+        last_save: .Some(r"C:\Users\me\Pictures\Enquadre 1.png")
+        onboarded: true
+        delay: 3
+        exports: 7
+        star_answered: true
+        check_updates: false
+        ocr_engine: .Some(.Paddle)
+    }
+    assert parse(format(settings)) == settings
+    assert parse("garbage\nsnap on") == Settings {}
+}
+
+test "the default file lists every option" {
+    let expected = """
+        snap on
+        guides off
+        magnifier on
+        cursor off
+        icon-only off
+        sound off
+        notifications off
+        dock-icon off
+        quality 92
+        quick-copy off
+        quick-save off
+        delay 0
+        ask-save on
+        confirm-discard on
+        check-updates on
+        """
+    assert format(Settings {}) == "$expected\n"
+    assert parse(format(Settings {})) == Settings {}
+    assert parse("") == Settings {}
+}
+
+test "switches turn on only for on" {
+    for name in ["sound", "notifications", "dock-icon", "ask-save", "snap", "guides", "magnifier", "cursor", "icon-only", "check-updates"] {
+        let on = parse("$name on")
+        assert format(on).contains("$name on\n")
+        assert format(parse("$name on\n$name off")).contains("$name off\n")
+        for other in ["$name off", "$name yes", "$name", "$name ON", "$name on "] {
+            assert format(parse(other)).contains("$name off\n")
+        }
+        assert parse(format(on)) == on
+    }
+    assert parse("onboarded on").onboarded && !parse("onboarded on\nonboarded").onboarded
+    assert parse("star-answered on").star_answered && !parse("star-answered yes").star_answered
+}
+
+test "only explicitly turning off confirm discard skips the prompt" {
+    assert parse("").confirm_discard
+    assert parse("confirm-discard invalid").confirm_discard
+    assert !parse("confirm-discard off").confirm_discard
+    assert parse("confirm-discard off\nconfirm-discard on").confirm_discard
+}
+
+test "numbers are clamped and bad ones change nothing" {
+    assert parse("quality 0").quality == 1 && parse("quality 255").quality == 100
+    assert parse("quality +7").quality == 7 && parse("quality 256").quality == 92 && parse("quality 5 ").quality == 92
+    assert parse("delay 11").delay == 10 && parse("delay 4\ndelay -1").delay == 4
+    assert parse("exports 4294967295").exports == 4294967295
+    // A broken count starts again, as in the original.
+    assert parse("exports 5\nexports 4294967296").exports == 0
+    assert parse("shortcut 2 44").shortcut == .Some(VirtualKey { mods: 2, key: 44 })
+    for bad in ["shortcut 2", "shortcut 2  44", "shortcut a 44", "shortcut 2 44 1", "shortcut"] {
+        assert parse(bad).shortcut is .None
+    }
+}
+
+test "text options keep their spaces and ignore empty values" {
+    assert parse("folder  /a b ").folder == .Some(" /a b ")
+    assert parse("hotkey ctrl+F8\nhotkey \nhotkey").hotkey == .Some("ctrl+F8")
+    assert parse("after \u{3000} curl x \t").after == .Some("curl x")
+    assert parse("after curl\nafter  \u{a0}").after == .Some("curl")
+    assert parse("ocr-engine system").ocr_engine == .Some(.System)
+    assert parse("ocr-engine paddle\nocr-engine other").ocr_engine is .None
+    assert parse("quick-copy own\nquick-save main").quick_copy is .Own
+    assert parse("quick-copy own\nquick-copy Own").quick_copy is .Off
+}
+
+test "lines end like the original's" {
+    let s = parse("cursor on\r\nguides on\r")
+    assert s.cursor && !s.guides
+    assert parse("folder a\r\r\n").folder == .Some("a\r")
+    assert parse("\n\n\ncursor on\n\n").cursor
+}
+
+test "the trigger decides the quick actions" {
+    let s = Settings { quick_copy: .Main, quick_save: .Own }
+    assert s.quick_actions(.Main) == QuickActions { copy: true, save: false }
+    assert s.quick_actions(.Copy) == QuickActions { copy: true, save: false }
+    assert s.quick_actions(.Save) == QuickActions { copy: false, save: true }
+    assert Settings {}.quick_actions(.Main) == QuickActions { copy: false, save: false }
+}
+
+test "expand tilde resolves the home prefix" {
+    let home = "/home/vlad"
+    for p in ["~", "~/", "~///"] { assert expand_tilde(.Linux, p, home) == home }
+    assert expand_tilde(.Linux, "~/Pictures/Enquadre", home) == "/home/vlad/Pictures/Enquadre"
+    assert expand_tilde(.Macos, "~//Pictures/Enquadre", home) == "/home/vlad/Pictures/Enquadre"
+    for p in ["/tmp/shots", "~vlad/shots", "a/~/b", "", r"~\shots"] { assert expand_tilde(.Linux, p, home) == p }
+    let home = r"C:\Users\me"
+    assert expand_tilde(.Windows, r"~\Shots", home) == r"C:\Users\me\Shots"
+    assert expand_tilde(.Windows, r"~/\Shots/x", home) == r"C:\Users\me\Shots/x"
+    assert expand_tilde(.Windows, r"~\D:\Shots", home) == r"D:\Shots"
+    assert expand_tilde(.Windows, r"~\", home) == home
+}
+
+test "saves without a dialog go to the folder or Pictures" {
+    let s = Settings {}
+    assert s.save_folder(.Linux, "/home/me") == "/home/me/Pictures"
+    assert s.save_folder(.Linux, "") == "Pictures"
+    assert s.save_folder(.Windows, r"C:\Users\me") == r"C:\Users\me\Pictures"
+    assert s.configured_folder(.Linux, "/home/me") is .None
+    assert s.folder_label(.Windows) == "Windows default" && s.folder_label(.Macos) == "Pictures"
+    s.ask_save = false
+    assert s.folder_label(.Windows) == "Pictures"
+    s.folder = .Some("~/Shots")
+    assert s.save_folder(.Linux, "/home/me") == "/home/me/Shots" && s.folder_label(.Linux) == "~/Shots"
+}
+
+test "record saved keeps a fixed default folder when ask save is off" {
+    let s = Settings { folder: .Some("/home/vlad/Pictures/Enquadre"), ask_save: false }
+    s.record_saved(.Linux, "/tmp/one-off.png")
+    assert s.folder == .Some("/home/vlad/Pictures/Enquadre")
+    assert s.last_save == .Some("/tmp/one-off.png")
+
+    s.ask_save = true
+    s.record_saved(.Linux, "/tmp/picked/shot.png")
+    assert s.folder == .Some("/tmp/picked")
+    assert s.last_save == .Some("/tmp/picked/shot.png")
+    s.record_saved(.Windows, r"C:\shot.png")
+    assert s.folder == .Some(r"C:\")
+    s.record_saved(.Linux, "/")
+    assert s.folder is .None
+}
+
+test "parents and names skip dots like the original's paths" {
+    assert parent_of(.Linux, "/a/./b") == .Some("/a")
+    assert parent_of(.Linux, "/a//.//b") == .Some("/a")
+    assert parent_of(.Linux, "a//b/") == .Some("a")
+    assert parent_of(.Linux, "a") == .Some("")
+    assert parent_of(.Linux, "a/.") == .Some("")
+    for p in ["/a/.", "/a/./", "/a//.//.//"] { assert parent_of(.Linux, p) == .Some("/") && file_name(.Linux, p) == "a" }
+    assert parent_of(.Windows, r"C:\a\.\") == .Some(r"C:\") && parent_of(.Windows, r"C:\.\") is .None
+    assert parent_of(.Linux, "./a") == .Some(".")
+    assert parent_of(.Linux, "/.") is .None && parent_of(.Linux, "") is .None
+    assert same_path(.Linux, "/a//b/./c/", "/a/b/c") && !same_path(.Linux, "/a", "a")
+    assert same_path(.Windows, r"C:\a/b", r"C:\a\b") && !same_path(.Linux, r"a\b", "a/b")
+}
+
+test "buttons step within their limits" {
+    let s = Settings { delay: 9, quality: 97 }
+    s.step_delay(true)
+    s.step_delay(true)
+    s.step_quality(true)
+    assert s.delay == 10 && s.quality == 100
+    s.quality = 12
+    s.step_quality(false)
+    assert s.quality == 10
+    s.quality = 3
+    s.step_quality(false)
+    assert s.quality == 10
+    s.delay = 0
+    s.step_delay(false)
+    assert s.delay == 0
+}
+
+test "star reminder waits for five exports and ten idle seconds" {
+    assert star_wait(4, false, 60_000) is .None
+    assert star_wait(5, false, 3_000) == .Some(7_000)
+    assert star_wait(5, false, 10_000) == .Some(0)
+    assert star_wait(12, false, 90_000) == .Some(0)
+    assert star_wait(50, true, 60_000) is .None
+    let s = Settings { exports: std.u32.MAX }
+    s.count_export()
+    assert s.exports == std.u32.MAX
+}
+
+test "copy and save confirmations follow the notifications setting where there is one" {
+    assert !Settings {}.confirms(.Linux) && !Settings {}.confirms(.Windows) && Settings {}.confirms(.Macos)
+    assert Settings { notifications: true }.confirms(.Linux)
+}
+
+test "the capture delay can come from the environment" {
+    assert capture_delay(.None, 3) == 3 && capture_delay(.Some("200"), 3) == 200
+    assert capture_delay(.Some("300"), 3) == 3 && capture_delay(.Some(""), 3) == 3
+}
+
+test "the app folder follows each platform's variables" {
+    let all = Places { local_app_data: .Some(r"C:\L"), xdg_config_home: .Some("/x"), home: .Some("/h"), temp: "/t" }
+    assert app_folder(.Windows, all) == r"C:\L\Enquadre"
+    assert app_folder(.Macos, all) == "/h/Library/Application Support/Enquadre"
+    assert app_folder(.Linux, all) == "/x/Enquadre"
+    assert app_folder(.Linux, Places { home: .Some("/h"), temp: "/t" }) == "/h/.config/Enquadre"
+    for platform in [Platform.Macos, .Linux] { assert app_folder(platform, Places { temp: "/t" }) == "/t/Enquadre" }
+    assert app_folder(.Linux, Places { settings_dir: .Some("d"), home: .Some("/h"), temp: "/t" }) == "d"
+}

@@ -1,0 +1,75 @@
+/// Work on pixel buffers: turning a pasted picture and reading colors.
+/// Every buffer is straight RGBA8, row by row.
+namespace edit
+
+/// Whether `pixels` holds a non-empty `width` x `height` image.
+pub fn is_image(pixels: [u8], width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && width <= MAX_SIDE && height <= MAX_SIDE
+        && pixels.len() == width.to_u64() * height.to_u64() * 4
+}
+
+/// The image that becomes `pixels` once flipped then turned clockwise `turns` times. Odd turns
+/// swap its width and height.
+pub fn unoriented(pixels: [u8], width: u32, height: u32, turns: u8, flip: bool) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if turns % 4 == 0 && !flip { return pixels.to_vec() }
+    let odd = turns % 2 == 1
+    let out_w: u64 = if odd { h } else { w }
+    let out_h: u64 = if odd { w } else { h }
+    let out: Vec<u8> = Vec.filled(out_w * out_h * 4, 0)
+    for y in 0..out_h {
+        let row = out.slice_mut(y * out_w * 4, (y + 1) * out_w * 4)
+        for x in 0..out_w {
+            // Where the flipped, then turned pixel went.
+            let fx: u64 = if flip { out_w - 1 - x } else { x }
+            let from: u64 = match turns % 4 {
+                0 => y * w + fx
+                1 => fx * w + (w - 1 - y)
+                2 => (h - 1 - y) * w + (w - 1 - fx)
+                _ => (h - 1 - fx) * w + y
+            }
+            let to = x * 4
+            let from = from * 4
+            row[to] = pixels[from]
+            row[to + 1] = pixels[from + 1]
+            row[to + 2] = pixels[from + 2]
+            row[to + 3] = pixels[from + 3]
+        }
+    }
+    out
+}
+
+/// The color at `(x, y)` as `0xRRGGBB`, with translucent pixels blended over the stage's
+/// background. `None` outside the image.
+pub fn pixel_rgb(pixels: [u8], width: u32, height: u32, x: i64, y: i64) -> Option<u32> {
+    if x < 0 || y < 0 || x >= width.to_i64() || y >= height.to_i64() { return .None }
+    if !is_image(pixels, width, height) { return .None }
+    let i = (y.to_u64() * width.to_u64() + x.to_u64()) * 4
+    let a = pixels[i + 3].to_u32()
+    let back = model.rgb(STAGE)
+    let r = mix(pixels[i], back.r, a)
+    let g = mix(pixels[i + 1], back.g, a)
+    let b = mix(pixels[i + 2], back.b, a)
+    .Some(r << 16 | g << 8 | b)
+}
+
+priv fn mix(over: u8, under: u8, alpha: u32) -> u32 {
+    (over.to_u32() * alpha + under.to_u32() * (255 - alpha) + 127) / 255
+}
+
+/// Pixels along each side of the color picker's magnifier.
+pub const LOUPE_SPAN: u64 = 11
+
+/// The colors around `(x, y)` for the magnifier, row by row. Cells outside the image show the
+/// stage. `out` holds [[LOUPE_SPAN]] squared colors.
+pub fn loupe(pixels: [u8], width: u32, height: u32, x: u32, y: u32, mut out: [u32]) -> bool {
+    if out.len() != LOUPE_SPAN * LOUPE_SPAN || !is_image(pixels, width, height) { return false }
+    let half = (LOUPE_SPAN / 2).to_i64()
+    for i in 0..out.len() {
+        let column = x.to_i64() + (i % LOUPE_SPAN).to_i64() - half
+        let row = y.to_i64() + (i / LOUPE_SPAN).to_i64() - half
+        out[i] = pixel_rgb(pixels, width, height, column, row) ?? STAGE
+    }
+    true
+}

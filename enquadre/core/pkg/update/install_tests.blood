@@ -1,0 +1,120 @@
+namespace update
+
+priv fn nothing() -> InstallContext {
+    InstallContext {
+        flatpak_id: ""
+        flatpak_info_exists: false
+        snap: ""
+        appimage: ""
+        scoop: ""
+        scoop_global: ""
+        home: ""
+        homebrew_cask_present: false
+    }
+}
+
+test "detects Linux install methods" {
+    let cases = [
+        ("/home/me/.local/bin/Enquadre", InstallMethod.Direct),
+        ("/usr/local/bin/Enquadre", InstallMethod.Direct),
+        ("/usr/bin/Enquadre", InstallMethod.DistroPackage),
+        ("/bin/Enquadre", InstallMethod.DistroPackage),
+        ("/nix/store/abc-enquadre/bin/Enquadre", InstallMethod.DistroPackage),
+        ("/gnu/store/abc-enquadre/bin/Enquadre", InstallMethod.DistroPackage),
+        ("/run/current-system/sw/bin/Enquadre", InstallMethod.DistroPackage),
+        ("/home/linuxbrew/.linuxbrew/bin/Enquadre", InstallMethod.HomebrewFormula),
+        ("/app/bin/Enquadre", InstallMethod.Flatpak),
+        ("/snap/enquadre/1/Enquadre", InstallMethod.Snap),
+    ]
+    for (exe, want) in cases { assert detect_install_method(.Linux, exe, nothing()) == want }
+    let tmp = "/tmp/Enquadre"
+    assert detect_install_method(.Linux, tmp, InstallContext { flatpak_id: "dev.example.enquadre", ..nothing() }) == .Flatpak
+    assert detect_install_method(.Linux, tmp, InstallContext { flatpak_info_exists: true, ..nothing() }) == .Flatpak
+    assert detect_install_method(.Linux, tmp, InstallContext { snap: "/snap/enquadre/1", ..nothing() }) == .Snap
+    let appimage = InstallContext { appimage: "/home/me/Applications/Enquadre.AppImage", ..nothing() }
+    assert detect_install_method(.Linux, "/tmp/.mount_Enquadre/Enquadre", appimage) == .AppImage
+    assert !InstallMethod.AppImage.is_managed() && !InstallMethod.Direct.is_managed()
+    assert InstallMethod.Flatpak.is_managed() && InstallMethod.DistroPackage.is_managed()
+}
+
+test "looks for the running version in every Homebrew prefix" {
+    assert cask_probes("", "0.1.2") == [
+        CaskProbe { dir: "/opt/homebrew/Caskroom/enquadre/0.1.2", app: "/opt/homebrew/Caskroom/enquadre/0.1.2/Enquadre.app" },
+        CaskProbe { dir: "/usr/local/Caskroom/enquadre/0.1.2", app: "/usr/local/Caskroom/enquadre/0.1.2/Enquadre.app" },
+    ]
+    assert cask_probes("/brew", "0.1.2")[0].dir == "/brew/Caskroom/enquadre/0.1.2"
+}
+
+test "detects macOS install methods" {
+    let app = "/Applications/Enquadre.app/Contents/MacOS/Enquadre"
+    let dmg = InstallContext { home: "/Users/alice", ..nothing() }
+    let brew = InstallContext { homebrew_cask_present: true, ..dmg.clone() }
+    assert detect_install_method(.MacOs, app, brew) == .HomebrewCask
+    assert detect_install_method(.MacOs, "/Users/alice$app", brew) == .HomebrewCask
+    assert detect_install_method(.MacOs, "/Users/alice$app", InstallContext { home: "/Users/alice//", ..brew.clone() }) == .HomebrewCask
+    // A local dev binary on a machine that also has Homebrew Cask installed stays Direct.
+    assert detect_install_method(.MacOs, "/Users/alice/src/enquadre/target/debug/Enquadre", brew) == .Direct
+    // Plain DMG drag-install to /Applications with no Caskroom entry is Direct.
+    assert detect_install_method(.MacOs, app, dmg) == .Direct
+    assert detect_install_method(.MacOs, "/opt/homebrew/Caskroom/enquadre/0.1.2$app", dmg) == .HomebrewCask
+    assert detect_install_method(.MacOs, "/opt/homebrew/Cellar/enquadre/0.1.2/bin/Enquadre", dmg) == .HomebrewFormula
+    assert detect_install_method(.MacOs, "/opt/local/bin/Enquadre", dmg) == .DistroPackage
+}
+
+test "detects Windows install methods" {
+    assert detect_install_method(.Windows, r"C:\Users\me\AppData\Local\Programs\Enquadre\Enquadre.exe", nothing()) == .Direct
+    assert detect_install_method(.Windows, r"D:\Portable\Enquadre\Enquadre.exe", nothing()) == .Direct
+    // Default Scoop location without SCOOP env var set.
+    assert detect_install_method(.Windows, r"C:\Users\me\scoop\apps\enquadre\0.1.2\Enquadre.exe", nothing()) == .Scoop
+    // Custom SCOOP root via env var, including Windows verbatim \\?\ paths.
+    let custom = InstallContext { scoop: r"D:\Tools\MyScoop", ..nothing() }
+    assert detect_install_method(.Windows, r"d:\tools\myscoop\apps\enquadre\current\Enquadre.exe", custom) == .Scoop
+    assert detect_install_method(.Windows, r"\\?\D:\Tools\MyScoop\apps\enquadre\0.1.2\Enquadre.exe", custom) == .Scoop
+    let global = InstallContext { scoop: r"\", scoop_global: r"\\Server\Scoop\", ..nothing() }
+    assert detect_install_method(.Windows, r"\\?\UNC\server\scoop\shims\Enquadre.exe", global) == .Scoop
+    assert detect_install_method(.Windows, r"C:\apps\Enquadre.exe", global) == .Direct
+}
+
+test "names each package manager and its upgrade command" {
+    assert InstallMethod.HomebrewCask.upgrade_command("") == .Some("brew upgrade --cask enquadre")
+    assert InstallMethod.HomebrewFormula.upgrade_command("") == .Some("brew upgrade enquadre")
+    assert InstallMethod.Scoop.upgrade_command("") == .Some("scoop update enquadre")
+    assert InstallMethod.Snap.upgrade_command("") == .Some("snap refresh enquadre")
+    assert InstallMethod.Flatpak.upgrade_command("dev.example.enquadre") == .Some("flatpak update dev.example.enquadre")
+    assert InstallMethod.DistroPackage.upgrade_command("") is .None && InstallMethod.Direct.upgrade_command("") is .None
+    assert InstallMethod.DistroPackage.manager_name() == .Some("your system package manager")
+    assert InstallMethod.HomebrewCask.manager_name() == .Some("Homebrew") && InstallMethod.AppImage.manager_name() is .None
+}
+
+priv fn package_name(platform: Platform, cpu: str, method: InstallMethod, exe: str, uninstaller: bool) -> str {
+    match detect_update_package(platform, cpu, method, exe, uninstaller) {
+        .Some(p) => p.asset_name(ver("0.2.0")),
+        .None => "",
+    }
+}
+
+test "selects the matching update package on every platform" {
+    let win = r"C:\Users\me\AppData\Local\Programs\Enquadre\Enquadre.exe"
+    let mac = "/Applications/Enquadre.app/Contents/MacOS/Enquadre"
+    assert package_name(.Windows, "x86_64", .Direct, win, true) == "enquadre-0.2.0-windows-x64-Setup.exe"
+    assert package_name(.Windows, "aarch64", .Direct, r"D:\tools\Enquadre.exe", false) == "enquadre-0.2.0-windows-arm64-portable.zip"
+    assert package_name(.MacOs, "aarch64", .Direct, mac, false) == "enquadre-0.2.0-macos-arm64.dmg"
+    assert package_name(.MacOs, "x86_64", .Direct, mac, false) == "enquadre-0.2.0-macos-x64.dmg"
+    // Translocated or loose macOS executables must not attempt in-place DMG swaps.
+    assert package_name(.MacOs, "aarch64", .Direct, "/private/var/folders/aa/bb/T/AppTranslocation/123/d/Enquadre.app/Contents/MacOS/Enquadre", false) == ""
+    assert package_name(.MacOs, "aarch64", .Direct, "/Users/me/src/enquadre/target/release/Enquadre", false) == ""
+    assert package_name(.Linux, "x86_64", .AppImage, "/tmp/.mount_Enquadre/Enquadre", false) == "enquadre-0.2.0-linux-amd64.AppImage"
+    assert package_name(.Linux, "aarch64", .Direct, "/home/me/.local/bin/Enquadre", false) == "enquadre-0.2.0-linux-arm64.tar.xz"
+    assert package_name(.Linux, "riscv64", .Direct, "/home/me/.local/bin/Enquadre", false) == ""
+    // Package-manager installs never self-update.
+    for managed in [InstallMethod.HomebrewCask, InstallMethod.HomebrewFormula, InstallMethod.Scoop, InstallMethod.Flatpak, InstallMethod.Snap, InstallMethod.DistroPackage] {
+        assert package_name(.Linux, "x86_64", managed, "/usr/bin/Enquadre", false) == ""
+    }
+}
+
+test "finds the app bundle around an executable" {
+    assert macos_app_bundle("/Applications/Enquadre.app/Contents/MacOS/Enquadre") == .Some("/Applications/Enquadre.app")
+    for bad in ["", "/", "Enquadre", "/MacOS/Enquadre", "/Contents/MacOS/Enquadre", "/a.app/MacOS/Enquadre", "/a/Contents/MacOS/Enquadre", "/.app/Contents/MacOS/Enquadre"] {
+        assert macos_app_bundle(bad) is .None
+    }
+}

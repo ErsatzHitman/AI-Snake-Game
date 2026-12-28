@@ -1,0 +1,104 @@
+/// Minisign signatures: Ed25519 over a file or its BLAKE2b-512 hash, plus a signed comment.
+namespace update
+
+/// A minisign public key.
+@derive(Copy, Eq, Show)
+pub struct PublicKey {
+    key_id: [u8; 8]
+    key: [u8; 32]
+}
+
+/// A parsed `.minisig` file.
+@derive(Eq, Show)
+pub struct Signature {
+    pub untrusted_comment: str
+    /// The comment the signer vouches for, once [[verify]] passes.
+    pub trusted_comment: str
+    /// Whether the signature covers the BLAKE2b-512 hash of the file rather than the file.
+    pub prehashed: bool
+    key_id: [u8; 8]
+    signature: [u8; 64]
+    comment_signature: [u8; 64]
+}
+
+@derive(Copy, Eq, Show)
+pub enum SignatureError {
+    /// A line is missing, is no base64, or has the wrong length.
+    Encoding
+    /// The two algorithm bytes are not minisign's.
+    Algorithm
+    /// Another key made the signature.
+    KeyId
+    /// The signature covers the file itself, which the caller doesn't allow.
+    Legacy
+    /// The file or the trusted comment is not what was signed.
+    Mismatch
+}
+
+priv const TRUSTED_PREFIX: str = "trusted comment: "
+
+priv fn decode64(line: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(line), .Standard) ?? [] }
+
+/// Decodes the base64 line of a public key.
+pub fn PublicKey.from_base64(line: str) -> PublicKey fails { SignatureError } {
+    let bytes = decode64(line)
+    if bytes.len() != 42 { fail SignatureError.Encoding }
+    if bytes[0] != 'E' || (bytes[1] != 'd' && bytes[1] != 'D') { fail SignatureError.Algorithm }
+    let k = PublicKey { key_id: [0; 8], key: [0; 32] }
+    for i in 0..8 { k.key_id[i] = bytes[2 + i] }
+    for i in 0..32 { k.key[i] = bytes[10 + i] }
+    k
+}
+
+/// Reads a public key file: a comment line, then the key.
+pub fn PublicKey.decode(text: str) -> PublicKey fails { SignatureError } {
+    let at: u64 = 0
+    let _ = next_line(text, mut at)
+    PublicKey.from_base64(next_line(text, mut at) ?? "")?
+}
+
+/// Reads a signature file.
+pub fn Signature.decode(text: str) -> Signature fails { SignatureError } {
+    let at: u64 = 0
+    let .Some(untrusted) = next_line(text, mut at) else { fail SignatureError.Encoding }
+    let .Some(first) = next_line(text, mut at) else { fail SignatureError.Encoding }
+    let bytes = decode64(first)
+    if bytes.len() != 74 { fail SignatureError.Encoding }
+    let .Some(comment) = next_line(text, mut at) else { fail SignatureError.Encoding }
+    let .Some(second) = next_line(text, mut at) else { fail SignatureError.Encoding }
+    let global = decode64(second)
+    if global.len() != 64 || !std.text.starts_with(comment, TRUSTED_PREFIX) { fail SignatureError.Encoding }
+    if bytes[0] != 'E' || (bytes[1] != 'd' && bytes[1] != 'D') { fail SignatureError.Algorithm }
+    let s = Signature {
+        untrusted_comment: untrusted.to_owned()
+        trusted_comment: comment[TRUSTED_PREFIX.len..].clone()
+        prehashed: bytes[1] == 'D'
+        key_id: [0; 8]
+        signature: [0; 64]
+        comment_signature: [0; 64]
+    }
+    for i in 0..8 { s.key_id[i] = bytes[2 + i] }
+    for i in 0..64 {
+        s.signature[i] = bytes[10 + i]
+        s.comment_signature[i] = global[i]
+    }
+    s
+}
+
+/// Checks that `k` signed both `data` and the trusted comment. A signature over the file itself
+/// passes only with `allow_legacy`.
+pub fn PublicKey.verify(k: PublicKey, data: [u8], s: Signature, allow_legacy: bool) fails { SignatureError } {
+    if s.key_id != k.key_id { fail SignatureError.KeyId }
+    if !s.prehashed && !allow_legacy { fail SignatureError.Legacy }
+    let data_check = if s.prehashed {
+        let hash = std.crypto.blake2b_512(data)
+        std.crypto.ed25519_verify_bytes(k.key, hash[..], s.signature[..])
+    } else {
+        std.crypto.ed25519_verify_bytes(k.key, data, s.signature[..])
+    }
+    if data_check != .Valid { fail SignatureError.Mismatch }
+    let signed = std.bytes.Bytes.with_capacity(64 + s.trusted_comment.len)
+    signed.push_bytes(s.signature[..])
+    signed.push_str(s.trusted_comment)
+    if std.crypto.ed25519_verify_bytes(k.key, signed, s.comment_signature[..]) != .Valid { fail SignatureError.Mismatch }
+}

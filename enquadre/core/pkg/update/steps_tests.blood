@@ -1,0 +1,445 @@
+namespace update
+
+priv const SEED: [u8; 32] = [7; 32]
+priv const PACKAGE_SIZE: u64 = 1000
+priv const PACKAGE_DIGEST: str = "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3"
+
+priv fn base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+/// The test key as a minisign public key line, with key id 1.
+priv fn test_key() -> str {
+    let line = std.bytes.Bytes.with_capacity(42)
+    line.push_str("Ed")
+    line.push_u64_le(1)
+    line.push_bytes(std.crypto.ed25519_public(SEED)[..])
+    base64(line.view_of())
+}
+
+priv fn test_sign(text: str, comment: str) -> str {
+    let hash = std.crypto.blake2b_512(std.bytes.of_str(text))
+    let signature = std.crypto.ed25519_sign_bytes(SEED, hash[..])
+    let line = std.bytes.Bytes.with_capacity(74)
+    line.push_str("ED")
+    line.push_u64_le(1)
+    line.push_bytes(signature[..])
+    let signed = std.bytes.Bytes.with_capacity(128)
+    signed.push_bytes(signature[..])
+    signed.push_str(comment)
+    let global = std.crypto.ed25519_sign_bytes(SEED, signed.view_of())
+    "untrusted comment: test\n${base64(line.view_of())}\ntrusted comment: $comment\n${base64(global[..])}\n"
+}
+
+priv fn test_config() -> Config { Config { public_key: test_key(), ..site() } }
+
+/// A signed release 0.2.0 with every package.
+priv fn test_release() -> Release {
+    let sums = ""
+    let assets: Vec<ReleaseAsset> = []
+    for name in ["linux-amd64.AppImage", "linux-amd64.tar.xz", "macos-arm64.dmg", "windows-x64-Setup.exe", "windows-x64-portable.zip"] {
+        sums = "$sums$PACKAGE_DIGEST  enquadre-0.2.0-$name\n"
+        assets.push(asset("enquadre-0.2.0-$name", "$PAGE/download/v0.2.0/enquadre-0.2.0-$name", PACKAGE_SIZE))
+    }
+    let sha256sums_sig = test_sign(sums, "enquadre-release:v0.2.0")
+    Release { manifest: .Some(SignedManifest { sha256sums: sums, sha256sums_sig, assets }), ..plain_release("0.2.0", "$PAGE/tag/v0.2.0") }
+}
+
+priv fn linux() -> Site {
+    Site {
+        platform: .Linux
+        cpu: "x86_64"
+        method: .Direct
+        exe: "/opt/enquadre/Enquadre"
+        has_uninstaller: false
+        appimage: ""
+        updates_dir: "/home/me/.config/enquadre/updates"
+        system_root: ""
+        home: "/home/me"
+        temp_dir: "/tmp"
+        agent: "Enquadre/0.1.2"
+        pid: 42
+    }
+}
+
+priv fn appimage() -> Site { Site { method: .AppImage, exe: "/tmp/.mount/Enquadre", appimage: "/home/me/Enquadre.AppImage", ..linux() } }
+
+priv fn mac() -> Site { Site { platform: .MacOs, cpu: "aarch64", exe: "/Applications/Enquadre.app/Contents/MacOS/Enquadre", ..linux() } }
+
+priv fn portable() -> Site {
+    Site { platform: .Windows, exe: r"D:\Tools\Enquadre.exe", updates_dir: r"C:\Users\me\updates", system_root: r"C:\Windows", ..linux() }
+}
+
+priv fn setup() -> Site { Site { exe: r"C:\Program Files\Enquadre\Enquadre.exe", has_uninstaller: true, ..portable() } }
+
+priv fn every_site() -> Vec<Site> { [linux(), appimage(), mac(), portable(), setup()] }
+
+/// What the update replaces.
+priv fn target_of(s: Site) -> str {
+    match s.platform {
+        .MacOs => "/Applications/Enquadre.app",
+        _ => if s.appimage.len > 0 { s.appimage.clone() } else { s.exe.clone() },
+    }
+}
+
+/// A pretend computer: paths and what is in them. A bundle's content starts with `app`.
+priv struct Disk {
+    files: std.BTreeMap<str, str>
+    log: Vec<str> = []
+    mounted: bool = false
+    /// The number of the action to answer with `fault`, counting from 0.
+    fault_at: u64 = std.u64.MAX
+    fault: Reply = .Failed { error: "boom" }
+    digest: str = PACKAGE_DIGEST
+    bundle_id: str = "dev.example.enquadre"
+    team: str = "TEAM1"
+    needs_admin: bool = false
+}
+
+priv fn disk_for(s: Site) -> Disk {
+    let files = std.BTreeMap.new<str, str>()
+    files.insert(target_of(s), if s.platform == .MacOs { "app old" } else { "old" })
+    files.insert("/usr/bin/tar", "tar")
+    files.insert("/opt/enquadre/LICENSE", "old license")
+    files.insert(r"D:\Tools\LICENSE.txt", "old license")
+    files.insert(r"D:\Tools\Enquadre.exe.old", "older")
+    Disk { files }
+}
+
+priv fn put(mut d: Disk, path: str, content: str) { d.files.insert(path.clone(), content.clone()) }
+
+priv fn read(d: Disk, path: str) -> str { d.files.get_cloned(path.clone()) ?? "" }
+
+priv fn move_file(mut d: Disk, from: str, to: str) -> bool {
+    let content = read(d, from)
+    if content.len == 0 { return false }
+    let _ = d.files.remove(from.clone())
+    put(mut d, to, content)
+    true
+}
+
+priv fn exited(ok: bool) -> Reply { .Exited { ok, output: "" } }
+
+/// The argument `back` places from the end.
+priv fn arg(args: Vec<str>, back: u64) -> str { args[args.len() - 1 - back].clone() }
+
+priv fn run_program(mut d: Disk, program: str, args: Vec<str>, path_env: str) -> Reply {
+    let last = arg(args, 0)
+    match std.path.file_name_view_in(.Windows, program) ?? "" {
+        "tar.exe" => {
+            if program != r"C:\Windows\System32\tar.exe" { return exited(false) }
+            put(mut d, "$last\\Enquadre.exe", "new")
+            put(mut d, "$last\\LICENSE.txt", "new license")
+        },
+        "tar" => {
+            if path_env != "/usr/bin:/bin" { return exited(false) }
+            put(mut d, "$last/enquadre-0.2.0-linux-amd64/Enquadre", "new")
+            put(mut d, "$last/enquadre-0.2.0-linux-amd64/LICENSE", "new license")
+        },
+        "hdiutil" => {
+            let mount = if args[0] == "attach" { arg(args, 1) } else { last }
+            d.mounted = args[0] == "attach"
+            if d.mounted { put(mut d, "$mount/Enquadre.app", "app new") } else { let _ = d.files.remove("$mount/Enquadre.app") }
+        },
+        "codesign" => {
+            if args[0] == "-dv" { return .Exited { ok: true, output: "Identifier=${d.bundle_id}\nTeamIdentifier=${if read(d, last) == "app old" { "TEAM1" } else { d.team.clone() }}\n" } }
+        },
+        "ditto" => {
+            let app = read(d, args[0])
+            put(mut d, last, app)
+        },
+        "osascript" => put(mut d, "/Applications/Enquadre.app", "app new"),
+        _ => {},
+    }
+    exited(true)
+}
+
+/// A word for the log.
+priv fn verb(a: Action) -> str {
+    match a {
+        .Lock => "lock",
+        .MakeDir { .. } => "mkdir",
+        .MakeTempFile { .. } | .MakeTempDir { .. } => "stage",
+        .Download { .. } => "download",
+        .Run { program, args, .. } => {
+            let name = (std.path.file_name_view_in(.Windows, program) ?? "").to_owned()
+            if name == "hdiutil" { args[0].clone() } else { name }
+        },
+        .Inspect { .. } => "inspect",
+        .CopyMode { .. } => "mode",
+        .Rename { .. } => "rename",
+        .SwapFolders { .. } => "swap",
+        .Copy { .. } => "copy",
+        .Remove { .. } => "remove",
+        .Finish { .. } => "finish",
+        .Fail { .. } => "fail",
+    }
+}
+
+priv fn perform(mut d: Disk, action: Action) -> Reply {
+    let n = d.log.len()
+    d.log.push(verb(action))
+    if n == d.fault_at { return d.fault.clone() }
+    match action {
+        .MakeTempFile { dir, prefix, suffix } => {
+            let path = "$dir/${prefix}1$suffix"
+            put(mut d, path, "empty")
+            return .Path { path }
+        },
+        .MakeTempDir { dirs, prefix, .. } => {
+            let path = "${dirs[0]}/${prefix}1"
+            put(mut d, path, "folder")
+            return .Path { path }
+        },
+        .Download { dest, size, .. } => {
+            put(mut d, dest, "new")
+            return .Downloaded { bytes: size, sha256: d.digest.clone() }
+        },
+        .Run { program, args, path_env } => return run_program(mut d, program, args, path_env),
+        .Inspect { path, .. } => {
+            let content = read(d, path)
+            let kind: FileKind = if content.len == 0 { .Missing } else if std.text.starts_with(content, "app") { .Folder } else { .File }
+            return .Found { kind, bytes: content.len }
+        },
+        .Rename { from, to } => if !move_file(mut d, from, to) { return .Failed { error: "not found" } },
+        .SwapFolders { a, b } => {
+            if d.needs_admin { return .Denied { error: "permission denied" } }
+            let first = read(d, a)
+            let second = read(d, b)
+            put(mut d, a, second)
+            put(mut d, b, first)
+        },
+        .Copy { from, to } => {
+            let content = read(d, from)
+            put(mut d, to, content)
+        },
+        .Remove { path } => {
+            let gone: Vec<str> = []
+            for (name, _) in d.files.entries_cloned() { if std.text.starts_with(name, path) { gone.push(name.clone()) } }
+            for name in gone { let _ = d.files.remove(name.clone()) }
+        },
+        .Lock | .MakeDir { .. } | .CopyMode { .. } | .Finish { .. } | .Fail { .. } => {},
+    }
+    .Done
+}
+
+priv fn is_final(a: Action) -> bool { a is .Finish { .. } || a is .Fail { .. } }
+
+/// Runs an update to its final action.
+priv fn drive(mut d: Disk, s: Site) -> Action {
+    let i = Installer.new(test_config(), ver("0.1.2"), test_release(), s)
+    let a = i.start()
+    for _ in 0u64..100 {
+        if is_final(a) {
+            assert i.next(.Done) == a
+            return a
+        }
+        let reply = perform(mut d, a)
+        a = i.next(reply)
+    }
+    a
+}
+
+priv fn failure(a: Action) -> str { if a is .Fail { error } { error.clone() } else { "" } }
+
+priv fn log_of(d: Disk) -> str { std.text.join(d.log, " ") }
+
+/// Whether anything of the update is still around.
+priv fn has_leftovers(d: Disk) -> bool {
+    for (name, _) in d.files.entries_cloned() { if std.text.contains(name, ".enquadre-update-") || std.text.contains(name, "setup-") { return true } }
+    d.mounted
+}
+
+test "replaces a Linux binary and its license" {
+    let d = disk_for(linux())
+    let a = drive(mut d, linux())
+    assert a == .Finish { launch: Launch {
+        program: "/opt/enquadre/Enquadre"
+        args: ["--wait-pid", "42"]
+        raw_arg: ""
+        env_remove: ["APPIMAGE", "APPDIR", "ARGV0", "OWD", "ENQUADRE_REPORT_FD"]
+        error: "Could not relaunch Enquadre"
+    } }
+    assert log_of(d) == "lock stage download mkdir inspect tar inspect mode rename inspect inspect copy remove"
+    assert read(d, "/opt/enquadre/Enquadre") == "new" && read(d, "/opt/enquadre/LICENSE") == "new license"
+    assert !has_leftovers(d)
+}
+
+test "replaces an AppImage" {
+    let d = disk_for(appimage())
+    let a = drive(mut d, appimage())
+    assert a is .Finish { launch } && launch.program == "/home/me/Enquadre.AppImage"
+    assert log_of(d) == "lock stage download mode rename"
+    assert read(d, "/home/me/Enquadre.AppImage") == "new" && !has_leftovers(d)
+}
+
+test "swaps a macOS bundle" {
+    let d = disk_for(mac())
+    let a = drive(mut d, mac())
+    assert a is .Finish { launch } && launch.program == "/usr/bin/open"
+        && launch.args == ["-n", "/Applications/Enquadre.app", "--args", "--wait-pid", "42"]
+    assert log_of(d) == "lock codesign inspect mkdir stage download mkdir attach inspect codesign codesign ditto detach xattr swap remove touch remove"
+    assert read(d, "/Applications/Enquadre.app") == "app new" && !has_leftovers(d)
+}
+
+test "asks for administrator rights only when the bundle's folder needs them" {
+    let d = Disk { needs_admin: true, ..disk_for(mac()) }
+    assert drive(mut d, mac()) is .Finish { .. }
+    assert std.text.ends_with(log_of(d), "swap osascript touch remove")
+    assert read(d, "/Applications/Enquadre.app") == "app new" && !has_leftovers(d)
+    let refusal = Disk { needs_admin: true, fault_at: 15, fault: exited(false), ..disk_for(mac()) }
+    assert failure(drive(mut refusal, mac())) == "Administrator permission is required to replace Enquadre.app."
+    assert read(refusal, "/Applications/Enquadre.app") == "app old" && !has_leftovers(refusal)
+}
+
+test "refuses an app with another identifier or team" {
+    let other_id = Disk { bundle_id: "com.evil", ..disk_for(mac()) }
+    assert failure(drive(mut other_id, mac())) == "Updated app bundle identifier does not match Enquadre."
+    let other_team = Disk { team: "TEAM2", ..disk_for(mac()) }
+    assert failure(drive(mut other_team, mac())) == "Updated app signing team does not match the installed app."
+    let unsigned = Disk { team: "not set", ..disk_for(mac()) }
+    assert failure(drive(mut unsigned, mac())) == "Updated app signing team does not match the installed app."
+    assert read(unsigned, "/Applications/Enquadre.app") == "app old" && !has_leftovers(unsigned)
+}
+
+test "forces a busy disk image to detach" {
+    let d = Disk { fault_at: 12, fault: exited(false), ..disk_for(mac()) }
+    assert drive(mut d, mac()) is .Finish { .. }
+    assert std.text.contains(log_of(d), "ditto detach detach xattr") && !d.mounted
+}
+
+test "swaps a portable Windows executable through a backup" {
+    let d = disk_for(portable())
+    let a = drive(mut d, portable())
+    assert a is .Finish { launch } && launch.program == r"D:\Tools\Enquadre.exe" && launch.env_remove.is_empty()
+    assert log_of(d) == "lock stage download mkdir tar.exe inspect remove rename rename inspect inspect copy remove"
+    assert read(d, r"D:\Tools\Enquadre.exe") == "new" && read(d, r"D:\Tools\Enquadre.exe.old") == "old"
+    assert read(d, r"D:\Tools\LICENSE.txt") == "new license"
+}
+
+test "puts the portable executable back when the new one can't take its place" {
+    let d = Disk { fault_at: 8, ..disk_for(portable()) }
+    assert failure(drive(mut d, portable())) == "Could not put updated executable in place: boom"
+    assert read(d, r"D:\Tools\Enquadre.exe") == "old" && !has_leftovers(d)
+}
+
+test "hands a verified installer to NSIS" {
+    let d = disk_for(setup())
+    assert drive(mut d, setup()) == .Finish { launch: Launch {
+        program: r"C:\Users\me\updates\enquadre-0.2.0-Setup.exe"
+        args: ["/S", "/RELAUNCH"]
+        raw_arg: r"/D=C:\Program Files\Enquadre"
+        env_remove: []
+        error: "Could not start the update installer"
+    } }
+    assert log_of(d) == "lock mkdir stage download remove rename" && !has_leftovers(d)
+    let quoted = Site { exe: "C:\\bad\"quote\\Enquadre.exe", ..setup() }
+    let e = disk_for(quoted)
+    assert failure(drive(mut e, quoted)) == "Install folder path contains unsupported characters."
+    assert log_of(e) == "lock"
+}
+
+/// Checks that an update either finished or left the installed copy alone.
+priv fn check_outcome(d: Disk, s: Site, a: Action) {
+    let now = read(d, target_of(s))
+    assert is_final(a) && !has_leftovers(d)
+    if a is .Finish { .. } {
+        assert now == "new" || now == "app new" || s.has_uninstaller
+    } else {
+        assert now == "old" || now == "app old"
+        assert failure(a).len > 0
+    }
+}
+
+test "whatever fails, the installed copy works and nothing is left behind" {
+    let faults = [Reply.Failed { error: "boom" }, Reply.Failed { error: "" }, Reply.Denied { error: "no" }, exited(false)]
+    for s in every_site() {
+        let whole = disk_for(s)
+        let _ = drive(mut whole, s)
+        for fault_at in 0..whole.log.len() {
+            for fault in faults {
+                // A cleanup that fails leaves what it couldn't remove.
+                if whole.log[fault_at] == "remove" || whole.log[fault_at] == "detach" { continue }
+                let d = Disk { fault_at, fault: fault.clone(), ..disk_for(s) }
+                let a = drive(mut d, s)
+                check_outcome(d, s, a)
+            }
+        }
+    }
+}
+
+test "replies of the wrong kind never trap or skip the checks" {
+    let odd = [Reply.Done, Reply.Path { path: "" }, Reply.Path { path: "/x" }, Reply.Downloaded { bytes: PACKAGE_SIZE, sha256: "" }, exited(true), Reply.Found { kind: .File, bytes: 1 }]
+    for s in every_site() {
+        for reply in odd {
+            let i = Installer.new(test_config(), ver("0.1.2"), test_release(), s)
+            let a = i.start()
+            for _ in 0u64..60 { a = i.next(reply) }
+            assert a is .Fail { .. }
+        }
+    }
+}
+
+test "a download that is not the signed file goes nowhere" {
+    for s in every_site() {
+        let d = Disk { digest: std.text.repeat("0", 64), ..disk_for(s) }
+        let a = drive(mut d, s)
+        assert failure(a) == "Downloaded update failed checksum verification."
+        check_outcome(d, s, a)
+        let short = Disk { fault: .Downloaded { bytes: PACKAGE_SIZE - 1, sha256: PACKAGE_DIGEST }, ..disk_for(s) }
+        let whole = disk_for(s)
+        let _ = drive(mut whole, s)
+        for n in 0..whole.log.len() { if whole.log[n] == "download" { short.fault_at = n } }
+        assert failure(drive(mut short, s)) == "Downloaded update failed checksum verification."
+        let upper = Disk { digest: "A665A45920422F9D417E4867EFDC4FB8A04A1F3FFF1FA07E998E86F7F7A27AE3", ..disk_for(s) }
+        assert drive(mut upper, s) is .Finish { .. }
+    }
+}
+
+/// The error of an update that is refused before it downloads anything.
+priv fn refusal(config: Config, current: str, release: Release, s: Site) -> str {
+    let i = Installer.new(config, ver(current), release, s)
+    let a = i.start()
+    if a is .Lock { a = i.next(.Done) }
+    failure(a)
+}
+
+test "refuses what it can't verify before any download" {
+    let r = test_release()
+    assert refusal(no_site(), "0.1.2", r, linux()) == "Updates are not set up in this build."
+    assert refusal(test_config(), "0.2.0", r, linux()) == "No newer stable release is available."
+    assert refusal(Config { public_key: "", ..site() }, "0.1.2", r, linux()) == "This build does not have an update signing key. Download the release manually."
+    assert refusal(test_config(), "0.1.2", r, Site { method: .Snap, ..linux() }) == "Automatic updates are not available for this installation."
+    assert refusal(test_config(), "0.1.2", plain_release("0.2.0", PAGE), linux()) == "This release does not include a signed update manifest."
+    assert refusal(test_config(), "0.1.2", r, Site { cpu: "aarch64", ..linux() }) == "Release does not include enquadre-0.2.0-linux-arm64.tar.xz."
+    // The key in the configuration is another one.
+    assert refusal(site(), "0.1.2", r, linux()) == "Release signature verification failed."
+    // The signed 0.2.0 sums don't cover a release that claims to be 0.3.0.
+    let replayed = Release { version: ver("0.3.0"), ..r.clone() }
+    assert refusal(test_config(), "0.1.2", replayed, linux()) == "Release does not include enquadre-0.3.0-linux-amd64.tar.xz."
+    assert refusal(test_config(), "0.1.2", r, Site { appimage: "", ..appimage() }) == "APPIMAGE path is not set."
+}
+
+test "a second process reports the update in progress" {
+    let i = Installer.new(test_config(), ver("0.1.2"), test_release(), linux())
+    assert i.start() == .Lock
+    assert i.next(.Denied { error: "" }) == .Fail { error: "An update is already in progress." }
+}
+
+test "parses a codesign identity" {
+    let signed = "Executable=/Applications/Enquadre.app/Contents/MacOS/Enquadre\nIdentifier=dev.example.enquadre\nFormat=app bundle with Mach-O thin (arm64)\nTeamIdentifier=ABCDE12345\n"
+    assert parse_codesign_identity(signed) == CodeIdentity { identifier: .Some("dev.example.enquadre"), team: .Some("ABCDE12345") }
+    assert parse_codesign_identity("Identifier=a\nTeamIdentifier=not set\n") == CodeIdentity { identifier: .Some("a"), team: .None }
+    assert parse_codesign_identity("Identifier= \nX=1") == CodeIdentity { identifier: .None, team: .None }
+}
+
+test "escapes the privileged swap" {
+    let shell = privileged_macos_swap_shell("/tmp/it's staged/Enquadre.app", "/Applications/Enquadre.app", "/tmp/backup \"1\"/Enquadre.old.app")
+    assert shell == r#"mv -f '/Applications/Enquadre.app' '/tmp/backup "1"/Enquadre.old.app' && { mv -f '/tmp/it'\''s staged/Enquadre.app' '/Applications/Enquadre.app' || { mv -f '/tmp/backup "1"/Enquadre.old.app' '/Applications/Enquadre.app'; exit 1; }; } && rm -rf '/tmp/backup "1"/Enquadre.old.app'"#
+    assert std.text.contains(applescript_escape(shell), r#"\"1\""#)
+    assert std.text.contains(applescript_escape(shell), r"'\\''s")
+}
+
+test "NSIS folders and backups" {
+    assert is_nsis_install_dir(r"C:\Users\My Name\Programs")
+    for bad in ["", "C:\\bad\"quote", "C:\\a\nb", "C:\\a\rb", "C:\\a\u{0}b"] { assert !is_nsis_install_dir(bad) }
+    assert portable_backup_path(r"D:\Tools\Enquadre.exe") == r"D:\Tools\Enquadre.exe.old"
+}

@@ -1,0 +1,271 @@
+/// What the host tells the editor, and what it asks back. JSON on both sides of the ABI.
+namespace edit
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Tool {
+    Step
+    Select
+    Pen
+    Highlight
+    Arrow
+    Shapes
+    Text
+    Redact
+    Crop
+    Frame
+    Spotlight
+    ColorPicker
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ShapeTool {
+    Rectangle
+    Circle
+    Line
+}
+
+/// Export formats, as in edit.here's export menu.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Format {
+    Png
+    Jpeg
+    Webp
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OcrEngine {
+    /// The operating system's text recognition, or Tesseract.
+    System
+    Paddle
+}
+
+/// Draggable widgets whose painted bounds map pointer positions to values.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Slider {
+    Size
+    Strength
+    Padding
+    Radius
+    /// The custom color picker's hue bar and its saturation and value square.
+    Hue
+    Shade
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DiscardChoice {
+    Cancel
+    Discard
+}
+
+/// Everything a button or shortcut can do.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Action {
+    Tool { tool: Tool }
+    Shape { shape: ShapeTool }
+    Paste
+    /// Recognizes the text in the image and copies it.
+    CopyText
+    ReadText { engine: OcrEngine }
+    Undo
+    Redo
+    Copy
+    Save
+    SaveAs
+    FormatMenu
+    SetFormat { format: Format }
+    /// Steps JPEG quality by this many points (saved for every editor).
+    Quality { step: i64 }
+    Shortcuts
+    /// Opens the project's GitHub page in the browser.
+    Repository
+    /// The star reminder's Star on GitHub: opens the project page and answers the reminder.
+    StarGitHub
+    /// The star reminder's No thanks or close: answers it without opening anything.
+    StarDismiss
+    /// In when positive, else out.
+    Zoom { direction: i64 }
+    Fit
+    Actual
+    Rotate
+    Flip
+    Reset
+    Color { color: u32 }
+    /// Whether swatches change the fill (or text background) instead of the stroke.
+    EditFill { on: bool }
+    ClearFill
+    /// Opens or closes the custom color picker.
+    Picker
+    /// Copies `#RRGGBB` for the given color to the clipboard.
+    CopyColor { color: u32 }
+    /// Samples the image once for the custom color picker, then returns to the active tool.
+    SampleColor
+    Style { style: model.RedactStyle }
+    Outside { on: bool }
+    GradientStop { stop: u64 }
+    Aspect { index: u64 }
+    CropDone
+    Background { background: model.Background }
+    FrameOn
+    Shadow
+    Forward
+    Backward
+    Duplicate
+    Delete
+    /// Moves a slider by keyboard steps.
+    Adjust { slider: Slider, delta: i64 }
+}
+
+/// The parts of the app's settings the editor reads. The host sends them again when they change.
+@derive(Eq, Show, std.Json)
+pub struct Settings {
+    /// Whether Save asks where to.
+    pub ask_save: bool
+    /// Whether closing with unsaved edits asks first.
+    pub confirm_discard: bool
+    pub quality: u8
+    /// The engine chosen earlier, if any.
+    pub ocr_engine: Option<OcrEngine>
+    /// Whether PaddleOCR is installed; `None` where it isn't available.
+    pub paddle: Option<bool>
+    /// Copies and saves so far, across sessions.
+    pub exports: u32
+    pub star_answered: bool
+}
+
+/// Mouse buttons held during a move.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Held {
+    None
+    Left
+    Other
+}
+
+/// The size of one line box of text, or of its several lines.
+@derive(Eq, Show, std.Json)
+pub struct TextSize {
+    pub text: str
+    pub font_size: f32
+    pub size: model.Size
+}
+
+/// One event. Positions and sizes are the window's logical pixels.
+@derive(Eq, Show, std.Json)
+pub enum Command {
+    /// Time passed: see [[View.wake]].
+    Tick
+    /// The window's size, and device pixels per logical pixel.
+    Viewport { width: f32, height: f32, scale: f32 }
+    Settings { settings: Settings }
+    /// The left button went down on the stage, for the `clicks`th time in a row.
+    Press { at: model.Pt, clicks: u32 }
+    Move { at: model.Pt, held: Held, shift: bool }
+    /// The left button went up, wherever that was.
+    Release { at: model.Pt }
+    /// The pointer went down on a slider painted at `bounds`.
+    Slide { slider: Slider, at: model.Pt, bounds: model.Rect }
+    /// A slider moved on screen, perhaps while it's dragged.
+    SliderBounds { slider: Slider, bounds: model.Rect }
+    /// The wheel, with 20 pixels to a line.
+    Wheel { dx: f32, dy: f32, ctrl: bool }
+    /// A key by its lowercase name (`"a"`, `"]"`, `"escape"`, `"left"`). `ctrl` is also Command.
+    /// `text` is what the key types, if anything; only the hex field reads it.
+    Key { key: str, ctrl: bool, shift: bool, alt: bool, text: Option<str> }
+    /// Typed text from the platform's input method. Ranges are UTF-16 offsets.
+    InsertText { text: str, range: Option<Span> }
+    MarkText { text: str, range: Option<Span>, selected: Option<Span> }
+    UnmarkText
+    /// The clipboard's text, for [[Effect.PasteText]] and [[Effect.PasteHex]].
+    PastedText { text: str }
+    PastedHex { text: str }
+    /// The pointer went down on the custom color picker's hex field.
+    PressHex
+    /// The hex field lost the keyboard to another control.
+    BlurHex
+    Act { action: Action }
+    /// An answer to the discard question.
+    Discard { choice: DiscardChoice }
+    /// Closes the text recognition question.
+    DismissOcr
+    /// The OCR button's distance from the window's right edge to its left edge.
+    OcrButton { inset: f32 }
+    /// [[Effect.CopyImage]] finished.
+    ImageCopied { request: u64, ok: bool }
+    /// [[Effect.SaveImage]] finished. Closing its dialog isn't a success.
+    ImageSaved { snapshot: u64, ask: bool, ok: bool }
+    /// [[Effect.ReadText]] finished with `text`, or failed with `error`.
+    TextRead { request: u64, engine: OcrEngine, text: Option<str>, error: Option<str> }
+    /// Shows a short notice.
+    Confirm { label: str }
+    /// The window's own close button.
+    Close
+    /// Answers [[Asks]]: all the sizes, and the caret or color if one was asked for. No color means
+    /// that the pixel can't be read.
+    Answer { sizes: Vec<TextSize>, caret: Option<u64>, color: Option<u32> }
+}
+
+/// What the host must do after a command, in order.
+@derive(Eq, Show, std.Json)
+pub enum Effect {
+    /// Give the editor, and not one of its controls, the keyboard.
+    FocusEditor
+    FocusHex
+    FocusNext
+    FocusPrevious
+    /// Drop the platform input method's composition.
+    ResetIme
+    /// Store the editor's preferences for the next one.
+    StorePrefs { line: str }
+    /// Copy the composed image, then report [[Command.ImageCopied]].
+    CopyImage { request: u64 }
+    /// Save the composed image, in a dialog when `ask`, then report [[Command.ImageSaved]].
+    SaveImage { snapshot: u64, format: Format, ask: bool }
+    /// Add the clipboard's image as a layer, if it has one.
+    PasteImage
+    /// Send the clipboard's text as [[Command.PastedText]] or [[Command.PastedHex]].
+    PasteText
+    PasteHex
+    /// Recognize the composed image's text, installing PaddleOCR first when `download`, then
+    /// report [[Command.TextRead]].
+    ReadText { request: u64, engine: OcrEngine, download: bool }
+    /// Put `text` on the clipboard, then send [[Command.Confirm]] with `done` or `failed`.
+    CopyText { text: str, done: str, failed: str }
+    OpenUrl { url: str }
+    SetQuality { quality: u8 }
+    SetOcrEngine { engine: OcrEngine }
+    /// Add one to the stored count of copies and saves.
+    CountExport
+    /// Remember that the star reminder was answered.
+    AnswerStar
+    CloseWindow
+}
+
+/// One text to measure.
+@derive(Eq, Show, std.Json)
+pub struct TextRun {
+    pub text: str
+    pub font_size: f32
+}
+
+/// The byte offset closest to `at`, which is relative to the text's top-left corner.
+@derive(Eq, Show, std.Json)
+pub struct CaretAsk {
+    pub text: str
+    pub at: model.Pt
+    pub font_size: f32
+}
+
+/// A pixel of the composed image on screen.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PixelAsk {
+    pub x: u32
+    pub y: u32
+}
+
+/// What the editor needs to finish a command. While any of it is set, the host replies with
+/// [[Command.Answer]] before it uses the view.
+@derive(Eq, Show, std.Json)
+pub struct Asks {
+    pub texts: Vec<TextRun>
+    pub caret: Option<CaretAsk>
+    pub pixel: Option<PixelAsk>
+}

@@ -1,4 +1,396 @@
-/// Placeholder until the port lands.
+/// Pixel compositing shared by the editor preview, Copy and Save, so all three agree.
+///
+/// Drawing follows edit.here's renderer (MIT, Copyright (c) 2026 OpenCore): arrow head
+/// proportions, text at Inter SemiBold with 1.25 line height, redaction cell sizes scaled to the
+/// image, and the mesh-gradient frame presets with ambient plus contact shadow.
+///
+/// Pixels are straight RGBA8, rows packed. The capture is passed in by the caller; everything
+/// else a document refers to (the font, image layers, host-shaped text) lives in a [[Renderer]].
 namespace render
 
-pub fn ready() -> bool { true }
+/// Most pixels an output may have.
+pub const MAX_PIXELS: u64 = 268_435_456
+const MAX_SIDE: f32 = 65536.0
+/// Longest side of a [[Renderer.preview]].
+pub const PREVIEW_EDGE: f32 = 896.0
+const CACHED_LAYERS: u64 = 4
+
+/// What to compose: a document, the part of it to show and whether its frame is drawn.
+@derive(std.Json)
+pub struct Job {
+    pub document: model.Document
+    pub layout: model.Layout
+    pub framed: bool
+}
+
+pub struct Renderer {
+    pub text: Text
+    priv layers: Vec<Layer>
+    /// Image layers scaled and oriented for their boxes, most recently used first. Dragging
+    /// anything repaints the image on every move, and rescaling a large picture each time would
+    /// make that slow; only resizing a layer needs a new copy.
+    priv scaled: Vec<ScaledLayer>
+    /// The frame backdrop (background plus shadow) for the last size and settings. Dragging a
+    /// shape repaints the image every move, but the backdrop only changes with the frame.
+    priv backdrop: Option<Backdrop>
+}
+
+/// A pasted picture's own pixels, in source orientation.
+priv struct Layer {
+    id: u64
+    image: image.Image
+}
+
+@derive(Copy, Eq)
+priv struct ScaledKey {
+    layer: u64
+    w: u32
+    h: u32
+    turns: u8
+    flip: bool
+}
+
+priv struct ScaledLayer {
+    key: ScaledKey
+    image: image.Image
+}
+
+priv struct Backdrop {
+    key: BackdropKey
+    image: image.Image
+}
+
+/// A renderer that draws text with the TrueType font in `file`. `None` for anything else.
+pub fn Renderer.new(move file: Vec<u8>) -> Option<Renderer> {
+    let .Some(font) = Font.parse(move file) else { return .None }
+    .Some(Renderer { text: Text.new(move font), layers: [], scaled: [], backdrop: .None })
+}
+
+/// Keeps the pixels a [[model.Kind.Image]] with this layer id draws, in source orientation. An
+/// id's pixels never change, so a second set for the same id is refused, like a wrong size.
+pub fn Renderer.add_layer(mut r: Renderer, id: u64, w: u32, h: u32, move pixels: Vec<u8>) -> bool {
+    if !is_image(w, h, pixels) || r.has_layer(id) { return false }
+    r.layers.push(Layer { id, image: image.Image { w, h, pixels: move pixels } })
+    true
+}
+
+pub fn Renderer.has_layer(r: Renderer, id: u64) -> bool { r.layers.view_of().any({ l => l.id == id }) }
+
+/// Forgets every layer whose id isn't in `ids`.
+pub fn Renderer.keep_layers(mut r: Renderer, ids: [u64]) {
+    let i: u64 = 0
+    while i < r.layers.len() {
+        let id = r.layers[i].id
+        if ids.any({ kept => kept == id }) { i += 1 } else { let _ = r.layers.try_remove(i) }
+    }
+    i = 0
+    while i < r.scaled.len() {
+        let id = r.scaled[i].key.layer
+        if ids.any({ kept => kept == id }) { i += 1 } else { let _ = r.scaled.try_remove(i) }
+    }
+}
+
+/// Finds `layer` scaled to `w` x `h` (oriented pixels) and oriented like the document, making it
+/// when it isn't cached. The result indexes `r.scaled`; `None` when no such layer was added.
+priv fn scaled_layer(mut r: Renderer, layer: u64, w: u32, h: u32, turns: u8, flip: bool) -> Option<u64> {
+    let key = ScaledKey { layer, w, h, turns: turns % 4, flip }
+    for i in 0..r.scaled.len() {
+        if r.scaled[i].key == key {
+            to_front(mut r.scaled, i)
+            return .Some(0)
+        }
+    }
+    if w.to_u64() * h.to_u64() > MAX_PIXELS { return .None }
+    for l in r.layers {
+        if l.id != layer { continue }
+        // Scale in source orientation (the box's axes swap on odd turns), then orient.
+        let (sw, sh): (u32, u32) = if turns % 2 == 1 { (h, w) } else { (w, h) }
+        let ready = if l.image.w == sw && l.image.h == sh {
+            oriented(sw, sh, l.image.pixels, turns, flip)
+        } else {
+            let scaled = resize_layer(l.image, sw, sh)
+            oriented(sw, sh, scaled.pixels, turns, flip)
+        }
+        if r.scaled.len() >= CACHED_LAYERS { let _ = r.scaled.try_pop() }
+        r.scaled.push(ScaledLayer { key, image: move ready })
+        to_front(mut r.scaled, r.scaled.len() - 1)
+        return .Some(0)
+    }
+    .None
+}
+
+priv fn to_front(mut cache: Vec<ScaledLayer>, i: u64) {
+    let at = i
+    while at > 0 {
+        cache.swap(at, at - 1)
+        at -= 1
+    }
+}
+
+/// Scales straight RGBA. The filter mixes neighbouring pixels: in straight RGBA the color of a
+/// transparent pixel (often black) would bleed into the visible pixels beside it and darken the
+/// picture's edges. Weighting each color by its alpha first keeps that color out.
+priv fn resize_layer(source: view image.Image, w: u32, h: u32) -> image.Image {
+    let weighted: Vec<u8> = Vec.with_capacity<u8>(source.pixels.len())
+    let src = source.pixels.view_of()
+    let at: u64 = 0
+    while at + 4 <= src.len() {
+        let a = src[at + 3].to_u32()
+        for c in src[at..at + 3] { weighted.push(((c.to_u32() * a + 127) / 255).to_u8()) }
+        weighted.push(src[at + 3])
+        at += 4
+    }
+    let out = resize(image.Image { w: source.w, h: source.h, pixels: move weighted }, w, h)
+    let dst = out.pixels.view_of_mut()
+    at = 0
+    while at + 4 <= dst.len() {
+        let a = dst[at + 3].to_u32()
+        if a > 0 {
+            for i in at..at + 3 { dst[i] = std.num.min((dst[i].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+        }
+        at += 4
+    }
+    out
+}
+
+/// Composes the document over the `width` x `height` capture `source`. `with_frame` adds the
+/// frame (background, padding, corners, shadow). `None` when the sizes don't fit together or the
+/// output would be empty or too large.
+pub fn Renderer.compose(
+    mut r: Renderer,
+    source: [u8],
+    width: u32,
+    height: u32,
+    doc: model.Document,
+    layout: model.Layout,
+    with_frame: bool,
+) -> Option<image.Image> {
+    if !is_image(width, height, source) || !fits(doc, layout, with_frame) { return .None }
+    let orient = doc.orient(width, height)
+    let visible = layout.visible
+    let turned = doc.turns % 4 != 0 || doc.flip
+    let swapped = doc.turns % 2 == 1
+    let ow = if swapped { height } else { width }
+    let oh = if swapped { width } else { height }
+    let w = visible.w.to_u32()
+    let h = visible.h.to_u32()
+    let same = layout.source_clip.is_none() && visible.x == 0.0 && visible.y == 0.0 && w == ow && h == oh
+    let canvas = if same && turned {
+        oriented(width, height, source, doc.turns, doc.flip)
+    } else if same {
+        image.Image { w, h, pixels: source.to_vec() }
+    } else {
+        let area = (layout.source_clip ?? visible).pixels(ow, oh)
+        let out = blank(w, h)
+        if area.x0 < area.x1 && area.y0 < area.y1 {
+            let part = if turned {
+                let all = oriented(width, height, source, doc.turns, doc.flip)
+                cropped(all.pixels, ow, area)
+            } else {
+                cropped(source, width, area)
+            }
+            replace(mut out, part, area.x0.to_i64() - visible.x.to_i64(), area.y0.to_i64() - visible.y.to_i64())
+        }
+        out
+    }
+    .Some(compose_canvas(mut r, move canvas, doc, orient, layout, with_frame, 1.0))
+}
+
+/// Composes a small version for a drag: at most [[PREVIEW_EDGE]] pixels on its longer side, with
+/// only the visible part of `source` sampled. Edits stay in document pixels, so the preview never
+/// changes hit testing, Copy or Save.
+pub fn Renderer.preview(
+    mut r: Renderer,
+    source: [u8],
+    width: u32,
+    height: u32,
+    doc: model.Document,
+    layout: model.Layout,
+    with_frame: bool,
+) -> Option<image.Image> {
+    if !is_image(width, height, source) || !fits(doc, layout, with_frame) { return .None }
+    let visible = layout.visible
+    let scale = preview_scale(layout, with_frame)
+    let padding: f32 = if with_frame { layout.padding } else { 0.0 }
+    let w = (visible.w * scale).round().max(1.0)
+    let h = (visible.h * scale).round().max(1.0)
+    let orient = doc.orient(width, height)
+    let size = orient.size()
+    let clip = (layout.source_clip ?? visible).pixels(size.w.to_u32(), size.h.to_u32())
+    let canvas = blank(w.to_u32(), h.to_u32())
+    let dst = canvas.pixels.view_of_mut()
+    let at: u64 = 0
+    for y in 0..h.to_u32() {
+        let sy = visible.y + ((y.to_f32() + 0.5) * visible.h / h).floor()
+        for x in 0..w.to_u32() {
+            let sx = visible.x + ((x.to_f32() + 0.5) * visible.w / w).floor()
+            if sx >= clip.x0.to_f32() && sy >= clip.y0.to_f32() && sx < clip.x1.to_f32() && sy < clip.y1.to_f32() {
+                let p = orient.inv(model.pt(sx + 0.5, sy + 0.5))
+                let from = p.y.to_u64() * width.to_u64() + p.x.to_u64()
+                if from < source.len() / 4 { std.bytes.store_u32_le_slice(mut dst, at, std.bytes.load_u32_le(source, from * 4)) }
+            }
+            at += 4
+        }
+    }
+    let source_clip: Option<model.Rect> = if layout.source_clip is .Some(c) {
+        .Some(model.Rect { x: c.x * scale, y: c.y * scale, w: c.w * scale, h: c.h * scale })
+    } else {
+        .None
+    }
+    let small = model.Layout {
+        visible: model.Rect { x: visible.x * scale, y: visible.y * scale, w, h }
+        source_clip
+        // Padding counts twice, so rounding it up can exceed the preview limit.
+        padding: (padding * scale).floor()
+    }
+    .Some(compose_canvas(mut r, move canvas, doc, orient, small, with_frame, scale))
+}
+
+/// Whether every number that sizes something is finite and within reason.
+priv fn fits(doc: model.Document, layout: model.Layout, with_frame: bool) -> bool {
+    let v = layout.visible
+    let edge = 2.0 * layout.padding
+    let placed = v.x.abs() <= 1.0e6 && v.y.abs() <= 1.0e6
+    let sized = v.w >= 1.0 && v.h >= 1.0 && v.w <= MAX_SIDE && v.h <= MAX_SIDE
+    let padded = layout.padding >= 0.0 && layout.padding <= MAX_SIDE
+    let clipped = if layout.source_clip is .Some(c) { c.x.is_finite() && c.y.is_finite() && c.w.is_finite() && c.h.is_finite() } else { true }
+    placed && sized && padded && clipped && (!with_frame || is_sane(doc.frame))
+        && (v.w + edge).to_f64() * (v.h + edge).to_f64() <= MAX_PIXELS.to_f64()
+}
+
+priv fn samples_neighbors(shape: model.Shape) -> bool {
+    match shape.kind {
+        .Redact { style, .. } => style == .Blur || style == .Pixelate
+        _ => false
+    }
+}
+
+/// Pasted images and text belong to the framed picture, under its rounded corners.
+priv fn frame_content(shape: model.Shape) -> bool { shape.kind is .Image { .. } || is_text(shape) }
+
+priv fn is_text(shape: model.Shape) -> bool { shape.kind is .Text { .. } }
+
+/// Everything the paint passes of one picture share.
+priv struct Scene {
+    orient: model.Orient
+    visible: model.Rect
+    source: model.Rect
+    scale: f32
+    long_edge: f32
+    /// The dim layer stays at the first spotlight, even when a frame splits the paint passes.
+    first_spot: Option<u64>
+    /// Every spotlight's box in output pixels, in order of their left edges.
+    openings: Vec<model.PixelRect>
+}
+
+priv fn Scene.project(s: Scene, shape: model.Shape, offset: model.Pt) -> model.Shape {
+    let orient = s.orient
+    let scale = s.scale
+    let mapped = shape.map({ p =>
+        let p = orient.fwd(p)
+        model.pt(p.x * scale + offset.x, p.y * scale + offset.y)
+    })
+    mapped.size *= scale
+    mapped
+}
+
+/// Draws shapes `from..to` with document pixel (0, 0) at `offset`.
+priv fn paint_shapes(s: Scene, mut r: Renderer, mut img: image.Image, doc: model.Document, from: u64, to: u64, offset: model.Pt) {
+    for i in from..to {
+        if doc.shapes[i].kind is .Spotlight(_) && s.first_spot != .Some(i) { continue }
+        let shape = s.project(doc.shapes[i], offset)
+        let bounds = if shape.crop_with_source { s.source } else { s.visible }.offset(offset)
+        let around = PaintContext { scale: s.scale, bounds, long_edge: s.long_edge, turns: doc.turns, flip: doc.flip }
+        draw(mut r, mut img, shape, around, s.openings)
+    }
+}
+
+/// Paints the document on `canvas`, the visible part of the capture at `scale`.
+priv fn compose_canvas(
+    mut r: Renderer,
+    move canvas: image.Image,
+    doc: model.Document,
+    orient: model.Orient,
+    layout: model.Layout,
+    with_frame: bool,
+    scale: f32,
+) -> image.Image {
+    let visible = layout.visible
+    let offset = layout.to_output(model.pt(0.0, 0.0))
+    let padding = layout.padding.to_u32()
+    let scene = Scene {
+        orient
+        visible
+        source: layout.source_clip ?? visible
+        scale
+        // Cropping must never make the redaction grid finer. Frame padding is decorative.
+        long_edge: (orient.width.max(orient.height) * scale).max(visible.w).max(visible.h)
+        first_spot: .None
+        openings: []
+    }
+    for i in 0..doc.shapes.len() {
+        if doc.shapes[i].kind is .Spotlight(box) {
+            if !(box.w > 0.0 && box.h > 0.0) { continue }
+            if scene.first_spot.is_none() { scene.first_spot = .Some(i) }
+            if scene.project(doc.shapes[i], offset).kind is .Spotlight(area) {
+                scene.openings.push(area.pixels(visible.w.to_u32() + 2 * padding, visible.h.to_u32() + 2 * padding))
+            }
+        }
+    }
+    let openings = scene.openings.view_of_mut()
+    std.slice.sort_by_key(mut openings, { o => o.x0 })
+    let count = doc.shapes.len()
+    if !with_frame {
+        paint_shapes(scene, mut r, mut canvas, doc, 0, count, offset)
+        return canvas
+    }
+
+    let radius = (doc.frame.radius * scale).max(0.0).min(visible.w.min(visible.h) / 2.0)
+    let base: u64 = 0
+    while base < count && frame_content(doc.shapes[base]) { base += 1 }
+    paint_shapes(scene, mut r, mut canvas, doc, 0, base, model.pt(-visible.x, -visible.y))
+    // Filters crossing into padding or sampling a corner need both scenes, even when there is no
+    // later layer.
+    let mixed = count
+    while mixed > base && !(radius > 0.0 && before_rounding(r, scene, doc.shapes[mixed - 1], radius)) { mixed -= 1 }
+    let out = framed(mut r, canvas, doc, padding, radius, scene, (base, mixed), offset)
+    paint_shapes(scene, mut r, mut out, doc, mixed, count, offset)
+    out
+}
+
+/// Whether a shape must be painted before the frame's corners are rounded.
+priv fn before_rounding(r: Renderer, scene: Scene, shape: model.Shape, radius: f32) -> bool {
+    let filter = samples_neighbors(shape)
+    if !frame_content(shape) && !filter { return false }
+    if shape.kind is .Redact { outside, .. } && outside { return true }
+    let mapped = scene.project(shape, model.pt(0.0, 0.0))
+    let bounds = bounds_of(r, mapped)
+    let v = scene.visible
+    let crosses = bounds.x < v.x || bounds.y < v.y || bounds.right() > v.right() || bounds.bottom() > v.bottom()
+    if filter && crosses { return true }
+    // Image origins and dimensions round independently.
+    let margin = radius + if is_text(mapped) { (mapped.font_size() * 0.25).ceil() } else { 1.0 }
+    (bounds.x < v.x + margin || bounds.right() > v.right() - margin)
+        && (bounds.y < v.y + margin || bounds.bottom() > v.bottom() - margin)
+}
+
+/// The lines of the job's text that the host should shape with the system's fonts before
+/// composing it, or before its preview.
+pub fn Renderer.missing_text(r: Renderer, job: Job, preview: bool) -> Vec<LineRequest> {
+    let out: Vec<LineRequest> = []
+    let scale: f32 = if preview { preview_scale(job.layout, job.framed) } else { 1.0 }
+    for shape in job.document.shapes {
+        if shape.kind is .Text { text, .. } {
+            for request in r.text.missing(text, shape.size * scale * model.TEXT_SIZE_FACTOR) {
+                if !out.view_of().any({ o => o == request }) { out.push(request.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// Output pixels per document pixel in a preview.
+priv fn preview_scale(layout: model.Layout, with_frame: bool) -> f32 {
+    let padding: f32 = if with_frame { layout.padding } else { 0.0 }
+    (PREVIEW_EDGE / (layout.visible.w.max(layout.visible.h) + 2.0 * padding)).min(1.0)
+}

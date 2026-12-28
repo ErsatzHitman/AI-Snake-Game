@@ -1,0 +1,91 @@
+namespace edit
+
+priv fn span(start: u64, end: u64) -> Span { Span { start, end } }
+
+test "utf16 offsets handle CJK and surrogate pairs" {
+    let text = "a日😀b"
+    let expected: Vec<(u64, u64)> = [(0, 0), (1, 1), (4, 2), (8, 4), (9, 5)]
+    for (utf8, utf16) in expected {
+        assert offset_to_utf16(text, utf8) == utf16
+        assert offset_from_utf16(text, utf16) == utf8
+    }
+    // A mid-surrogate offset inside the emoji snaps to its start.
+    assert offset_from_utf16(text, 3) == 4
+    assert offset_from_utf16(text, 99) == text.len()
+    assert offset_to_utf16(text, 6) == 2 && offset_to_utf16(text, 99) == 5
+    assert range_from_utf16(text, span(4, 1)) == span(1, 8)
+    assert range_to_utf16(text, span(1, 8)) == span(1, 4)
+}
+
+test "Japanese composition and clause conversion" {
+    let text = ""
+    let e = TextEdit.at_end(0, text)
+    e.replace_and_mark(mut text, .None, "にほんご", .None)
+    assert text == "にほんご"
+    assert e.marked == .Some(span(0, 12)) && e.selected == span(12, 12)
+    // The active conversion clause selects the first 3 UTF-16 units.
+    e.replace_and_mark(mut text, .None, "日本語テスト", .Some(span(0, 3)))
+    assert text == "日本語テスト"
+    assert e.marked == .Some(span(0, 18)) && e.selected == span(0, 9)
+    assert range_to_utf16(text, e.selected) == span(0, 3)
+    // A partial clause commit followed immediately by the remaining preedit.
+    e.replace_text(mut text, .None, "日本語")
+    assert text == "日本語" && e.marked == .None && e.selected == span(9, 9)
+    e.replace_and_mark(mut text, .None, "てすと", .None)
+    assert text == "日本語てすと" && e.marked == .Some(span(9, 18))
+    e.replace_text(mut text, .None, "テスト")
+    assert text == "日本語テスト" && e.marked == .None && e.selected == span(18, 18)
+}
+
+test "composition cancel and unmark" {
+    let text = "hello "
+    let e = TextEdit.at_end(0, text)
+    e.replace_and_mark(mut text, .None, "かんじ", .None)
+    assert text == "hello かんじ" && e.marked == .Some(span(6, 15))
+    e.replace_and_mark(mut text, .None, "", .None)
+    assert text == "hello " && e.marked == .None && e.selected == span(6, 6)
+    assert !e.unmark()
+    e.replace_and_mark(mut text, .None, "日本語テスト", .Some(span(0, 3)))
+    assert e.selected == span(6, 15)
+    assert e.unmark()
+    assert text == "hello 日本語テスト" && e.marked == .None
+    assert e.selected == span(text.len(), text.len())
+    // Typing appends after the committed composition instead of replacing the clause.
+    e.replace_text(mut text, .None, "!")
+    assert text == "hello 日本語テスト!"
+}
+
+test "caret movement and deletion with multibyte text" {
+    let text = "あ😀\nい"
+    let e = TextEdit.at_end(0, text)
+    assert e.move_line_start(text) && e.selected == span(8, 8)
+    assert !e.move_line_start(text)
+    assert e.move_left(text) && e.selected == span(7, 7)
+    assert e.move_left(text) && e.selected == span(3, 3)
+    e.replace_text(mut text, .None, "漢")
+    assert text == "あ漢😀\nい" && e.selected == span(6, 6)
+    assert e.delete_forward(mut text)
+    assert text == "あ漢\nい"
+    assert e.backspace(mut text)
+    assert text == "あ\nい" && e.selected == span(3, 3)
+    assert e.move_right(text) && e.move_line_end(text)
+    assert e.selected == span(text.len(), text.len())
+    assert !e.move_right(text) && !e.delete_forward(mut text)
+    e.selected = span(0, 0)
+    assert !e.move_left(text) && !e.backspace(mut text)
+    // A selection collapses to the side of the move, and deletes as a whole.
+    e.selected = span(0, 4)
+    assert e.move_right(text) && e.selected == span(4, 4)
+    e.selected = span(1, 99)
+    assert e.backspace(mut text)
+    assert text == "" && e.selected == span(0, 0)
+}
+
+test "a UTF-16 range wins over the composition and the selection" {
+    let text = "a😀c"
+    let e = TextEdit.at_end(0, text)
+    e.replace_text(mut text, .Some(span(1, 3)), "bb")
+    assert text == "abbc" && e.selected == span(3, 3)
+    e.replace_text(mut text, .Some(span(9, 2)), "")
+    assert text == "ab"
+}

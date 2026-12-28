@@ -1,0 +1,160 @@
+namespace update
+
+priv const SUMS: str = """
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  enquadre-0.2.0-linux-amd64.AppImage
+a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3  enquadre-0.2.0-macos-arm64.dmg
+b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c  enquadre-0.2.0-windows-x64-Setup.exe
+
+"""
+priv const SIG_020: str = "untrusted comment: signature from minisign secret key\nRUQziiX0sWvZUaOC4EtJJ7KMLVV8tj0I76tFjIjKViGW1/jWmXXfruL1h8bnC8GMaGc2zuBwsAajOSUMrpFvdMGX6Wq6hD2oJgk=\ntrusted comment: enquadre-release:v0.2.0\nJAsTvYU7kh8ujFMSliAeKa/Cd73POqhKyQwXKnH+lOKFt/BElxwXNaOlTQaAqM0BLS1b1IcHhUD6tNSOO3lCCw==\n"
+priv const SIG_019: str = "untrusted comment: signature from minisign secret key\nRUQziiX0sWvZUaOC4EtJJ7KMLVV8tj0I76tFjIjKViGW1/jWmXXfruL1h8bnC8GMaGc2zuBwsAajOSUMrpFvdMGX6Wq6hD2oJgk=\ntrusted comment: enquadre-release:v0.1.9\nE7URwvN249Z/bmvYO6ez4VV59WtxiTZeOYyWSvbZZsKdwpgzMUKgwXPU2/mRQZ1PhSXFTi0H+8+O44eRJGdkAQ==\n"
+priv const DMG_DIGEST: str = "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3"
+
+priv fn plain_release(version: str, url: str) -> Release { Release { version: ver(version), url: url.clone(), manifest: .None } }
+
+/// The error text of a check that should fail, or an empty string.
+priv fn refusal_of(json: str) -> str {
+    let _ = parse_release(site(), json) catch { e => return e.message }
+    ""
+}
+
+test "parses GitHub release JSON ignoring nested fields" {
+    let payload = r#"{
+        "author": {"login": "github-actions[bot]", "html_url": "https://github.com/apps/github-actions"},
+        "body": "notes with \"quotes\" and {braces} and [brackets]",
+        "draft": false,
+        "prerelease": false,
+        "assets": [{"name": "Enquadre.exe", "html_url": "https://evil.example/nope"}],
+        "tag_name": "v0.1.3",
+        "html_url": "https:\/\/github.com\/example\/enquadre\/releases\/tag\/v0.1.3"
+    }"#
+    assert evaluate_release(site(), ver("0.1.2"), payload)? == .Some(plain_release("0.1.3", "$PAGE/tag/v0.1.3"))
+}
+
+test "rejects drafts, prereleases and untrusted urls" {
+    let current = ver("0.1.2")
+    assert evaluate_release(site(), current, r#"{"tag_name":"v0.2.0","prerelease":true,"draft":false}"#)? is .None
+    assert evaluate_release(site(), current, r#"{"tag_name":"v0.2.0","prerelease":false,"draft":true}"#)? is .None
+    let bad = r#"{"tag_name":"v0.2.0","html_url":"https://evil.example/phish","draft":false}"#
+    assert evaluate_release(site(), current, bad)? == .Some(plain_release("0.2.0", PAGE))
+}
+
+test "a large release body" {
+    let note = std.text.repeat("note ✨ ", 20_000)
+    let payload = "{\"body\":\"$note\",\"tag_name\":\"v0.3.0\",\"html_url\":\"$PAGE/tag/v0.3.0\",\"draft\":false,\"prerelease\":false}"
+    assert evaluate_release(site(), ver("0.1.2"), payload)? == .Some(plain_release("0.3.0", "$PAGE/tag/v0.3.0"))
+}
+
+test "rejects malformed, non-object or untagged JSON" {
+    assert std.text.starts_with(refusal_of("not json"), "invalid release JSON: ")
+    assert std.text.starts_with(refusal_of(r#"{"tag_name":"v0.2.0","body":"\ud800"}"#), "invalid release JSON: ")
+    assert refusal_of("[1, 2, 3]") == "expected JSON object"
+    assert refusal_of("{\"html_url\":\"$PAGE\"}") == "release response has no tag_name"
+    assert refusal_of(r#"{"tag_name":7}"#) == "release response has no tag_name"
+    assert refusal_of(r#"{"tag_name":"nightly"}"#) == "unrecognized release tag: nightly"
+    // Null or non-string html_url falls back to the tag URL.
+    assert parse_release(site(), r#"{"tag_name":"v0.2.0","html_url":null}"#)? == .Some(plain_release("0.2.0", "$PAGE/tag/v0.2.0"))
+    // Without a releases page there is nothing to link to.
+    let release = parse_release(no_site(), r#"{"tag_name":"v0.2.0"}"#)? ?? plain_release("0.0.0", "x")
+    assert release.url == ""
+}
+
+priv fn refused_with(sums: str, sig: str, name: str, key: str) -> str {
+    let _ = verify_signed_sums(key, ver("0.2.0"), sums, sig, name) catch { e => return e.message }
+    ""
+}
+
+test "verifies signed sums and rejects tampering or version replay" {
+    let c = site()
+    let key = c.key() ?? ""
+    let dmg = "enquadre-0.2.0-macos-arm64.dmg"
+    assert verify_signed_sums(key, ver("0.2.0"), SUMS, SIG_020, dmg)? == DMG_DIGEST
+    let tampered = std.text.replace(SUMS, "a665a4", "000000")
+    assert refused_with(tampered, SIG_020, dmg, key) == "Release signature verification failed."
+    // A signature from an older version must not pass for v0.2.0 (anti-rollback).
+    assert refused_with(SUMS, SIG_019, dmg, key) == "Release signature does not match the advertised version."
+    assert refused_with(SUMS, SIG_020, "enquadre-0.2.0-linux-arm64.tar.xz", key) == "Checksum for enquadre-0.2.0-linux-arm64.tar.xz was not found in SHA256SUMS.txt."
+    assert refused_with(SUMS, "junk", dmg, key) == "Release signature could not be parsed."
+    assert refused_with(SUMS, SIG_020, dmg, "junk") == "Invalid embedded update public key."
+}
+
+/// A manifest whose `assets` object holds `assets`.
+priv fn signed_json(assets: str) -> str {
+    let sums = std.json.encode(SUMS)
+    let sig = std.json.encode(SIG_020)
+    "{\"tag_name\":\"v0.2.0\",\"html_url\":\"$PAGE/tag/v0.2.0\",\"sha256sums\":$sums,\"sha256sums_sig\":$sig,\"assets\":$assets}"
+}
+
+priv fn asset_json(name: str, url: str, size: str) -> str { "\"$name\":{\"url\":\"$url\",\"size\":$size}" }
+
+priv fn assets_of(assets: str) -> Vec<ReleaseAsset> {
+    let release = parse_release(site(), signed_json(assets)) catch { e => return [asset(e.message, "", 0)] }
+    match release {
+        .Some(r) => match r.manifest {
+            .Some(m) => m.assets.clone(),
+            .None => [],
+        },
+        .None => [],
+    }
+}
+
+priv fn asset(name: str, url: str, size: u64) -> ReleaseAsset { ReleaseAsset { name: name.clone(), url: url.clone(), size } }
+
+test "a signed manifest keeps only valid download assets" {
+    let good = "$PAGE/download/v0.2.0/enquadre-0.2.0-macos-arm64.dmg"
+    let found = assets_of("{${asset_json("enquadre-0.2.0-macos-arm64.dmg", good, "2040288")},${asset_json("evil.dmg", "https://evil.example/evil.dmg", "100")}}")
+    assert found == [asset("enquadre-0.2.0-macos-arm64.dmg", good, 2_040_288)]
+    for size in ["0", "-1", "1.5", "67108865", "\"9\"", "null", "1e3"] { assert assets_of("{${asset_json("a", good, size)}}").is_empty() }
+    assert assets_of("{${asset_json("a", good, "67108864")}}").len() == 1
+    for bad in ["[]", "{}", "null", "{\"a\":1}", "{\"a\":{\"url\":\"$good\"}}"] { assert assets_of(bad).is_empty() }
+}
+
+test "assets sort by name and the last duplicate counts" {
+    let one = "$PAGE/download/v0.2.0/one"
+    let two = "$PAGE/download/v0.2.0/two"
+    let found = assets_of("{${asset_json("b", one, "1")},${asset_json("a", one, "2")},${asset_json("b", two, "3")},${asset_json("B", two, "4")}}")
+    assert found == [asset("B", two, 4), asset("a", one, 2), asset("b", two, 3)]
+    // A later invalid entry still hides an earlier valid one.
+    assert assets_of("{${asset_json("a", one, "1")},${asset_json("a", one, "0")}}").is_empty()
+}
+
+priv fn sum(sums: str) -> str { lookup_sha256(sums, "foo.bin") catch { e => e.message } }
+
+test "lookup rejects malformed and conflicting entries" {
+    let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sum("$empty  foo.bin\n$DMG_DIGEST  foo.bin\n") == "Conflicting checksum entries for foo.bin."
+    assert sum("$empty  foo.bin\n$empty  foo.bin\n") == empty
+    assert sum("A665A45920422F9D417E4867EFDC4FB8A04A1F3FFF1FA07E998E86F7F7A27AE3 *foo.bin\n") == DMG_DIGEST
+    assert sum("\r\n  $empty\t foo.bin \r\nnoise\n") == empty
+    assert sum("abc  foo.bin") == "Malformed SHA-256 digest for foo.bin."
+    assert sum("${empty[..63]}g  foo.bin") == "Malformed SHA-256 digest for foo.bin."
+    assert sum("$empty  foo.bin.sig\n$empty  a/foo.bin\n") == "Checksum for foo.bin was not found in SHA256SUMS.txt."
+}
+
+test "a release survives its trip to the tray" {
+    let r = Release {
+        manifest: .Some(SignedManifest {
+            sha256sums: "abc  enquadre-0.2.0-windows-x64-Setup.exe\n"
+            sha256sums_sig: "untrusted comment: sig\nRWQ=\n"
+            assets: [ReleaseAsset { name: "enquadre-0.2.0-windows-x64-Setup.exe", url: "$PAGE/download/v0.2.0/enquadre-0.2.0-windows-x64-Setup.exe", size: 1_234_567 }]
+        })
+        ..plain_release("0.2.0", "$PAGE/tag/v0.2.0")
+    }
+    assert Release.from_json(site(), r.to_json()) == .Some(r)
+    assert Release.from_json(site(), plain_release("0.2.0", PAGE).to_json()) == .Some(plain_release("0.2.0", PAGE))
+    assert plain_release("0.2.0", PAGE).to_json() == "{\"html_url\":\"$PAGE\",\"tag_name\":\"v0.2.0\"}"
+    assert Release.from_json(site(), "{}") is .None
+}
+
+priv fn dmg(arch: str) -> Option<Package> { .Some(Package { kind: .MacOsDmg, arch: arch.clone() }) }
+
+test "installing in place needs a key, a package and its asset" {
+    let name = "enquadre-0.2.0-macos-arm64.dmg"
+    let r = parse_release(site(), signed_json("{${asset_json(name, "$PAGE/download/v0.2.0/$name", "9")}}"))? ?? plain_release("0.0.0", "")
+    assert r.can_install(site(), dmg("arm64"))
+    assert !r.can_install(site(), .None)
+    assert !r.can_install(site(), dmg("x64"))
+    assert !r.can_install(Config { public_key: " \n", ..site() }, dmg("arm64"))
+    assert !r.can_install(no_site(), dmg("arm64"))
+    assert !plain_release("0.2.0", PAGE).can_install(site(), dmg("arm64"))
+}

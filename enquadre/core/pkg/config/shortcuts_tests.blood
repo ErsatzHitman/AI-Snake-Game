@@ -1,0 +1,234 @@
+namespace config
+
+const ALL: [Platform; 3] = [.Windows, .Macos, .Linux]
+
+/// Test settings whose main shortcut is `keys`, given both ways (Windows reads the virtual key,
+/// macOS and Linux the accelerator).
+priv fn with_main(s: Settings, mods: u32, key: u32, keys: str) -> Settings {
+    let s = s.clone()
+    s.shortcut = .Some(VirtualKey { mods, key })
+    s.hotkey = .Some(keys.clone())
+    s
+}
+
+priv fn press(key: str, mods: Mods, physical: Option<PhysicalKey>) -> KeyPress {
+    KeyPress { key: key.clone(), mods, physical: physical.clone() }
+}
+
+test "reordered quick shortcuts conflict only when enabled" {
+    for p in ALL {
+        let saved = with_main(Settings { quick_copy: .Own }, 2, 0x77, "ctrl+F8")
+        assert quick_accelerator(p, saved, .Copy) == .Some("shift+ctrl+F8")
+        assert shortcut_conflict(p, saved, .Save, "ctrl+shift+f8") == .Some("That shortcut is already taken here.")
+        assert shortcut_conflict(p, saved, .Save, "ctrl+shift+F9") is .None
+        assert shortcut_conflict(p, saved, .Save, "ctrl+F8") == .Some("That's the main capture shortcut.")
+        assert shortcut_conflict(p, saved, .Copy, "ctrl+shift+f8") is .None
+        saved.quick_copy = .Off
+        assert shortcut_conflict(p, saved, .Save, "ctrl+shift+f8") is .None
+    }
+}
+
+test "a new main shortcut is checked with the quick shortcuts it derives" {
+    for p in ALL {
+        // Main Ctrl+F8, quick copy derived from it, quick save on Shift+Alt+F9 of its own.
+        let saved = with_main(Settings { quick_copy: .Own, quick_save: .Own, save_shortcut: .Some("shift+alt+F9") }, 2, 0x77, "ctrl+F8")
+        assert main_shortcut_problem(p, saved) is .None
+        // Alt+F9 as main would derive Shift+Alt+F9 for quick copy: quick save's keys.
+        let alt = if p is .Macos { "Option" } else { "Alt" }
+        assert main_shortcut_problem(p, with_main(saved, 1, 0x78, "alt+F9")) == .Some("Quick copy and quick save would both be Shift+$alt+F9.")
+        // The main shortcut can't take a quick shortcut's own keys.
+        assert main_shortcut_problem(p, with_main(saved, 5, 0x78, "alt+shift+F9")) == .Some("That shortcut is already taken here.")
+        assert with_main_shortcut(p, saved, "alt+shift+F9") == .Err("That shortcut is already taken here.")
+        // Quick copy's old derived keys can become main: it derives new ones that are free.
+        let promoted = with_main(saved, 6, 0x77, "ctrl+shift+F8")
+        assert main_shortcut_problem(p, promoted) is .None
+        assert quick_accelerator(p, promoted, .Copy) == .Some("alt+ctrl+shift+F8")
+    }
+}
+
+test "a new main shortcut must leave keys for own quick shortcuts" {
+    for p in ALL {
+        // Quick save derives the second spare modifier, so a main shortcut with two leaves it none.
+        let saved = with_main(Settings { quick_save: .Own }, 2, 0x77, "ctrl+F8")
+        assert main_shortcut_problem(p, saved) is .None
+        let problem = main_shortcut_problem(p, with_main(saved, 3, 0x78, "ctrl+alt+F9")) ?? ""
+        assert problem.starts_with("Quick save would have no shortcut left.")
+        // Keys of its own keep it working, and quick copy only runs out with all three taken.
+        saved.save_shortcut = .Some("ctrl+alt+F10")
+        saved.quick_copy = .Own
+        assert main_shortcut_problem(p, with_main(saved, 3, 0x78, "ctrl+alt+F9")) is .None
+        let problem = main_shortcut_problem(p, with_main(saved, 7, 0x78, "ctrl+alt+shift+F9")) ?? ""
+        assert problem.starts_with("Quick copy would have no shortcut left.")
+    }
+}
+
+test "modified backspace can be a shortcut" {
+    for p in ALL {
+        assert accelerator(p, press("backspace", Mods { ctrl: true }, .None)) == .Ok("ctrl+Backspace")
+        assert accelerator(p, press("backspace", Mods {}, .None)) == .Err("Add a modifier key: that key is needed for typing.")
+        assert hotkey_label(p, "ctrl+Backspace") == "Ctrl+Backspace"
+    }
+    assert to_virtual_key("ctrl+Backspace") == .Some(VirtualKey { mods: 2, key: 0x08 })
+    assert from_virtual_key(VirtualKey { mods: 2, key: 0x08 }) == .Some("ctrl+Backspace")
+}
+
+test "shifted digits record as global shortcuts across layouts" {
+    let cmd = Mods { meta: true }
+    let cmd_shift = Mods { meta: true, shift: true }
+    let ctrl_shift = Mods { ctrl: true, shift: true }
+    for p in ALL {
+        // A US layout reports shifted symbols and drops Shift.
+        for (symbol, digit) in [(")", "0"), ("!", "1"), ("@", "2"), ("#", "3"), ("$", "4"), ("%", "5"), ("^", "6"), ("&", "7"), ("*", "8"), ("(", "9")] {
+            let expected = "shift+super+Digit$digit"
+            let event = press(symbol, cmd, .Some(PhysicalKey { code: "Digit$digit", mods: cmd_shift }))
+            assert accelerator(p, event) == .Ok(expected.clone())
+            assert native_key(p, expected).is_some()
+        }
+        // Spanish, German and Norwegian symbols, and AZERTY, where Shift+1 produces "1".
+        for (symbol, code) in [("·", "Digit3"), ("§", "Digit3"), ("/", "Digit7"), ("1", "Digit1")] {
+            let event = press(symbol, cmd, .Some(PhysicalKey { code: code.clone(), mods: cmd_shift }))
+            assert accelerator(p, event) == .Ok("shift+super+$code")
+        }
+        assert accelerator(p, press("&", cmd, .Some(PhysicalKey { code: "Digit1", mods: cmd }))) == .Ok("super+Digit1")
+        assert accelerator(p, press("!", Mods { ctrl: true }, .Some(PhysicalKey { code: "Digit1", mods: ctrl_shift }))) == .Ok("ctrl+shift+Digit1")
+        assert same_accelerator(p, "shift+super+Digit1", "super+shift+Digit1")
+
+        // Bare digits still need a modifier, and symbols without a physical digit stay rejected.
+        let bare = press("1", Mods {}, .Some(PhysicalKey { code: "Digit1", mods: Mods {} }))
+        assert accelerator(p, bare) == .Err("Add a modifier key: that key is needed for typing.")
+        for key in ["!", "", "é", "enter", "fn", "f0", "f25", "f+5", "f05"] {
+            assert accelerator(p, press(key, cmd, .None)) == .Err("That key can't be a global shortcut.")
+        }
+    }
+}
+
+test "keys nothing types with work alone" {
+    for p in ALL {
+        for (key, code) in [("f1", "F1"), ("f24", "F24"), ("print", "PrintScreen"), ("printscreen", "PrintScreen"), ("insert", "Insert")] {
+            assert accelerator(p, press(key, Mods {}, .None)) == .Ok(code.clone())
+        }
+        for (key, code) in [("delete", "Delete"), ("home", "Home"), ("end", "End"), ("pageup", "PageUp"), ("pagedown", "PageDown")] {
+            assert accelerator(p, press(key, Mods {}, .None)) is .Ok(_) == (p is .Windows)
+            assert accelerator(p, press(key, Mods { alt: true }, .None)) == .Ok("alt+$code")
+        }
+        for key in ["a", "Q", "5", "space", "up"] { assert accelerator(p, press(key, Mods {}, .None)) is .Err(_) }
+    }
+    assert accelerator(.Linux, press("s", Mods { ctrl: true, alt: true, shift: true, meta: true }, .None)) == .Ok("ctrl+alt+shift+super+KeyS")
+}
+
+test "every recorded key registers on every platform" {
+    let keys = [
+        "a", "z", "0", "9", "f1", "f20", "space", "backspace", "delete", "insert", "home", "end", "pageup", "pagedown",
+        "up", "down", "left", "right", "print",
+    ]
+    for p in ALL {
+        for key in keys {
+            let .Ok(keys) = accelerator(p, press(key, Mods { ctrl: true }, .None)) else { assert false }
+            assert native_key(p, keys).is_some()
+            assert same_accelerator(p, keys, keys)
+        }
+    }
+}
+
+test "quick shortcuts respect modifier aliases" {
+    for p in ALL {
+        assert quick_default(p, "Option+KeyS", 1) == .Some("ctrl+Option+KeyS")
+        assert quick_default(p, "shift+Control+KeyS", 0) == .Some("alt+shift+Control+KeyS")
+        assert quick_default(p, "shift+option+control+KeyS", 0) is .None
+        assert quick_default(p, "shift+alt+CmdOrCtrl+KeyS", 0).is_some() == (p is .Macos)
+        assert same_accelerator(p, "control+option+KeyS", "ctrl+alt+KeyS")
+    }
+}
+
+test "quick save needs a custom key when only one default is available" {
+    for p in ALL {
+        let saved = with_main(Settings {}, 3, 0x77, "ctrl+alt+F8")
+        assert quick_accelerator(p, saved, .Copy) == .Some("shift+ctrl+alt+F8")
+        assert quick_accelerator(p, saved, .Save) is .None
+        assert with_own_shortcut(p, saved, .Save, .None) == .Err("Record a shortcut to turn on Own shortcut.")
+        let .Ok(own) = with_own_shortcut(p, saved, .Save, .Some("ctrl+alt+F9")) else { assert false }
+        assert quick_accelerator(p, own, .Save) == .Some("ctrl+alt+F9")
+        assert own.quick_save is .Own && own.quick_copy is .Off
+    }
+}
+
+test "default main shortcuts" {
+    let s = Settings {}
+    assert main_accelerator(.Windows, s) == .Some("ctrl+PrintScreen")
+    assert main_accelerator(.Macos, s) == .Some("super+shift+Digit1")
+    assert main_accelerator(.Linux, s) == .Some("control+shift+F9")
+    assert main_label(.Windows, s, .None) == "Ctrl+Printscreen"
+    assert main_label(.Macos, s, .None) == "Cmd+Shift+1"
+    assert main_label(.Linux, s, .None) == "Ctrl+Shift+F9"
+}
+
+test "labels name the platform's modifiers" {
+    assert hotkey_label(.Macos, "shift+super+KeyS") == "Shift+Cmd+S"
+    assert hotkey_label(.Linux, "shift+super+KeyS") == "Shift+Super+S"
+    assert hotkey_label(.Windows, "shift+super+KeyS") == "Shift+Win+S"
+    assert hotkey_label(.Macos, " Option + CmdOrCtrl + digit1") == "Option+Cmd+1"
+    assert hotkey_label(.Linux, "Meta+commandorcontrol+ArrowUp") == "Super+Ctrl+Arrowup"
+    assert hotkey_label(.Linux, "ctrl+keykey+éa") == "Ctrl++Éa"
+    assert hotkey_label(.Linux, "") == ""
+}
+
+test "a Windows key without a name shows under the system's" {
+    let s = Settings { shortcut: .Some(VirtualKey { mods: 0xf, key: 0x13 }) }
+    assert main_accelerator(.Windows, s) is .None
+    assert main_label(.Windows, s, .Some("Pause")) == "Ctrl+Alt+Shift+Win+Pause"
+    assert main_label(.Windows, s, .None) == "Ctrl+Alt+Shift+Win+Key 19"
+    assert virtual_key_label(DEFAULT_KEY, .Some("")) == "Ctrl+Print Screen"
+    assert quick_accelerator(.Windows, s, .Copy) is .None
+}
+
+test "virtual keys go both ways" {
+    for mods in 0u32..16 {
+        for key in 0u32..256 {
+            let k = VirtualKey { mods, key }
+            if from_virtual_key(k) is .Some(text) { assert to_virtual_key(text) == .Some(k) }
+        }
+    }
+    assert from_virtual_key(VirtualKey { mods: 0x4000, key: 0x87 }) == .Some("F24")
+    assert from_virtual_key(VirtualKey { mods: 0, key: std.u32.MAX }) is .None
+    assert to_virtual_key("Super + CTRL + digit7") == .Some(VirtualKey { mods: 10, key: 0x37 })
+    assert to_virtual_key("ctrl") is .None && to_virtual_key("") is .None && to_virtual_key("ctrl+F25") is .None
+    // The last part that isn't a modifier decides.
+    assert to_virtual_key("F8+nonsense") is .None && to_virtual_key("nonsense+F8") == .Some(VirtualKey { mods: 0, key: 0x77 })
+}
+
+test "accelerators parse like global-hotkey's" {
+    let shift = Mods { shift: true }
+    assert parse_hotkey(.Linux, "KeyX") == .Some(Hotkey { mods: Mods {}, code: "KeyX" })
+    assert parse_hotkey(.Linux, "SHiFT+F12") == .Some(Hotkey { mods: shift, code: "F12" })
+    assert parse_hotkey(.Linux, "shift + s") == .Some(Hotkey { mods: shift, code: "KeyS" })
+    assert parse_hotkey(.Linux, "meta+ctrl+SHIFT+alt+ArrowUp") == .Some(Hotkey { mods: Mods { ctrl: true, alt: true, shift: true, meta: true }, code: "ArrowUp" })
+    assert parse_hotkey(.Linux, "CmdOrCtrl+Space") == .Some(Hotkey { mods: Mods { ctrl: true }, code: "Space" })
+    assert parse_hotkey(.Macos, "CmdOrCtrl+Space") == .Some(Hotkey { mods: Mods { meta: true }, code: "Space" })
+    assert parse_hotkey(.Linux, r"ctrl+\") == .Some(Hotkey { mods: Mods { ctrl: true }, code: "Backslash" })
+    for bad in ["", "Shift+Ctrl", "shift", "ctrl+c+shift", "ctrl+a+b", "ctrl++a", "ctrl+", " KeyX", "ctrl+KEYA A", "ctrl+KeyÄ"] {
+        assert parse_hotkey(.Linux, bad) is .None
+    }
+}
+
+test "native keys use the platform's numbers" {
+    let all = "ctrl+alt+shift+super+"
+    assert native_key(.Windows, "${all}F1") == .Some(NativeKey { mods: 15, key: 0x70 })
+    assert native_key(.Macos, "${all}KeyA") == .Some(NativeKey { mods: 6912, key: 0 })
+    assert native_key(.Linux, "${all}KeyA") == .Some(NativeKey { mods: 77, key: 0x41 })
+    assert native_key(.Macos, "super+shift+Digit1") == .Some(NativeKey { mods: 768, key: 0x12 })
+    assert native_key(.Linux, "control+shift+F9") == .Some(NativeKey { mods: 5, key: 0xffc6 })
+    assert native_key(.Macos, "MediaPlayPause") == .Some(NativeKey { mods: 0, key: 0, media: true })
+    assert native_key(.Linux, "ctrl+PrintScreen") == .Some(NativeKey { mods: 4, key: 0xff61 })
+    assert native_key(.Macos, "ctrl+F24") is .None && native_key(.Linux, "ctrl+MediaPlayPause") is .None
+}
+
+test "sentences about shortcuts" {
+    assert shortcut_taken(.Windows, "ctrl+KeyS") == "Ctrl+S is taken by Windows or another app."
+    assert shortcut_taken(.Linux, "ctrl+KeyS") == "Ctrl+S is taken by the system or another app."
+    assert with_main_shortcut(.Linux, Settings {}, "nonsense") == .Err("Nonsense is taken by the system or another app.")
+    assert main_taken(.Linux, "A", .Some("B")) == "The capture shortcut A is taken, so B captures for now. Choose another in Settings."
+    assert main_taken(.Linux, "A", .None) == "The capture shortcut A is taken now. Choose another in Settings."
+    assert main_taken(.Windows, "A", .None) == "The capture shortcut A is taken. Choose another in Settings."
+    assert main_shortcut_hint(Settings {}) == "The main shortcut shows Copy, Save and Edit under the selection."
+    assert main_shortcut_hint(Settings { quick_copy: .Main, quick_save: .Main }) == "The main shortcut copies and saves the selection as soon as you let go."
+}

@@ -1,0 +1,356 @@
+/// Drawing one shape into the output image. Shapes arrive already oriented, scaled and moved to
+/// output pixels.
+namespace render
+
+/// Highlight box opacity (the ShareX default, 25%).
+const HIGHLIGHT_ALPHA: f32 = 63.0 / 255.0
+/// How much Spotlight darkens outside its box (the ShareX default, 30%).
+const SPOTLIGHT_DIM: f32 = 77.0 / 255.0
+
+/// What a shape needs to know about the picture around it.
+@derive(Copy)
+priv struct PaintContext {
+    scale: f32
+    /// Pasted pixels, text and the fill behind text stay inside this.
+    bounds: model.Rect
+    long_edge: f32
+    turns: u8
+    flip: bool
+}
+
+priv fn draw(mut r: Renderer, mut img: image.Image, shape: model.Shape, around: PaintContext, openings: [model.PixelRect]) {
+    let whole = model.PixelRect { x0: 0, y0: 0, x1: img.w, y1: img.h }
+    let clip = around.bounds.pixels(img.w, img.h)
+    let color = shape.color
+    let half = shape.size / 2.0
+    match shape.kind {
+        .Pen(points) => {
+            if points.is_empty() { return }
+            let mask = mask_over(bounds_of(r, shape), whole)
+            if points.len() == 1 { mask.capsule(points[0], points[0], half) }
+            for i in 1..points.len() { mask.capsule(points[i - 1], points[i], half) }
+            mask.paint(mut img, color)
+        }
+        .Arrow { a, b } => {
+            let mask = mask_over(bounds_of(r, shape), whole)
+            arrow(mut mask, a, b, shape.size, around.scale)
+            mask.paint(mut img, color)
+        }
+        .Line { a, b } => line(mut img, a, b, half, color)
+        .Circle { rect, fill } => circle(mut img, rect, half, color, fill)
+        .Rectangle { rect, fill } => {
+            // Paint up to the stroke center so its antialiased inner edge blends over the fill.
+            if fill is .Some(hex) { fill_rect(mut img, rect, hex, whole) }
+            let mask = mask_over(bounds_of(r, shape), whole)
+            outline(mut mask, rect, shape.size)
+            mask.paint(mut img, color)
+        }
+        .Highlight(rect) => highlight(mut img, rect.pixels(img.w, img.h), color)
+        .Spotlight(_) => spotlight(mut img, openings)
+        .Redact { rect, style, strength, outside } =>
+            redact(mut img, rect, style, redaction_cell(strength, around.long_edge), outside)
+        .Text { at, text, background } => {
+            let font_size = shape.font_size()
+            let bounds = bounds_of(r, shape)
+            if background is .Some(hex) { fill_rect(mut img, bounds, hex, clip) }
+            // Extra margin keeps tall fallback glyphs from clipping at large sizes.
+            let mask = mask_over(bounds.grow((font_size * 0.25).ceil()), clip)
+            let emoji = draw_text(r.text, mut mask, at, text, font_size)
+            mask.paint(mut img, color)
+            paint_emoji(r.text, emoji, mask, mut img)
+        }
+        .Step { at, number } => {
+            let radius = shape.step_radius(around.scale)
+            let disc = mask_over(bounds_of(r, shape), whole)
+            disc.capsule(at, at, radius)
+            disc.paint(mut img, color)
+            let label = "$number"
+            let font = radius * 1.15
+            let size = r.text.size(label, font)
+            let digits = mask_over(bounds_of(r, shape), whole)
+            let _ = draw_text(r.text, mut digits, model.pt(at.x - size.w / 2.0, at.y - size.h / 2.0), label, font)
+            digits.paint(mut img, step_ink(color))
+        }
+        .Image { rect, layer } => {
+            let w = rect.w.round().max(1.0).to_u32()
+            let h = rect.h.round().max(1.0).to_u32()
+            let x = whole_i64(rect.x.round())
+            let y = whole_i64(rect.y.round())
+            // Scaling a picture that ends up outside the clip would be wasted.
+            if x >= clip.x1.to_i64() || y >= clip.y1.to_i64() || x + w.to_i64() <= clip.x0.to_i64() || y + h.to_i64() <= clip.y0.to_i64() { return }
+            let .Some(i) = scaled_layer(mut r, layer, w, h, around.turns, around.flip) else { return }
+            overlay(mut img, r.scaled[i].image, x, y, clip)
+        }
+    }
+}
+
+priv fn bounds_of(r: Renderer, shape: model.Shape) -> model.Rect {
+    shape.bounds({ text, size => r.text.size(text, size) })
+}
+
+/// White or near-black, whichever reads on a disc of this color.
+pub fn step_ink(disc: model.Rgb) -> model.Rgb {
+    let light = disc.r.to_u32() * 299 + disc.g.to_u32() * 587 + disc.b.to_u32() * 114
+    if light / 1000 > 140 { model.Rgb { r: 28, g: 28, b: 30 } } else { model.Rgb { r: 255, g: 255, b: 255 } }
+}
+
+priv fn line(mut img: image.Image, from: model.Pt, to: model.Pt, half: f32, color: model.Rgb) {
+    // Restrict each scanline to the segment within one stroke radius of it. A single segment
+    // never overlaps itself, so it can blend straight into the image.
+    let ink = opaque(color)
+    let reach = half + 0.5
+    let down = from.y < to.y
+    let a = if down { from } else { to }
+    let b = if down { to } else { from }
+    let row = img.w.to_u64() * 4
+    for y in (a.y - reach).to_u32()..std.num.min((b.y + reach).ceil().to_u32(), img.h) {
+        let cy = y.to_f32() + 0.5
+        let (l, r): (f32, f32) = if a.y == b.y { (a.x, b.x) } else { (column_at(a, b, cy - reach), column_at(a, b, cy + reach)) }
+        let start = y.to_u64() * row
+        let dst = img.pixels.slice_mut(start, start + row)
+        for x in (l.min(r) - reach).to_u32()..std.num.min((l.max(r) + reach).ceil().to_u32(), img.w) {
+            let distance = model.distance(model.pt(x.to_f32() + 0.5, cy), from, to)
+            if distance < reach { over(mut dst, x.to_u64() * 4, ink, (reach - distance).min(1.0)) }
+        }
+    }
+}
+
+priv fn circle(mut img: image.Image, rect: model.Rect, half: f32, color: model.Rgb, fill: Option<u32>) {
+    let center = rect.center()
+    let radius = rect.w / 2.0
+    let reach = half + 0.5
+    let stroke = opaque(color)
+    let inside_ink = opaque(model.rgb(fill ?? 0))
+    // Only the two arcs on each row need a distance calculation.
+    let outer = radius + reach
+    let inner = (radius - reach).max(0.0)
+    let row = img.w.to_u64() * 4
+    for y in (center.y - outer).to_u32()..std.num.min((center.y + outer).ceil().to_u32(), img.h) {
+        let dy = y.to_f32() + 0.5 - center.y
+        let outside = (outer * outer - dy * dy).max(0.0).sqrt()
+        let inside = (inner * inner - dy * dy).max(0.0).sqrt()
+        let x0 = (center.x - outside).to_u32()
+        let x1 = std.num.min((center.x + outside).ceil().to_u32(), img.w)
+        let left = std.num.min((center.x - inside).ceil().to_u32(), x1)
+        let right = std.num.max((center.x + inside).to_u32(), left)
+        if fill.is_some() { fill_span(mut img, y, left, std.num.min(right, x1), inside_ink) }
+        let start = y.to_u64() * row
+        let dst = img.pixels.slice_mut(start, start + row)
+        for (from, to) in [(x0, left), (right, x1)] {
+            for x in from..to {
+                let edge = (x.to_f32() + 0.5 - center.x).hypot(dy) - radius
+                if edge < 0.0 && fill.is_some() { std.bytes.store_u32_le_slice(mut dst, x.to_u64() * 4, inside_ink) }
+                if edge.abs() < reach { over(mut dst, x.to_u64() * 4, stroke, (reach - edge.abs()).min(1.0)) }
+            }
+        }
+    }
+}
+
+priv fn fill_rect(mut img: image.Image, rect: model.Rect, hex: u32, clip: model.PixelRect) {
+    let area = rect.pixels(clip.x1, clip.y1)
+    let ink = opaque(model.rgb(hex))
+    for y in std.num.max(area.y0, clip.y0)..area.y1 { fill_span(mut img, y, std.num.max(area.x0, clip.x0), area.x1, ink) }
+}
+
+/// A rectangle's stroke, half of it on each side of `rect`.
+priv fn outline(mut mask: Mask, rect: model.Rect, size: f32) {
+    let half = size / 2.0
+    let outer = model.Rect { x: rect.x - half, y: rect.y - half, w: rect.w + size, h: rect.h + size }
+    let inner = model.Rect { x: rect.x + half, y: rect.y + half, w: rect.w - size, h: rect.h - size }
+    let hollow = inner.w > 0.0 && inner.h > 0.0
+    let hole: Option<model.Rect> = if hollow { .Some(inner) } else { .None }
+    mask.fill(outer, hole, { p => outer.contains(p, 0.0) && !(hollow && inner.contains(p, 0.0)) })
+}
+
+priv fn arrow(mut mask: Mask, from: model.Pt, to: model.Pt, width: f32, scale: f32) {
+    let length = to.sub(from).length()
+    if length == 0.0 { return }
+    let head = model.arrow_head_corners(from, to, width, scale)
+    let tip = head.corners[0]
+    let left = head.corners[1]
+    let right = head.corners[2]
+    let cos = (to.x - from.x) / length
+    let sin = (to.y - from.y) / length
+    // The shaft stops inside the head so its round cap doesn't poke through the tip.
+    mask.capsule(from, model.pt(to.x - cos * head.length * 0.8, to.y - sin * head.length * 0.8), width / 2.0)
+    let area = model.Rect.spanning(tip, left).union(model.Rect.spanning(tip, right))
+    let corners = head.corners
+    mask.fill(area, .None, { p => model.in_triangle(p, corners) })
+    // Rounded tips: edit.here strokes the head at a third of the width.
+    let edge = model.arrow_head_edge(width, scale)
+    mask.capsule(tip, left, edge)
+    mask.capsule(left, right, edge)
+    mask.capsule(right, tip, edge)
+}
+
+priv fn highlight(mut img: image.Image, area: model.PixelRect, color: model.Rgb) {
+    if area.x0 >= area.x1 || area.y0 >= area.y1 { return }
+    // What each value of an opaque pixel's channels becomes.
+    let ink = opaque(color)
+    let table: Vec<u8> = Vec.with_capacity<u8>(1024)
+    let pixel: [u8; 4] = [0; 4]
+    for v in 0u32..256 {
+        std.bytes.store_u32_le_slice(mut pixel, 0, rgba(v.to_u8(), v.to_u8(), v.to_u8(), 255))
+        over(mut pixel, 0, ink, HIGHLIGHT_ALPHA)
+        table.push_bytes(pixel)
+    }
+    for y in area.y0..area.y1 {
+        let start = (y.to_u64() * img.w.to_u64() + area.x0.to_u64()) * 4
+        let row = img.pixels.slice_mut(start, start + (area.x1 - area.x0).to_u64() * 4)
+        let at: u64 = 0
+        while at + 4 <= row.len() {
+            if row[at + 3] == 255 {
+                row[at] = table[row[at].to_u64() * 4]
+                row[at + 1] = table[row[at + 1].to_u64() * 4 + 1]
+                row[at + 2] = table[row[at + 2].to_u64() * 4 + 2]
+                row[at + 3] = table[3]
+            } else {
+                over(mut row, at, ink, HIGHLIGHT_ALPHA)
+            }
+            at += 4
+        }
+    }
+}
+
+/// Darkens everything outside `openings`, which are in order of their left edges.
+priv fn spotlight(mut img: image.Image, openings: [model.PixelRect]) {
+    let table: Vec<u8> = [nearest(v.to_f32() * (1.0 - SPOTLIGHT_DIM)) for v in 0u32..256]
+    let stride = img.w.to_u64() * 4
+    for y in 0..img.h {
+        let start = y.to_u64() * stride
+        let row = img.pixels.slice_mut(start, start + stride)
+        // Walk the gaps between the openings, merging overlaps on the way.
+        let from: u32 = 0
+        for o in openings {
+            if y < o.y0 || y >= o.y1 { continue }
+            dim(mut row, from, std.num.min(o.x0, img.w), table)
+            from = std.num.max(from, o.x1)
+        }
+        dim(mut row, from, img.w, table)
+    }
+}
+
+/// Darkens columns `from..to` of a row, keeping alpha.
+priv fn dim(mut row: [u8], from: u32, to: u32, table: [u8]) {
+    if from >= to { return }
+    let at = from.to_u64() * 4
+    while at < to.to_u64() * 4 {
+        row[at] = table[row[at].to_u64()]
+        row[at + 1] = table[row[at + 1].to_u64()]
+        row[at + 2] = table[row[at + 2].to_u64()]
+        at += 4
+    }
+}
+
+/// Redaction cell size, scaled to the image so preview and export match (edit.here's formula).
+pub fn redaction_cell(strength: f32, long_edge: f32) -> u32 {
+    (long_edge * (0.008 + 0.03 * strength.max(0.0).min(1.0))).round().max(2.0).to_u32()
+}
+
+priv fn redact(mut img: image.Image, rect: model.Rect, style: model.RedactStyle, cell: u32, outside: bool) {
+    let whole = model.PixelRect { x0: 0, y0: 0, x1: img.w, y1: img.h }
+    let inner = rect.pixels(img.w, img.h)
+    let empty = inner.x0 >= inner.x1 || inner.y0 >= inner.y1
+    if outside && inner == whole { return }
+    // Filter the full canvas once so cells and blur stay continuous around the clear box.
+    let clear: Option<image.Image> = if outside && !empty { .Some(cropped(img.pixels, img.w, inner)) } else { .None }
+    let area = if outside { whole } else { inner }
+    if area.x0 >= area.x1 || area.y0 >= area.y1 { return }
+    match style {
+        .Black => {
+            for y in area.y0..area.y1 { fill_span(mut img, y, area.x0, area.x1, 0xff000000) }
+        }
+        .Pixelate => pixelate(mut img, area, cell)
+        .Blur => {
+            // Downsample to one sample per cell, scale back up and soften: like edit.here, the
+            // downsample discards detail before the blur makes it look smooth.
+            let part = cropped(img.pixels, img.w, area)
+            let small = resize(part, share(part.w, cell), share(part.h, cell))
+            let soft = resize(small, part.w, part.h)
+            fast_blur(mut soft.pixels, part.w.to_u64(), part.h.to_u64(), 4, (cell.to_f32() / 2.0).max(1.0))
+            replace(mut img, soft, area.x0.to_i64(), area.y0.to_i64())
+        }
+    }
+    if clear is .Some(kept) { replace(mut img, kept, inner.x0.to_i64(), inner.y0.to_i64()) }
+}
+
+/// One averaged color per cell, so the detail is gone for good.
+priv fn pixelate(mut img: image.Image, area: model.PixelRect, cell: u32) {
+    let stride = img.w.to_u64() * 4
+    let step = cell.to_u64()
+    let right = area.x1.to_u64()
+    let bottom = area.y1.to_u64()
+    let sums: Vec<[u64; 4]> = Vec.filled(share(area.x1 - area.x0, cell).to_u64(), [0, 0, 0, 0])
+    let cy = area.y0.to_u64()
+    while cy < bottom {
+        let ey = std.num.min(cy + step, bottom)
+        for i in 0..sums.len() { sums[i] = [0, 0, 0, 0] }
+        for y in cy..ey {
+            let row = img.pixels.view_of()[y * stride..(y + 1) * stride]
+            for i in 0..sums.len() {
+                let from = area.x0.to_u64() + i * step
+                let (r, g, b, a) = (sums[i][0], sums[i][1], sums[i][2], sums[i][3])
+                for x in from..std.num.min(from + step, right) {
+                    let p = std.bytes.load_u32_le(row, x * 4)
+                    r += (p & 255).to_u64()
+                    g += ((p >> 8) & 255).to_u64()
+                    b += ((p >> 16) & 255).to_u64()
+                    a += (p >> 24).to_u64()
+                }
+                sums[i] = [r, g, b, a]
+            }
+        }
+        for i in 0..sums.len() {
+            let from = area.x0.to_u64() + i * step
+            let to = std.num.min(from + step, right)
+            let count = (to - from) * (ey - cy)
+            let s = sums[i]
+            let average = rgba((s[0] / count).to_u8(), (s[1] / count).to_u8(), (s[2] / count).to_u8(), (s[3] / count).to_u8())
+            for y in cy..ey { fill_span(mut img, y.to_u32(), from.to_u32(), to.to_u32(), average) }
+        }
+        cy = ey
+    }
+}
+
+/// Lays `top` over the image with its corner at `(x, y)`, inside `clip`.
+priv fn overlay(mut img: image.Image, top: view image.Image, x: i64, y: i64, clip: model.PixelRect) {
+    let left = std.num.max(x, clip.x0.to_i64())
+    let right = std.num.min(x + top.w.to_i64(), clip.x1.to_i64())
+    let src = top.pixels.view_of()
+    let dst = img.pixels.view_of_mut()
+    for row in std.num.max(y, clip.y0.to_i64())..std.num.min(y + top.h.to_i64(), clip.y1.to_i64()) {
+        let from = (((row - y) * top.w.to_i64() + left - x) * 4).to_u64()
+        let to = ((row * img.w.to_i64() + left) * 4).to_u64()
+        for _ in left..right {
+            let ink = std.bytes.load_u32_le(src, from)
+            let alpha = ink >> 24
+            if alpha == 255 {
+                std.bytes.store_u32_le_slice(mut dst, to, ink)
+            } else if alpha > 0 {
+                std.bytes.store_u32_le_slice(mut dst, to, laid_over(std.bytes.load_u32_le(dst, to), ink))
+            }
+            from += 4
+            to += 4
+        }
+    }
+}
+
+/// `top` over `under`, rounded down like the original's image library.
+priv fn laid_over(under: u32, top: u32) -> u32 {
+    let ua = (under >> 24).to_f32() / 255.0
+    let ta = (top >> 24).to_f32() / 255.0
+    let out = ua + ta - ua * ta
+    if out == 0.0 { return under }
+    rgba(
+        laid_channel(under & 255, top & 255, ua, ta, out),
+        laid_channel((under >> 8) & 255, (top >> 8) & 255, ua, ta, out),
+        laid_channel((under >> 16) & 255, (top >> 16) & 255, ua, ta, out),
+        (255.0 * out).to_u8(),
+    )
+}
+
+@inline
+priv fn laid_channel(under: u32, top: u32, ua: f32, ta: f32, out: f32) -> u8 {
+    let mixed = top.to_f32() / 255.0 * ta + under.to_f32() / 255.0 * ua * (1.0 - ta)
+    (255.0 * (mixed / out)).to_u8()
+}

@@ -1,0 +1,199 @@
+namespace media
+
+priv fn push_half(mut out: Vec<u8>, v: f32) { out.push_u16_le(v.to_f16().to_bits()) }
+
+priv fn push_pixel(mut out: Vec<u8>, r: f32, g: f32, b: f32) {
+    push_half(mut out, r)
+    push_half(mut out, g)
+    push_half(mut out, b)
+    push_half(mut out, 1.0)
+}
+
+priv fn srgb_decode(level: u64) -> f32 {
+    let s = level.to_f32() / 255.0
+    if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+/// A monitor that covers the whole desktop.
+priv fn whole(w: u32, h: u32) -> TargetRegion {
+    TargetRegion {
+        desktop_left: 0
+        desktop_top: 0
+        desktop_width: w
+        desktop_height: h
+        monitor_left: 0
+        monitor_top: 0
+        monitor_width: w
+        monitor_height: h
+    }
+}
+
+
+test "half floats decode, and specials become finite" {
+    assert channel_of(0x0000) == 0.0
+    assert channel_of(0x8000) == 0.0
+    assert channel_of(0x3c00) == 1.0
+    assert channel_of(0xbc00) == -1.0
+    assert channel_of(0x0001).to_bits() == 0x3380_0000
+    assert channel_of(0x03ff) == 1023.0 * channel_of(0x0001)
+    // 65504 and infinity end at PQ's 10000 nits; NaN and -infinity are black.
+    assert channel_of(0x7bff) == 125.0
+    assert channel_of(0x7c00) == 125.0
+    assert channel_of(0xfbff) == -100.0
+    assert channel_of(0xfc00) == 0.0
+    assert channel_of(0x7e00) == 0.0
+    assert channel_of(0xfe00) == 0.0
+}
+
+test "SDR content on an HDR display round-trips all 256 levels exactly" {
+    // SDR content scaled by the Windows SDR white level (1x..6x) must return to its exact 8-bit
+    // sRGB values rather than blowing out.
+    for sdr_scale in [1.0f32, 2.0f32, 3.0f32, 4.5f32, 6.0f32] {
+        let src: Vec<u8> = []
+        for v in 0u64..256 {
+            let lin = srgb_decode(v) * sdr_scale
+            push_pixel(mut src, lin, lin, lin)
+        }
+        let dst = Vec.filled<u8>(1024, 0)
+        assert tonemap_scrgb(src, 2048, 256, 1, .Identity, sdr_scale, whole(256, 1), .Bgra, mut dst)
+        for v in 0u64..256 {
+            let level = v.to_u8()
+            assert dst[v * 4] == level && dst[v * 4 + 1] == level && dst[v * 4 + 2] == level && dst[v * 4 + 3] == 255
+        }
+    }
+}
+
+test "HDR highlights roll off smoothly without clipping and keep SDR midtones" {
+    let sdr_scale: f32 = 3.0 // 240 nits SDR slider
+    // SDR dark gray (47, 51, 54), mid gray and white, highlights of 1.5x to 4x SDR white (up to
+    // 960 nits), and a saturated warm highlight, twice.
+    let src: Vec<u8> = []
+    for _ in 0u64..2 {
+        push_pixel(mut src, srgb_decode(47) * sdr_scale, srgb_decode(51) * sdr_scale, srgb_decode(54) * sdr_scale)
+        for gray in [srgb_decode(128), 1.0f32, 1.5f32, 2.0f32, 3.0f32, 4.0f32] {
+            push_pixel(mut src, gray * sdr_scale, gray * sdr_scale, gray * sdr_scale)
+        }
+        push_pixel(mut src, 4.0 * sdr_scale, 2.0 * sdr_scale, 0.5 * sdr_scale)
+    }
+    let px = Vec.filled<u8>(64, 0)
+    assert tonemap_scrgb(src, 128, 16, 1, .Identity, sdr_scale, whole(16, 1), .Rgba, mut px)
+    // Dark and mid SDR tones stay untouched below the BT.2390 knee.
+    assert px[0] == 47 && px[1] == 51 && px[2] == 54
+    assert px[4] == 128 && px[5] == 128 && px[6] == 128
+    // SDR white and HDR highlights increase monotonically instead of all clipping to 255.
+    assert px[8] < px[12] && px[12] < px[16] && px[16] < px[20]
+    assert px[20] <= px[24]
+    // The saturated highlight keeps its channel ordering instead of shifting white.
+    assert px[28] > px[29] && px[29] > px[30]
+}
+
+test "negative wide-gamut scRGB desaturates without hue collapse or underflow" {
+    let curve = tone_curve(1.0, 80.0)
+    // Out-of-sRGB green with a negative red channel (e.g. Rec.2020 pure green).
+    let (r, g, b) = map_pixel(curve, curve.scale_lut, -0.2, 0.8, 0.05)
+    assert r == 0 && g > 180 && b < g
+    // A color whose luminance is not positive is black.
+    assert map_pixel(curve, curve.scale_lut, 0.1, -5.0, 0.0) == (0, 0, 0)
+}
+
+/// A 3x2 scanout image: red, green, blue over cyan, magenta, yellow.
+priv fn six_colors() -> Vec<u8> {
+    let src: Vec<u8> = []
+    push_pixel(mut src, 1.0, 0.0, 0.0)
+    push_pixel(mut src, 0.0, 1.0, 0.0)
+    push_pixel(mut src, 0.0, 0.0, 1.0)
+    push_pixel(mut src, 0.0, 1.0, 1.0)
+    push_pixel(mut src, 1.0, 0.0, 1.0)
+    push_pixel(mut src, 1.0, 1.0, 0.0)
+    src
+}
+
+priv fn rotated(w: u32, h: u32, rotation: Rotation) -> Vec<u8> {
+    let dst = Vec.filled<u8>(24, 0)
+    assert tonemap_scrgb(six_colors(), 24, 3, 2, rotation, 1.0, whole(w, h), .Bgra, mut dst)
+    dst
+}
+
+test "rotations place corner pixels at the expected desktop coordinates" {
+    let quarter = rotated(2, 3, .Rotate90)
+    assert std.slice.eq(quarter.view_of()[0..4], [255u8, 255u8, 0u8, 255u8][..]) // cyan
+    assert std.slice.eq(quarter.view_of()[4..8], [0u8, 0u8, 255u8, 255u8][..]) // red
+    let three_quarters = rotated(2, 3, .Rotate270)
+    assert std.slice.eq(three_quarters.view_of()[0..4], [255u8, 0u8, 0u8, 255u8][..]) // blue
+    assert std.slice.eq(three_quarters.view_of()[4..8], [0u8, 255u8, 255u8, 255u8][..]) // yellow
+    let half_turn = rotated(3, 2, .Rotate180)
+    assert std.slice.eq(half_turn.view_of()[0..4], [0u8, 255u8, 255u8, 255u8][..]) // yellow
+    assert std.slice.eq(half_turn.view_of()[20..24], [0u8, 0u8, 255u8, 255u8][..]) // red
+}
+
+test "effective rotation accepts already upright rotated frames" {
+    assert effective_rotation(1920, 1080, 1080, 1920, .Rotate90) == .Some(.Rotate90)
+    assert effective_rotation(1080, 1920, 1080, 1920, .Rotate90) == .Some(.Identity)
+    assert effective_rotation(800, 600, 1080, 1920, .Rotate90) is .None
+    assert effective_rotation(1080, 1920, 1920, 1080, .Rotate180) is .None
+    assert effective_rotation(0, 0, 0, 0, .Identity) is .None
+}
+
+test "a monitor beside another writes only its own slice" {
+    // Two 2x2 monitors side by side: left SDR at (-2, 0), right HDR at (0, 0).
+    let src: Vec<u8> = []
+    for _ in 0u64..4 { push_pixel(mut src, 1.0, 0.0, 0.0) }
+    let place = TargetRegion { desktop_left: -2, desktop_width: 4, ..whole(2, 2) }
+    let dst = Vec.filled<u8>(32, 42)
+    assert tonemap_scrgb(src, 16, 2, 2, .Identity, 1.0, place, .Bgra, mut dst)
+    for i in 0u64..32 {
+        let want: u8 = if i % 16 < 8 { 42 } else if i % 4 < 2 { 0 } else { 255 }
+        assert dst[i] == want
+    }
+}
+
+test "a monitor partly off the desktop is cropped" {
+    let place = TargetRegion { desktop_left: 1, desktop_top: 1, ..whole(3, 2) }
+    let dst = Vec.filled<u8>(24, 7)
+    assert tonemap_scrgb(six_colors(), 24, 3, 2, .Identity, 1.0, place, .Rgba, mut dst)
+    assert std.slice.eq(dst.view_of()[0..8], [255u8, 0u8, 255u8, 255u8, 255u8, 255u8, 0u8, 255u8][..])
+    for i in 8u64..24 { assert dst[i] == 7 }
+    // One that misses the desktop is fine and writes nothing.
+    let away = TargetRegion { desktop_left: std.i32.MIN, monitor_left: std.i32.MAX, ..place }
+    let untouched = Vec.filled<u8>(24, 7)
+    assert tonemap_scrgb(six_colors(), 24, 3, 2, .Identity, 1.0, away, .Rgba, mut untouched)
+    assert untouched == Vec.filled<u8>(24, 7)
+}
+
+test "row padding is skipped and wrong sizes are refused" {
+    let src = six_colors()
+    let padded: Vec<u8> = []
+    for y in 0u64..2 {
+        for i in 0u64..24 { padded.push(src[y * 24 + i]) }
+        if y == 0 { for _ in 0u64..8 { padded.push(0x7b) } }
+    }
+    let plain = Vec.filled<u8>(24, 0)
+    let skipped = Vec.filled<u8>(24, 0)
+    let place = whole(3, 2)
+    assert tonemap_scrgb(src, 24, 3, 2, .Identity, 1.0, place, .Rgba, mut plain)
+    assert tonemap_scrgb(padded, 32, 3, 2, .Identity, 1.0, place, .Rgba, mut skipped)
+    assert plain == skipped
+
+    let dst = Vec.filled<u8>(24, 9)
+    assert !tonemap_scrgb(src, 23, 3, 2, .Identity, 1.0, place, .Rgba, mut dst)
+    assert !tonemap_scrgb(src, 32, 3, 2, .Identity, 1.0, place, .Rgba, mut dst)
+    assert !tonemap_scrgb(src, std.u64.MAX, 3, 2, .Identity, 1.0, place, .Rgba, mut dst)
+    assert !tonemap_scrgb(src, 24, 3, 2, .Rotate90, 1.0, whole(4, 2), .Rgba, mut dst)
+    assert !tonemap_scrgb(src, 24, 3, 2, .Identity, std.f32.NAN, place, .Rgba, mut dst)
+    let huge = TargetRegion { desktop_width: std.u32.MAX, desktop_height: std.u32.MAX, ..place }
+    assert !tonemap_scrgb(src, 24, 3, 2, .Identity, 1.0, huge, .Rgba, mut dst)
+    assert dst == Vec.filled<u8>(24, 9)
+}
+
+test "odd white levels and pixels never trap" {
+    let src: Vec<u8> = []
+    for bits in [0x7c00u16, 0xfc00u16, 0x7e00u16, 0x7bffu16, 0xfbffu16, 0x0001u16, 0x3c00u16, 0x8000u16] {
+        for _ in 0u64..4 { src.push_u16_le(bits) }
+    }
+    let scales = [0.0f32, -1.0f32, 1e-30f32, 0.05f32, 1e30f32, std.f32.INFINITY, std.f32.NEG_INFINITY]
+    for scale in scales {
+        let dst = Vec.filled<u8>(32, 0)
+        assert tonemap_scrgb(src, 64, 8, 1, .Identity, scale, whole(8, 1), .Rgba, mut dst)
+        assert dst[3] == 255
+    }
+}

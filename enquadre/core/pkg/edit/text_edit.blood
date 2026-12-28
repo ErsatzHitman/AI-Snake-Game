@@ -1,0 +1,183 @@
+/// Typing in a text shape: the caret, input method composition, and UTF-16 offsets.
+namespace edit
+
+/// A range of UTF-8 byte offsets, `start` at most `end`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// The text shape being typed in. Ranges are UTF-8 offsets into that shape's text.
+@derive(Copy, Eq, Show)
+pub struct TextEdit {
+    pub index: u64
+    /// Caret (empty range) or active input method conversion clause.
+    pub selected: Span
+    /// Uncommitted input method text, or `None` when not composing.
+    pub marked: Option<Span>
+}
+
+priv fn caret(at: u64) -> Span { Span { start: at, end: at } }
+
+pub fn TextEdit.at_end(index: u64, text: str) -> TextEdit {
+    TextEdit { index, selected: caret(text.len()), marked: .None }
+}
+
+/// What typed text replaces: `range_utf16`, else the composition, else the selection.
+priv fn target(e: TextEdit, text: str, range_utf16: Option<Span>) -> Span {
+    if range_utf16 is .Some(r) { return range_from_utf16(text, r) }
+    if e.marked is .Some(r) { return clamp_range(text, r) }
+    clamp_range(text, e.selected)
+}
+
+priv fn splice(mut text: str, at: Span, new: str) {
+    let head: view str = text[..at.start]
+    let tail: view str = text[at.end..]
+    text = "$head$new$tail"
+}
+
+pub fn TextEdit.replace_text(mut e: TextEdit, mut text: str, range_utf16: Option<Span>, new: str) {
+    let at = target(e, text, range_utf16)
+    splice(mut text, at, new)
+    e.selected = caret(at.start + new.len())
+    e.marked = .None
+}
+
+/// Replaces like [[TextEdit.replace_text]] and keeps `new` as the composition. `selected_utf16` is
+/// the active clause inside `new`.
+pub fn TextEdit.replace_and_mark(mut e: TextEdit, mut text: str, range_utf16: Option<Span>, new: str, selected_utf16: Option<Span>) {
+    let at = target(e, text, range_utf16)
+    splice(mut text, at, new)
+    let end = at.start + new.len()
+    // Keep marked None when empty so platform input methods do not stay stuck in composing mode.
+    e.marked = if new.is_empty() { .None } else { .Some(Span { start: at.start, end }) }
+    e.selected = if selected_utf16 is .Some(clause) {
+        let r = range_from_utf16(new, clause)
+        Span { start: at.start + r.start, end: at.start + r.end }
+    } else {
+        caret(end)
+    }
+}
+
+pub fn TextEdit.unmark(mut e: TextEdit) -> bool {
+    let .Some(marked) = e.marked else { return false }
+    e.marked = .None
+    // Collapse any active conversion-clause selection to the end of the committed text.
+    e.selected = caret(marked.end)
+    true
+}
+
+pub fn TextEdit.backspace(mut e: TextEdit, mut text: str) -> bool {
+    let r = clamp_range(text, e.selected)
+    if r.start == r.end {
+        if r.start == 0 { return false }
+        r.start = prev_char(text, r.start)
+    }
+    erase(mut e, mut text, r)
+}
+
+pub fn TextEdit.delete_forward(mut e: TextEdit, mut text: str) -> bool {
+    let r = clamp_range(text, e.selected)
+    if r.start == r.end {
+        if r.end >= text.len() { return false }
+        r.end = next_char(text, r.end)
+    }
+    erase(mut e, mut text, r)
+}
+
+priv fn erase(mut e: TextEdit, mut text: str, r: Span) -> bool {
+    splice(mut text, r, "")
+    e.selected = caret(r.start)
+    e.marked = .None
+    true
+}
+
+/// The caret moves answer whether it moved.
+pub fn TextEdit.move_left(mut e: TextEdit, text: str) -> bool {
+    let r = clamp_range(text, e.selected)
+    move_to(mut e, if r.start < r.end { r.start } else { prev_char(text, r.start) })
+}
+
+pub fn TextEdit.move_right(mut e: TextEdit, text: str) -> bool {
+    let r = clamp_range(text, e.selected)
+    move_to(mut e, if r.start < r.end { r.end } else { next_char(text, r.end) })
+}
+
+pub fn TextEdit.move_line_start(mut e: TextEdit, text: str) -> bool {
+    let at = clamp_range(text, e.selected).start
+    while at > 0 && text.byte(at - 1) != '\n' { at -= 1 }
+    move_to(mut e, at)
+}
+
+pub fn TextEdit.move_line_end(mut e: TextEdit, text: str) -> bool {
+    let at = clamp_range(text, e.selected).end
+    while at < text.len() && text.byte(at) != '\n' { at += 1 }
+    move_to(mut e, at)
+}
+
+priv fn move_to(mut e: TextEdit, at: u64) -> bool {
+    let next = caret(at)
+    let changed = e.selected != next
+    e.selected = next
+    changed
+}
+
+/// The nearest character boundary at or before `offset`.
+priv fn clamp_boundary(text: str, offset: u64) -> u64 {
+    let at = std.num.min(offset, text.len())
+    while at > 0 && !text.is_char_boundary(at) { at -= 1 }
+    at
+}
+
+pub fn clamp_range(text: str, r: Span) -> Span {
+    let a = clamp_boundary(text, r.start)
+    let b = clamp_boundary(text, r.end)
+    Span { start: std.num.min(a, b), end: std.num.max(a, b) }
+}
+
+priv fn prev_char(text: str, offset: u64) -> u64 {
+    let at = clamp_boundary(text, offset)
+    if at == 0 { 0 } else { clamp_boundary(text, at - 1) }
+}
+
+priv fn next_char(text: str, offset: u64) -> u64 {
+    let at = clamp_boundary(text, offset)
+    if at >= text.len() { return at }
+    at += 1
+    while !text.is_char_boundary(at) { at += 1 }
+    at
+}
+
+/// How many UTF-16 units the character with this lead byte takes; 0 for a continuation byte.
+priv fn utf16_units(lead: u8) -> u64 {
+    if lead >= 0xf0 { 2 } else if lead >= 0xc0 || lead < 0x80 { 1 } else { 0 }
+}
+
+/// UTF-16 to UTF-8 offset. Inside a surrogate pair is the pair's start.
+pub fn offset_from_utf16(text: str, offset: u64) -> u64 {
+    let units: u64 = 0
+    for i in 0..text.len() {
+        let next = utf16_units(text.byte(i))
+        if next > 0 && units + next > offset { return i }
+        units += next
+    }
+    text.len()
+}
+
+/// UTF-8 to UTF-16 offset. Inside a character is its start.
+pub fn offset_to_utf16(text: str, offset: u64) -> u64 {
+    let units: u64 = 0
+    for i in 0..clamp_boundary(text, offset) { units += utf16_units(text.byte(i)) }
+    units
+}
+
+pub fn range_from_utf16(text: str, r: Span) -> Span {
+    let a = offset_from_utf16(text, r.start)
+    let b = offset_from_utf16(text, r.end)
+    Span { start: std.num.min(a, b), end: std.num.max(a, b) }
+}
+
+pub fn range_to_utf16(text: str, r: Span) -> Span {
+    Span { start: offset_to_utf16(text, r.start), end: offset_to_utf16(text, r.end) }
+}

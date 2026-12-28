@@ -1,0 +1,136 @@
+/// Colors: the palette, HSV for the picker, and the hex field's text.
+namespace edit
+
+/// The stage's background.
+pub const STAGE: u32 = 0x171719
+
+/// Stroke palette in toolbar order (edit.here's swatches). Red first: the default color.
+pub const COLORS: [u32; 8] = [
+    0xff3b30, 0xff9500, 0xffcc00, 0x34c759, 0x0a84ff, 0xaf52de, 0xffffff, 0x1c1c1e,
+]
+
+/// Hue, saturation and value, each 0 to 1.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Hsv {
+    pub h: f32
+    pub s: f32
+    pub v: f32
+}
+
+pub fn hsv_to_rgb(c: Hsv) -> u32 {
+    let i = (c.h * 6.0).floor()
+    let f = c.h * 6.0 - i
+    let p = c.v * (1.0 - c.s)
+    let q = c.v * (1.0 - f * c.s)
+    let t = c.v * (1.0 - (1.0 - f) * c.s)
+    let (r, g, b): (f32, f32, f32) = match i.to_i32() % 6 {
+        0 => (c.v, t, p)
+        1 => (q, c.v, p)
+        2 => (p, c.v, t)
+        3 => (p, q, c.v)
+        4 => (t, p, c.v)
+        _ => (c.v, p, q)
+    }
+    byte_of(r) << 16 | byte_of(g) << 8 | byte_of(b)
+}
+
+priv fn byte_of(c: f32) -> u32 { (c * 255.0).round().to_u8().to_u32() }
+
+pub fn rgb_to_hsv(color: u32) -> Hsv {
+    let c = model.rgb(color)
+    let r = c.r.to_f32() / 255.0
+    let g = c.g.to_f32() / 255.0
+    let b = c.b.to_f32() / 255.0
+    let max = r.max(g).max(b)
+    let d = max - r.min(g).min(b)
+    let h: f32 = if d == 0.0 {
+        0.0
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if max == g {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    }
+    Hsv { h, s: if max == 0.0 { 0.0 } else { d / max }, v: max }
+}
+
+/// `#RRGGBB`.
+pub fn format_hex(color: u32) -> str {
+    let digits = std.text.fmt_hex_u64_upper((color & 0xffffff).to_u64(), 6)
+    "#$digits"
+}
+
+priv fn luma(color: u32) -> u32 {
+    let c = model.rgb(color)
+    (c.r.to_u32() * 299 + c.g.to_u32() * 587 + c.b.to_u32() * 114) / 1000
+}
+
+/// Whether a tick on this swatch must be dark.
+pub fn is_light(color: u32) -> bool { luma(color) > 160 }
+
+/// Black or white, whichever shows on `color`.
+pub fn marker_on(color: u32) -> u32 { if luma(color) > 140 { 0x000000 } else { 0xffffff } }
+
+/// Parses a 6-digit hex string (with optional leading `#`). Used for live typing so typing a
+/// 6-digit value does not prematurely commit after 3 digits.
+pub fn parse_hex_6(input: str) -> Option<u32> {
+    let hex = bare_hex(input)
+    if hex.len() == 6 { hex_value(hex) } else { .None }
+}
+
+/// Parses a 3-digit (`#RGB`) or 6-digit (`#RRGGBB`) hex color, with or without leading `#`.
+pub fn parse_hex(input: str) -> Option<u32> {
+    let hex = bare_hex(input)
+    if hex.len() != 3 { return parse_hex_6(input) }
+    let .Some(v) = hex_value(hex) else { return .None }
+    .Some((v >> 8) * 0x110000 | (v >> 4 & 15) * 0x1100 | (v & 15) * 0x11)
+}
+
+priv fn bare_hex(input: str) -> view str {
+    let hex = input.trim_view()
+    if hex.starts_with("#") { hex[1..] } else { hex }
+}
+
+/// The value of up to 8 hex digits, or `None` when `hex` is empty or holds anything else.
+priv fn hex_value(hex: str) -> Option<u32> {
+    if hex.is_empty() || hex.len() > 8 { return .None }
+    let v: u32 = 0
+    for i in 0..hex.len() {
+        let .Some(d) = hex_digit(hex.byte(i)) else { return .None }
+        v = v << 4 | d
+    }
+    .Some(v)
+}
+
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10) }
+    .None
+}
+
+/// Adds the `#` and hex digits of typed or pasted text to the hex field, uppercased, allowing at
+/// most one leading `#` and 6 digits. False when `typed` has neither.
+priv fn append_hex(mut field: str, typed: str) -> bool {
+    let any = false
+    let digits: u64 = 0
+    for i in 0..field.len() {
+        if hex_digit(field.byte(i)).is_some() { digits += 1 }
+    }
+    for i in 0..typed.len() {
+        let c = typed.byte(i)
+        if c >= 128 { continue }
+        if c == '#' {
+            any = true
+            if field.is_empty() { field.push("#") }
+        } else if hex_digit(c).is_some() {
+            any = true
+            if digits < 6 {
+                field.push_byte(if c >= 'a' { c - 32 } else { c })
+                digits += 1
+            }
+        }
+    }
+    any
+}

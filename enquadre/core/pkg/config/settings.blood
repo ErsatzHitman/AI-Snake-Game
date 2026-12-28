@@ -1,0 +1,402 @@
+/// Saved settings, shared by the tray and editor processes.
+///
+/// One `name value...` line each in `settings.txt`, in the platform's per-user app folder. Every
+/// change is a read-modify-write of the whole file, so the tray and an editor process can each
+/// change their own lines without overwriting the other's. Missing or unreadable lines keep their
+/// defaults, and lines with an unknown name are dropped by the next write.
+namespace config
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Platform {
+    Windows
+    Macos
+    Linux
+}
+
+/// A result that crosses the C ABI: the value, or the sentence to show instead.
+@derive(Eq, Show, std.Json)
+pub enum Answer<T> {
+    Ok { value: T }
+    Err { problem: str }
+}
+
+/// RegisterHotKey's modifier flags and virtual key.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualKey {
+    pub mods: u32
+    pub key: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OcrEngine {
+    System
+    Paddle
+}
+
+/// Where a quick action (copy or save on release) lives: off, on the main shortcut, or on a
+/// shortcut of its own (the main one then keeps the Copy/Save/Edit bar).
+@derive(Copy, Eq, Show, std.Json)
+pub enum Quick {
+    Off
+    Main
+    Own
+}
+
+/// What started a capture: the main shortcut (or the tray's Capture), or one of the quick
+/// shortcuts.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Trigger {
+    Main
+    Copy
+    Save
+}
+
+/// What finishing a selection does at once, skipping the action bar. Neither: show the bar.
+@derive(Copy, Eq, Show, std.Json)
+pub struct QuickActions {
+    pub copy: bool
+    pub save: bool
+}
+
+/// A captured region in pixels of the output called `name`.
+@derive(Eq, Show, std.Json)
+pub struct Region {
+    pub name: str
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Settings {
+    /// Windows capture shortcut. None uses the default.
+    pub shortcut: Option<VirtualKey> = .None
+    /// macOS and Linux capture shortcut as an accelerator ("shift+super+KeyS").
+    pub hotkey: Option<str> = .None
+    /// Snap to windows on the capture screen.
+    pub snap: bool = true
+    /// Show the magnifier next to the pointer on the capture screen.
+    pub magnifier: bool = true
+    pub guides: bool = false
+    /// Draw the mouse pointer into captures.
+    pub cursor: bool = false
+    /// Capture-bar buttons show only their icons, without labels.
+    pub icon_only: bool = false
+    /// JPEG quality, 1 to 100. WebP is always lossless and PNG has no quality.
+    pub quality: u8 = 92
+    /// Default save folder, or the folder of the last dialog save when `ask_save` is on.
+    pub folder: Option<str> = .None
+    /// Ask where to save with a dialog; when false, Save writes directly to [[Settings.save_folder]].
+    pub ask_save: bool = true
+    /// Ask before Escape discards unsaved edits. Configurable only in settings.txt.
+    pub confirm_discard: bool = true
+    /// The editor's last tool, colors and sizes, stored opaquely.
+    pub editor: Option<str> = .None
+    /// Which shortcut copies as soon as a selection is made, skipping the action bar.
+    pub quick_copy: Quick = .Off
+    /// The quick-copy shortcut for [[Quick.Own]], as an accelerator on every platform
+    /// ("shift+Delete"). None adds a modifier to the main shortcut ([[quick_accelerator]]).
+    pub copy_shortcut: Option<str> = .None
+    /// Which shortcut saves as soon as a selection is made, to the save folder without a dialog.
+    /// With quick copy also on the main shortcut, that shortcut does both.
+    pub quick_save: Quick = .Off
+    /// The quick-save shortcut for [[Quick.Own]], like `copy_shortcut`.
+    pub save_shortcut: Option<str> = .None
+    /// The last image saved, by any process, for Show last saved file.
+    pub last_save: Option<str> = .None
+    /// The first-launch window has been shown.
+    pub onboarded: bool = false
+    /// Seconds to wait between the shortcut and the screenshot, 0 to 10.
+    pub delay: u8 = 0
+    /// A command run after every copy or save ([[shell_line]]).
+    pub after: Option<str> = .None
+    /// Play a shutter sound on capture confirmation and a done sound after copy or save.
+    pub sound: bool = false
+    /// Confirm copies and saves with a notification (Windows tray, Linux desktop). Errors always show.
+    pub notifications: bool = false
+    /// macOS: show Enquadre in the Dock in addition to the menu bar.
+    pub dock_icon: bool = false
+    /// Last region and output for R across Wayland and standalone X11 capture processes.
+    pub last_region: Option<Region> = .None
+    /// Copies and saves made from the editor, counted until the star reminder is answered
+    /// ([[star_wait]]). Internal state, not an option.
+    pub exports: u32 = 0
+    /// The editor's one-time GitHub star reminder was answered or dismissed; it never shows
+    /// again. Internal state, not an option.
+    pub star_answered: bool = false
+    /// Check GitHub Releases once a day for newer versions (direct installs only).
+    pub check_updates: bool = true
+    pub ocr_engine: Option<OcrEngine> = .None
+}
+
+/// The settings in the file's `text`. Never fails: a line that doesn't parse changes nothing.
+pub fn parse(text: str) -> Settings {
+    let s = Settings {}
+    for line in lines_of(text) {
+        let (name, value) = split_name(line)
+        let on = value == "on"
+        match name {
+            "shortcut" => {
+                let (mods, key) = split_name(value)
+                if parse_u32(mods) is .Some(mods) && parse_u32(key) is .Some(key) {
+                    s.shortcut = .Some(VirtualKey { mods, key })
+                }
+            }
+            "hotkey" => keep(mut s.hotkey, value)
+            "snap" => s.snap = on
+            "guides" => s.guides = on
+            "magnifier" => s.magnifier = on
+            "cursor" => s.cursor = on
+            "icon-only" => s.icon_only = on
+            "sound" => s.sound = on
+            "notifications" => s.notifications = on
+            "dock-icon" => s.dock_icon = on
+            "quality" => if parse_u8(value) is .Some(q) { s.quality = std.num.clamp(q, 1, 100) }
+            "folder" => keep(mut s.folder, value)
+            "ask-save" => s.ask_save = on
+            "confirm-discard" => s.confirm_discard = value != "off"
+            "editor" => keep(mut s.editor, value)
+            "quick-copy" => s.quick_copy = parse_quick(value)
+            "quick-save" => s.quick_save = parse_quick(value)
+            "copy-shortcut" => keep(mut s.copy_shortcut, value)
+            "save-shortcut" => keep(mut s.save_shortcut, value)
+            "last-save" => keep(mut s.last_save, value)
+            "onboarded" => s.onboarded = on
+            "delay" => if parse_u8(value) is .Some(d) { s.delay = std.num.min(d, 10) }
+            "after" => keep(mut s.after, trimmed(value))
+            "exports" => s.exports = parse_u32(value) ?? 0
+            "star-answered" => s.star_answered = on
+            "ocr-engine" => s.ocr_engine = match value {
+                "system" => .Some(.System)
+                "paddle" => .Some(.Paddle)
+                _ => .None
+            }
+            "check-updates" => s.check_updates = on
+            "region" => if parse_region(value) is .Some(r) { s.last_region = .Some(r.clone()) }
+            _ => {}
+        }
+    }
+    s
+}
+
+/// An empty value changes nothing.
+priv fn keep(mut slot: Option<str>, value: str) {
+    if !value.is_empty() { slot = .Some(value.clone()) }
+}
+
+/// RandR monitor names can contain spaces. Only the last four fields are coordinates.
+priv fn parse_region(value: str) -> Option<Region> {
+    let fields = value.split(" ")
+    if fields.len() < 5 { return .None }
+    let at = fields.len() - 4
+    let left = parse_i32(fields[at])?
+    let top = parse_i32(fields[at + 1])?
+    let right = parse_i32(fields[at + 2])?
+    let bottom = parse_i32(fields[at + 3])?
+    let digits: u64 = 0
+    for i in at..fields.len() { digits += fields[i].len() + 1 }
+    let name = value[0..value.len() - digits].clone()
+    if name.contains("\r") { return .None }
+    .Some(Region { name, left, top, right, bottom })
+}
+
+priv fn parse_quick(value: str) -> Quick {
+    match value {
+        "main" => .Main
+        "own" => .Own
+        _ => .Off
+    }
+}
+
+priv fn quick_name(quick: Quick) -> str {
+    match quick {
+        .Off => "off"
+        .Main => "main"
+        .Own => "own"
+    }
+}
+
+/// The settings as the file's text, every option on its line.
+///
+/// Text that doesn't fit on one line is left out: a file name with a line break must not add
+/// lines of its own.
+pub fn format(s: Settings) -> str {
+    let out = ""
+    if s.shortcut is .Some(k) { out.push("shortcut ${k.mods} ${k.key}\n") }
+    push_text(mut out, "hotkey", s.hotkey)
+    push_switch(mut out, "snap", s.snap)
+    push_switch(mut out, "guides", s.guides)
+    push_switch(mut out, "magnifier", s.magnifier)
+    push_switch(mut out, "cursor", s.cursor)
+    push_switch(mut out, "icon-only", s.icon_only)
+    push_switch(mut out, "sound", s.sound)
+    push_switch(mut out, "notifications", s.notifications)
+    push_switch(mut out, "dock-icon", s.dock_icon)
+    out.push("quality ${s.quality}\n")
+    out.push("quick-copy ${quick_name(s.quick_copy)}\n")
+    push_text(mut out, "copy-shortcut", s.copy_shortcut)
+    out.push("quick-save ${quick_name(s.quick_save)}\n")
+    push_text(mut out, "save-shortcut", s.save_shortcut)
+    push_text(mut out, "last-save", s.last_save)
+    if s.onboarded { out.push("onboarded on\n") }
+    out.push("delay ${s.delay}\n")
+    push_text(mut out, "folder", s.folder)
+    push_switch(mut out, "ask-save", s.ask_save)
+    push_switch(mut out, "confirm-discard", s.confirm_discard)
+    push_text(mut out, "after", s.after)
+    push_text(mut out, "editor", s.editor)
+    if s.last_region is .Some(r) {
+        if !has_line_break(r.name) { out.push("region ${r.name} ${r.left} ${r.top} ${r.right} ${r.bottom}\n") }
+    }
+    if s.exports > 0 { out.push("exports ${s.exports}\n") }
+    if s.star_answered { out.push("star-answered on\n") }
+    if s.ocr_engine is .Some(engine) {
+        out.push(if engine is .System { "ocr-engine system\n" } else { "ocr-engine paddle\n" })
+    }
+    push_switch(mut out, "check-updates", s.check_updates)
+    out
+}
+
+priv fn push_switch(mut out: str, name: str, on: bool) {
+    out.push(name)
+    out.push(if on { " on\n" } else { " off\n" })
+}
+
+priv fn push_text(mut out: str, name: str, value: Option<str>) {
+    let .Some(value) = value else { return }
+    // A final \r would read back as part of the line's end.
+    if value.contains("\n") || value.ends_with("\r") { return }
+    out.push("$name $value\n")
+}
+
+priv fn has_line_break(text: str) -> bool { text.contains("\n") || text.contains("\r") }
+
+/// What a write puts in the file, or why it must leave the file as it is.
+pub fn file_text(s: Settings) -> Answer<str> {
+    if s.last_region is .Some(r) {
+        if has_line_break(r.name) { return .Err("monitor name contains a line break") }
+    }
+    .Ok(format(s))
+}
+
+/// The quick actions a capture started by `trigger` runs.
+pub fn Settings.quick_actions(s: Settings, trigger: Trigger) -> QuickActions {
+    match trigger {
+        .Main => QuickActions { copy: s.quick_copy is .Main, save: s.quick_save is .Main }
+        .Copy => QuickActions { copy: true, save: false }
+        .Save => QuickActions { copy: false, save: true }
+    }
+}
+
+/// Configured save folder with a leading `~` expanded, if one is set.
+pub fn Settings.configured_folder(s: Settings, platform: Platform, home: str) -> Option<str> {
+    if s.folder is .Some(folder) { .Some(expand_tilde(platform, folder, home)) } else { .None }
+}
+
+/// Where saves without a dialog go: the configured folder (with `~` expanded), else Pictures.
+pub fn Settings.save_folder(s: Settings, platform: Platform, home: str) -> str {
+    s.configured_folder(platform, home) ?? join(platform, home, "Pictures")
+}
+
+/// The save folder as the settings window shows it. Without a chosen folder, direct saves go to
+/// Pictures on every platform; Windows lets its dialog pick its own starting folder.
+pub fn Settings.folder_label(s: Settings, platform: Platform) -> str {
+    if s.folder is .Some(folder) { return folder.clone() }
+    if platform is .Windows && s.ask_save { "Windows default" } else { "Pictures" }
+}
+
+/// Whether copies and saves are confirmed with a notification. macOS keeps them on, since it has
+/// no setting for them.
+pub fn Settings.confirms(s: Settings, platform: Platform) -> bool { platform is .Macos || s.notifications }
+
+/// `path` with a leading `~` replaced by `home`.
+pub fn expand_tilde(platform: Platform, path: str, home: str) -> str {
+    if !path.starts_with("~") { return path.clone() }
+    if path.len() == 1 { return home.clone() }
+    let from: u64 = 1
+    while from < path.len() && is_separator(platform, path.byte(from)) { from += 1 }
+    // `~name` is another user's home, or just a name.
+    if from == 1 { return path.clone() }
+    if from == path.len() { home.clone() } else { join(platform, home, path[from..].clone()) }
+}
+
+/// Records a finished save: its folder for the next save dialog, and the file for Show last
+/// saved file. Only dialog saves remember the folder; when `ask_save` is off, `folder` is the
+/// fixed default save location and a one-off Save As dialog should not overwrite it.
+pub fn Settings.record_saved(mut s: Settings, platform: Platform, path: str) {
+    if s.ask_save { s.folder = parent_of(platform, path) }
+    s.last_save = .Some(path.clone())
+}
+
+/// One press on the delay's minus or plus button.
+pub fn Settings.step_delay(mut s: Settings, up: bool) {
+    s.delay = if up { std.num.min(std.num.min(s.delay, 10) + 1, 10) } else if s.delay > 0 { s.delay - 1 } else { 0 }
+}
+
+/// One press on the JPEG quality's minus or plus button.
+pub fn Settings.step_quality(mut s: Settings, up: bool) {
+    s.quality = if up {
+        std.num.min(std.num.min(s.quality, 100) + 5, 100)
+    } else {
+        std.num.max(std.num.max(s.quality, 5) - 5, 10)
+    }
+}
+
+/// Counts a copy or save made from the editor toward the star reminder, until it is answered.
+pub fn Settings.count_export(mut s: Settings) {
+    if s.exports < std.u32.MAX { s.exports += 1 }
+}
+
+/// Copies and saves (across sessions) before the one-time star reminder may show.
+pub const STAR_AFTER: u32 = 5
+/// How long the editor must sit without input before the reminder shows, in milliseconds.
+pub const STAR_IDLE_MS: u64 = 10_000
+
+/// Milliseconds until the one-time GitHub star reminder may show, `idle_ms` after the last input:
+/// none when it never will (fewer than [[STAR_AFTER]] copies and saves, or already answered), zero
+/// when it is due. It waits for [[STAR_IDLE_MS]], so it never interrupts a task.
+pub fn star_wait(exports: u32, answered: bool, idle_ms: u64) -> Option<u64> {
+    if exports < STAR_AFTER || answered { return .None }
+    .Some(STAR_IDLE_MS.saturating_sub(idle_ms))
+}
+
+/// Seconds to wait before a capture. `ENQUADRE_CAPTURE_DELAY` (`asked`) wins over the setting.
+pub fn capture_delay(asked: Option<str>, saved: u8) -> u8 {
+    if asked is .Some(text) { parse_u8(text) ?? saved } else { saved }
+}
+
+/// The environment variables that place the app folder, and the system's temporary folder.
+@derive(Eq, Show, std.Json)
+pub struct Places {
+    /// `ENQUADRE_SETTINGS_DIR` overrides the folder, for tests.
+    pub settings_dir: Option<str> = .None
+    pub local_app_data: Option<str> = .None
+    pub xdg_config_home: Option<str> = .None
+    pub home: Option<str> = .None
+    pub temp: str
+}
+
+/// Per-user app folder holding `settings.txt`, lock files and the opt-in `debug.jsonl`.
+pub fn app_folder(platform: Platform, places: Places) -> str {
+    if places.settings_dir is .Some(dir) { return dir.clone() }
+    let base: Option<str> = match platform {
+        .Windows => places.local_app_data.clone()
+        .Macos => below_home(places.home, "Library/Application Support")
+        .Linux => if places.xdg_config_home is .Some(dir) { .Some(dir.clone()) } else { below_home(places.home, ".config") }
+    }
+    join(platform, base ?? places.temp.clone(), "Enquadre")
+}
+
+priv fn below_home(home: Option<str>, folder: str) -> Option<str> {
+    if home is .Some(home) { .Some(join(.Linux, home, folder)) } else { .None }
+}
+
+/// The program that opens the settings file as text, and its first arguments.
+pub fn text_editor(platform: Platform) -> Vec<str> {
+    match platform {
+        .Windows => ["notepad"]
+        .Macos => ["open", "-t"]
+        .Linux => ["xdg-open"]
+    }
+}

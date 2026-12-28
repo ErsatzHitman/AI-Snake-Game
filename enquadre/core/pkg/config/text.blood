@@ -1,0 +1,89 @@
+/// Text and path helpers the other files share. They follow the rules of Rust's standard library,
+/// which the settings file and the command line were first read with.
+namespace config
+
+/// `text` without leading and trailing Unicode white space.
+priv fn trimmed(text: str) -> str {
+    let from: u64 = text.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let next = at + std.text.from_scalar(c).len()
+        if !std.text.is_whitespace(c) {
+            if from > at { from = at }
+            to = next
+        }
+        at = next
+    }
+    if from >= to { "" } else { text[from..to].clone() }
+}
+
+/// The lines of `text`. A line ends at `\n` or `\r\n`; a last line without one keeps its `\r`.
+priv fn lines_of(text: str) -> Vec<str> {
+    let lines = text.split("\n")
+    let last = lines.len() - 1
+    for i in 0..last {
+        if lines[i].ends_with("\r") { lines[i] = lines[i][0..lines[i].len() - 1].clone() }
+    }
+    if lines[last].is_empty() { lines.truncate(last) }
+    lines
+}
+
+/// The text before and after the first space, or the whole line and nothing.
+priv fn split_name(line: str) -> (str, str) {
+    let at = line.find(" ") ?? line.len()
+    if at == line.len() { return (line.clone(), "") }
+    (line[0..at].clone(), line[at + 1..].clone())
+}
+
+priv fn parse_u8(text: str) -> Option<u8> { (try std.num.parse_u8(text)).ok() }
+
+priv fn parse_u32(text: str) -> Option<u32> { (try std.num.parse_u32(text)).ok() }
+
+priv fn parse_i32(text: str) -> Option<i32> { (try std.num.parse_i32(text)).ok() }
+
+priv fn flavor(platform: Platform) -> std.path.PathFlavor {
+    if platform is .Windows { .Windows } else { .Posix }
+}
+
+priv fn is_separator(platform: Platform, c: u8) -> bool { c == '/' || (platform is .Windows && c == '\\') }
+
+/// `base` with `path` below it; an absolute `path` replaces it.
+priv fn join(platform: Platform, base: str, path: str) -> str { std.path.join_in(flavor(platform), base, path) }
+
+/// `path` without `.` parts and separators at its end, which name the folder before them.
+priv fn without_dots(platform: Platform, path: str) -> str {
+    let end = path.len()
+    loop {
+        let last = end
+        while last > 0 && is_separator(platform, path.byte(last - 1)) { last -= 1 }
+        if last < 2 || path.byte(last - 1) != '.' || !is_separator(platform, path.byte(last - 2)) { break }
+        end = last - 1
+    }
+    std.path.trim_dir_in(flavor(platform), path[0..end].clone())
+}
+
+/// The folder of `path`: empty for a bare name, none for a root.
+priv fn parent_of(platform: Platform, path: str) -> Option<str> {
+    let path = without_dots(platform, path)
+    let .Some(parent) = std.path.parent_view_in(flavor(platform), path) else { return .None }
+    .Some(without_dots(platform, parent.to_owned()))
+}
+
+/// Whether two paths name the same parts, however many separators lie between them.
+priv fn same_path(platform: Platform, a: str, b: str) -> bool { parts_of(platform, a) == parts_of(platform, b) }
+
+/// The parts of `path`, with an empty first one for a rooted path.
+priv fn parts_of(platform: Platform, path: str) -> Vec<str> {
+    let path = if platform is .Windows { path.replace("\\", "/") } else { path.clone() }
+    let all = path.split("/")
+    let parts: Vec<str> = []
+    for i in 0..all.len() {
+        if i == 0 && (!all[0].is_empty() || path.starts_with("/")) {
+            parts.push(all[0].clone())
+        } else if !all[i].is_empty() && all[i] != "." {
+            parts.push(all[i].clone())
+        }
+    }
+    parts
+}

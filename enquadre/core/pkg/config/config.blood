@@ -1,4 +1,0 @@
-/// Placeholder until the port lands.
-namespace config
-
-pub fn ready() -> bool { true }

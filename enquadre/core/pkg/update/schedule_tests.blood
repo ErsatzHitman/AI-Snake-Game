@@ -1,0 +1,47 @@
+namespace update
+
+test "respects the check interval" {
+    let now: u64 = 1_700_000_000
+    assert due_for_check(now, 0)
+    assert !due_for_check(now, now - CHECK_INTERVAL_SECS + 1)
+    assert due_for_check(now, now - CHECK_INTERVAL_SECS)
+    // Clock moved backwards slightly: do not hammer the server.
+    assert !due_for_check(now, now + 500)
+}
+
+test "reads the recorded attempt" {
+    assert parse_last_attempt("1700000123\n") == 1_700_000_123
+    assert parse_last_attempt(" +7 ") == 7
+    for bad in ["", "x", "-1", "1.5", "+", "++1", "18446744073709551616", "1 2"] { assert parse_last_attempt(bad) == 0 }
+}
+
+test "checks once a day and remembers attempts that can't be saved" {
+    let c = Checker.new("")
+    assert c.poll(true, true, "", 1000) == .Check
+    // The state file is read-only, so it still says nothing.
+    assert c.poll(true, true, "", 1000 + POLL_INTERVAL_SECS) == .Sleep
+    assert c.poll(true, true, "", 1000 + CHECK_INTERVAL_SECS) == .Check
+    // Another process checked since.
+    let next = 1000 + 2 * CHECK_INTERVAL_SECS
+    assert c.poll(true, true, "${next - 10}\n", next) == .Sleep
+    assert c.poll(true, false, "", next + 2 * CHECK_INTERVAL_SECS) == .Sleep
+}
+
+test "a missing curl is reported once until it comes back" {
+    let c = Checker.new("5")
+    assert c.poll(false, true, "", 9) == .LogMissingTransport
+    assert c.poll(false, true, "", 9) == .Sleep
+    assert c.poll(true, true, "", 9) == .Sleep
+    assert c.poll(false, true, "", 9) == .LogMissingTransport
+}
+
+test "each version is announced once" {
+    let c = Checker.new("")
+    assert c.announce(ver("0.2.0")) && !c.announce(ver("0.2.0")) && c.announce(ver("0.3.0"))
+}
+
+test "managed copies and builds without a server never check" {
+    assert checks_in_background(site(), .Direct) && checks_in_background(site(), .AppImage)
+    assert !checks_in_background(site(), .Scoop)
+    assert !checks_in_background(no_site(), .Direct)
+}

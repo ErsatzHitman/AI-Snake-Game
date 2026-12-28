@@ -1,0 +1,26 @@
+namespace capture
+
+test "repeat region must fit current output" {
+    for r in [rect(1700, 100, 1800, 200), rect(100, 100, 1600, 300), rect(2, 0, 2, 3), rect(-1, 0, 2, 3)] {
+        assert !r.fits(1280, 720)
+    }
+    assert rect(0, 0, 1280, 720).fits(1280, 720)
+}
+
+test "a rect holds its left and top edges only" {
+    let r = rect(100, 200, 260, 236)
+    assert r.contains(at(100, 200)) && r.contains(at(259, 235))
+    assert !r.contains(at(99, 200)) && !r.contains(at(260, 200)) && !r.contains(at(150, 236))
+    assert !rect(5, 5, 5, 9).contains(at(5, 6))
+}
+
+test "clipping apart rects leaves an empty one" {
+    assert rect(0, 0, 4, 4).clip(rect(4, 0, 8, 4)).is_empty()
+    assert rect(0, 0, 4, 4).clip(rect(2, 1, 8, 3)) == rect(2, 1, 4, 3)
+    assert rect(0, 0, 4, 4).union(rect(2, 1, 8, 3)) == rect(0, 0, 8, 4)
+}
+
+test "image sizes" {
+    assert is_image_size(1, 1) && is_image_size(7680, 4320)
+    for (w, h) in [(0i32, 5i32), (5i32, -1i32), (65536i32, 1i32), (65535i32, 65535i32), (-2147483648i32, 2i32)] { assert !is_image_size(w, h) }
+}

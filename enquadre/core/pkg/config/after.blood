@@ -1,0 +1,73 @@
+/// "After capture": an optional command run after every copy or save, with the image as a file.
+///
+/// Set it in the settings file as `after <command>`. `{file}` in the command becomes the image's
+/// path (quoted); without it, the path is added at the end. It runs through the system shell
+/// (`cmd /C` on Windows, `sh -c` elsewhere), so pipes and quoting work as usual. When the command
+/// prints a link (the first http:// or https:// address in its output, JSON included), that link
+/// is put on the clipboard instead of the image, which turns one `curl` line into an uploader for
+/// any server:
+///
+///     after curl -s -F file=@{file} https://example.com/upload
+namespace config
+
+/// The configured command, if any.
+pub fn Settings.command(s: Settings) -> Option<str> {
+    if s.after is .Some(command) { if !trimmed(command).is_empty() { return .Some(command.clone()) } }
+    .None
+}
+
+/// The setting for the command typed in the settings window. A pasted line break is refused,
+/// because the settings file keeps the command on one line.
+pub fn command_setting(typed: str) -> Answer<Option<str>> {
+    if has_line_break(typed) { return .Err("Paste a single-line command. The current command was not changed.") }
+    let command = trimmed(typed)
+    .Ok(if command.is_empty() { Option<str>.None } else { .Some(command) })
+}
+
+/// The system shell and what it runs.
+@derive(Eq, Show, std.Json)
+pub struct ShellLine {
+    pub program: str
+    pub flag: str
+    /// On Windows this must reach cmd.exe as it is, without another layer of quoting.
+    pub line: str
+}
+
+/// `command` for the image saved as `file`.
+pub fn shell_line(platform: Platform, command: str, file: str) -> ShellLine {
+    let quoted = if platform is .Windows { "\"$file\"" } else { quote(file) }
+    let line = if command.contains("{file}") { command.replace("{file}", quoted) } else { "$command $quoted" }
+    if platform is .Windows { ShellLine { program: "cmd", flag: "/C", line } } else { ShellLine { program: "sh", flag: "-c", line } }
+}
+
+/// `text` in single quotes for a POSIX shell.
+priv fn quote(text: str) -> str { "'${text.replace("'", r"'\''")}'" }
+
+/// The link a finished command printed, if any. An error is the first line of its error output.
+pub fn command_outcome(ok: bool, output: str, errors: str) -> Answer<Option<str>> {
+    if ok { return .Ok(link_in(output)) }
+    let lines = lines_of(errors)
+    .Err(if lines.is_empty() { "the command failed" } else { trimmed(lines[0]) })
+}
+
+/// The first http(s) link in the command's output, which may be bare or inside JSON.
+pub fn link_in(output: str) -> Option<str> {
+    // JSON may escape slashes as \/.
+    let output = output.replace(r"\/", "/")
+    let from = std.num.min(output.find("http://") ?? output.len(), output.find("https://") ?? output.len())
+    if from == output.len() { return .None }
+    let to = from
+    for c in output[from..].chars() {
+        if std.text.is_whitespace(c) || c == '"' || c == '\'' || c == '<' || c == '>' { break }
+        to += std.text.from_scalar(c).len()
+    }
+    .Some(output[from..to].clone())
+}
+
+/// Formats an after-capture failure with a concrete next step for desktop notifications.
+pub fn command_failed(error: str) -> str {
+    let detail = trimmed(error)
+    while detail.ends_with(".") { detail = detail[0..detail.len() - 1].clone() }
+    if detail.is_empty() { return "After-capture command failed. Check the After capture command in Settings." }
+    "After-capture command failed: $detail. Check the After capture command in Settings."
+}

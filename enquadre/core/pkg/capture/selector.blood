@@ -1,0 +1,437 @@
+/// What the capture screen does with the pointer and keyboard. A behavior change (a new key, a fix
+/// to dragging) is made here once for every platform.
+///
+/// Coordinates are pixels of the captured image, origin top-left. [[Session]] hit-tests the action
+/// bar and passes the button under the pointer.
+namespace capture
+
+/// What the capture screen's buttons do, in the order they show; the first is the default (Enter).
+@derive(Copy, Eq, Show, std.Json)
+pub enum Action {
+    Copy
+    Save
+    Edit
+}
+
+pub const ACTIONS: [Action; 3] = [.Copy, .Save, .Edit]
+
+/// Keys the capture screen reacts to.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Key {
+    Escape
+    Enter
+    Action { action: Action }
+    Space
+    Tab
+    Left
+    Right
+    Up
+    Down
+    /// M: magnifier on or off.
+    Magnifier
+    /// G: crosshair guides on or off.
+    Guides
+    /// W: snapping on or off.
+    Snap
+    /// R: the last region again.
+    Repeat
+    /// C: copy the hovered pixel's hex color and close.
+    PickColor
+}
+
+/// Modifier keys held with a [[Key]].
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct Mods {
+    /// Tab: backwards. Arrows: resize from the bottom-right corner instead of moving.
+    pub shift: bool
+    /// Arrows: 10 px steps.
+    pub ctrl: bool
+}
+
+/// What the platform should do after an event.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Response {
+    /// Nothing visible changed.
+    Ignored
+    /// Only the pointer moved. Redraw the guides and magnifier.
+    Cursor
+    /// The selection, highlight or bar changed: redraw.
+    Redraw
+    /// A button was chosen: act on the selection and close.
+    Done { action: Action }
+    /// A selection was made under quick copy or quick save: run those on it and close.
+    Quick
+    /// C while hovering: copy the hex color at this image pixel and close.
+    PickColor { at: Point }
+    /// Escape or right-click: close without a capture.
+    Cancel
+}
+
+/// The saved switches of the capture screen. W, M and G flip them for later captures too.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct Toggles {
+    pub snap: bool
+    /// The magnifier.
+    pub loupe: bool
+    pub guides: bool
+}
+
+@derive(Eq, Show)
+pub struct Selector {
+    width: i32
+    height: i32
+    /// Windows and monitors a click selects, front to back.
+    targets: Vec<Rect>
+    /// Wayland offers the whole output even when window snapping is off.
+    pub click_output: bool
+    /// The region R brings back, when it fits this screen.
+    last: Option<Rect>
+    /// How far (image pixels) a press may move and still count as a click.
+    slop: i32
+    pub toggles: Toggles
+    /// Quick copy or save: finishing a selection (a drag, a click on a window, R) runs them right
+    /// away instead of showing the action bar.
+    pub instant: bool
+    /// X11 confines the pointer to the last pixel, so a drag cannot reach the screen edge as an
+    /// exclusive coordinate. When set, a drag corner on the last row or column extends to the edge.
+    pub last_pixel_is_edge: bool
+    start: Point
+    end: Point
+    press: Point
+    pub dragging: bool
+    pub selected: bool
+    /// The snap target under the pointer, while snapping and before a selection exists.
+    pub hover: Option<Rect>
+    /// Last pointer position in image pixels.
+    pub cursor: Point
+    /// Holding Space moves both corners together.
+    moving: bool
+    /// An axis clamped by Space follows raw pointer deltas. Even a zero offset can matter when a
+    /// one-pixel selection puts the corner on X11's last pixel.
+    offset_x: Option<i32>
+    offset_y: Option<i32>
+    /// The action button under the pointer, and the one with keyboard focus.
+    pub hot: Option<Action>
+    pub focus: Option<Action>
+    /// The button a press started on; it runs only if the release is on it too.
+    pub pressed: Option<Action>
+    /// Right button held down while open; releasing it cancels the capture.
+    pub right_pressed: bool
+}
+
+pub fn Selector.new(
+    width: i32,
+    height: i32,
+    move targets: Vec<Rect>,
+    last: Option<Rect>,
+    slop: i32,
+    toggles: Toggles,
+) -> Selector {
+    Selector {
+        width
+        height
+        targets: move targets
+        click_output: false
+        last
+        slop
+        toggles
+        instant: false
+        last_pixel_is_edge: false
+        start: at(0, 0)
+        end: at(0, 0)
+        press: at(0, 0)
+        dragging: false
+        selected: false
+        hover: .None
+        cursor: at(-1000, -1000)
+        moving: false
+        offset_x: .None
+        offset_y: .None
+        hot: .None
+        focus: .None
+        pressed: .None
+        right_pressed: false
+    }
+}
+
+/// Moves to another output, dropping the selection but keeping the switches, pointer and how the
+/// capture started. The new output stays clickable without window snapping.
+pub fn Selector.retarget(mut s: Selector, width: i32, height: i32, move targets: Vec<Rect>, last: Option<Rect>, slop: i32) {
+    let next = Selector.new(width, height, move targets, last, slop, s.toggles)
+    next.cursor = s.cursor
+    next.instant = s.instant
+    next.right_pressed = s.right_pressed
+    next.click_output = true
+    s = move next
+}
+
+/// The selection (or the drag in progress), normalized.
+pub fn Selector.rect(s: Selector) -> Rect {
+    rect(
+        std.num.min(s.start.x, s.end.x),
+        std.num.min(s.start.y, s.end.y),
+        std.num.max(s.start.x, s.end.x),
+        std.num.max(s.start.y, s.end.y),
+    )
+}
+
+/// The rectangle to highlight: the selection or drag, else the hovered snap target.
+pub fn Selector.live(s: Selector) -> Option<Rect> {
+    if s.dragging || s.selected { .Some(s.rect()) } else { s.hover }
+}
+
+/// The two lines through the pointer, across then down. They stay on the last pixel when a drag
+/// reaches an exclusive edge.
+pub fn Selector.guides(s: Selector) -> Option<(Rect, Rect)> {
+    if !s.toggles.guides || s.selected || s.cursor.x < 0 || s.cursor.y < 0 { return .None }
+    let x = std.num.min(s.cursor.x, s.width - 1)
+    let y = std.num.min(s.cursor.y, s.height - 1)
+    .Some((rect(0, y, s.width, y + 1), rect(x, 0, x + 1, s.height)))
+}
+
+priv fn select(mut s: Selector, r: Rect) {
+    s.start = at(r.left, r.top)
+    s.end = at(r.right, r.bottom)
+    s.dragging = false
+    s.hover = .None
+    s.selected = !r.is_empty()
+}
+
+priv fn clamped(s: Selector, p: Point) -> Point {
+    at(std.num.clamp(p.x, 0, s.width), std.num.clamp(p.y, 0, s.height))
+}
+
+/// Where a drag corner goes for a pointer at `p`.
+priv fn drag_point(s: Selector, p: Point) -> Point { at(drag_edge(s, p.x, s.width), drag_edge(s, p.y, s.height)) }
+
+priv fn drag_edge(s: Selector, p: i32, size: i32) -> i32 { if s.last_pixel_is_edge && p == size - 1 { size } else { p } }
+
+priv fn target_at(s: Selector, p: Point) -> Option<Rect> {
+    for r in s.targets {
+        if r.contains(p) { return .Some(r) }
+    }
+    .None
+}
+
+/// How far the drag corner is from where the pointer alone would put it, on each axis that differs.
+priv fn corner_offset(s: Selector) -> (Option<i32>, Option<i32>) {
+    let p = drag_point(s, s.cursor)
+    (
+        if s.end.x != p.x { .Some(s.end.x - s.cursor.x) } else { .None },
+        if s.end.y != p.y { .Some(s.end.y - s.cursor.y) } else { .None },
+    )
+}
+
+priv fn drag_to(mut s: Selector, p: Point) {
+    let (dx, dy) = if s.moving { corner_offset(s) } else { (s.offset_x, s.offset_y) }
+    let free = drag_point(s, p)
+    let corner = at(
+        if dx is .Some(d) { p.x + d } else { free.x },
+        if dy is .Some(d) { p.y + d } else { free.y },
+    )
+    if s.moving {
+        let r = s.rect()
+        let dx = std.num.clamp(corner.x - s.end.x, -r.left, s.width - r.right)
+        let dy = std.num.clamp(corner.y - s.end.y, -r.top, s.height - r.bottom)
+        s.start = at(s.start.x + dx, s.start.y + dy)
+        s.end = at(s.end.x + dx, s.end.y + dy)
+    } else {
+        s.end = clamped(s, corner)
+    }
+    s.cursor = p
+}
+
+/// Left button down at `p`; `button` is the action button under it, if the bar shows.
+pub fn Selector.pointer_down(mut s: Selector, p: Point, button: Option<Action>) -> Response {
+    if s.right_pressed { return .Ignored }
+    if s.selected {
+        if button.is_some() {
+            s.pressed = button
+            s.focus = button
+            return .Redraw
+        }
+        s.selected = false
+        s.hot = .None
+    }
+    let p = clamped(s, p)
+    let drag = drag_point(s, p)
+    s.start = drag
+    s.end = drag
+    s.cursor = p
+    s.press = p
+    s.pressed = .None
+    s.moving = false
+    s.offset_x = .None
+    s.offset_y = .None
+    s.dragging = true
+    s.focus = .None
+    .Redraw
+}
+
+/// The pointer moved to `p`; `button` as for [[Selector.pointer_down]].
+pub fn Selector.pointer_move(mut s: Selector, p: Point, button: Option<Action>) -> Response {
+    if s.right_pressed { return .Ignored }
+    if s.selected {
+        if s.pressed.is_none() && s.hot != button {
+            s.hot = button
+            return .Redraw
+        }
+        return .Ignored
+    }
+    let p = clamped(s, p)
+    if s.dragging {
+        drag_to(mut s, p)
+        return .Redraw
+    }
+    let before = s.cursor
+    s.cursor = p
+    let hover: Option<Rect> = if s.toggles.snap { target_at(s, p) } else { .None }
+    if hover != s.hover {
+        s.hover = hover
+        .Redraw
+    } else if before != p {
+        .Cursor
+    } else {
+        .Ignored
+    }
+}
+
+/// Left button up at `p`; `button` as for [[Selector.pointer_down]].
+pub fn Selector.pointer_up(mut s: Selector, p: Point, button: Option<Action>) -> Response {
+    if s.pressed is .Some(pressed) {
+        s.pressed = .None
+        s.hot = button
+        return if button == .Some(pressed) { .Done(pressed) } else { .Redraw }
+    }
+    if !s.dragging { return .Ignored }
+    let p = clamped(s, p)
+    drag_to(mut s, p)
+    let moved = std.num.max((s.press.x - p.x).abs(), (s.press.y - p.y).abs())
+    let area = s.rect()
+    let extent = std.num.max(area.width(), area.height())
+    // Extending an edge doesn't consume click tolerance. A translated selection can be much larger
+    // than the distance between the press and release.
+    let follows_pointer = s.start == drag_point(s, s.press) && s.end == drag_point(s, p)
+    let click_within_slop = moved <= s.slop && (extent <= s.slop || follows_pointer)
+    // Resolve a click from where it started, even if there was no hover event.
+    let target: Option<Rect> = if click_within_slop && (s.toggles.snap || s.click_output) {
+        target_at(s, s.press)
+    } else {
+        .None
+    }
+    select(mut s, target ?? area)
+    selected_response(s)
+}
+
+/// Right button down: arms cancel on release and aborts any drag or button press in progress, so
+/// releasing the left button first cannot finish a selection or run an action.
+pub fn Selector.right_down(mut s: Selector) -> Response {
+    s.right_pressed = true
+    if s.dragging || s.pressed.is_some() {
+        s.dragging = false
+        s.moving = false
+        s.pressed = .None
+        s.hover = .None
+        return .Redraw
+    }
+    .Ignored
+}
+
+/// Right button up: cancels the capture if the press started on the capture screen. Closing on
+/// release rather than press keeps the button-up from reaching the window behind the overlay and
+/// opening a stray context menu.
+pub fn Selector.right_up(mut s: Selector) -> Response {
+    if !s.right_pressed { return .Ignored }
+    s.right_pressed = false
+    .Cancel
+}
+
+/// What finishing a selection does: the quick actions when they are on, else show the bar.
+priv fn selected_response(s: Selector) -> Response { if s.instant && s.selected { .Quick } else { .Redraw } }
+
+pub fn Selector.key(mut s: Selector, key: Key, mods: Mods) -> Response {
+    if s.right_pressed && key != .Escape { return .Ignored }
+    match key {
+        .Escape => return .Cancel
+        .Guides => s.toggles.guides = !s.toggles.guides
+        .Magnifier => s.toggles.loupe = !s.toggles.loupe
+        .Snap => {
+            s.toggles.snap = !s.toggles.snap
+            if !s.dragging && !s.selected { s.hover = if s.toggles.snap { target_at(s, s.cursor) } else { .None } }
+        }
+        .Repeat if !s.selected && !s.dragging => {
+            let .Some(last) = s.last else { return .Ignored }
+            if !last.fits(s.width, s.height) { return .Ignored }
+            select(mut s, last)
+            return selected_response(s)
+        }
+        .PickColor if !s.selected && !s.dragging && rect(0, 0, s.width, s.height).contains(s.cursor) => {
+            return .PickColor(s.cursor)
+        }
+        .Space if s.dragging => {
+            s.moving = true
+            return .Ignored
+        }
+        .Action(action) if s.selected => return .Done(action)
+        .Enter if s.selected => return .Done(s.focus ?? .Copy)
+        .Space if s.selected => {
+            let .Some(focus) = s.focus else { return .Ignored }
+            return .Done(focus)
+        }
+        .Tab if s.selected => s.focus = .Some(cycle_focus(s.focus, mods.shift))
+        .Left | .Right | .Up | .Down if s.selected => nudge(mut s, key, mods)
+        _ => return .Ignored
+    }
+    .Redraw
+}
+
+/// Moves the selection by an arrow key, or its bottom-right corner with Shift.
+priv fn nudge(mut s: Selector, key: Key, mods: Mods) {
+    let step: i32 = if mods.ctrl { 10 } else { 1 }
+    let (dx, dy): (i32, i32) = match key {
+        .Left => (-step, 0)
+        .Right => (step, 0)
+        .Up => (0, -step)
+        _ => (0, step)
+    }
+    let r = s.rect()
+    let moved = if mods.shift {
+        Rect {
+            right: std.num.clamp(r.right + dx, r.left + 1, s.width)
+            bottom: std.num.clamp(r.bottom + dy, r.top + 1, s.height)
+            ..r
+        }
+    } else {
+        let x = std.num.clamp(r.left + dx, 0, s.width - r.width())
+        let y = std.num.clamp(r.top + dy, 0, s.height - r.height())
+        rect(x, y, x + r.width(), y + r.height())
+    }
+    select(mut s, moved)
+}
+
+/// The platform took the pointer away mid-press: drop the drag or button press without acting on it.
+pub fn Selector.lost_capture(mut s: Selector) {
+    s.dragging = false
+    s.moving = false
+    s.pressed = .None
+    s.right_pressed = false
+}
+
+/// Space released: dragging goes back to moving the corner.
+pub fn Selector.space_up(mut s: Selector) {
+    if !s.moving { return }
+    s.moving = false
+    let (x, y) = corner_offset(s)
+    s.offset_x = x
+    s.offset_y = y
+}
+
+/// The button after Tab, or Shift+Tab when `back`.
+pub fn cycle_focus(focus: Option<Action>, back: bool) -> Action {
+    match focus {
+        .None => if back { .Edit } else { .Copy }
+        .Some(.Copy) => if back { .Edit } else { .Save }
+        .Some(.Save) => if back { .Copy } else { .Edit }
+        .Some(.Edit) => if back { .Save } else { .Copy }
+    }
+}

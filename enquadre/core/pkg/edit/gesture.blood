@@ -1,0 +1,114 @@
+/// Pointer gestures and the cursors that announce them.
+namespace edit
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Cursor {
+    Arrow
+    /// Hidden: the color picker draws its own.
+    None
+    Crosshair
+    IBeam
+    OpenHand
+    ClosedHand
+    ResizeLeftRight
+    ResizeUpDown
+    ResizeUpLeftDownRight
+    ResizeUpRightDownLeft
+}
+
+/// A crop edge being dragged. `fixed` is the middle of the opposite edge, and `offset` the
+/// pointer's distance from the grabbed one.
+@derive(Copy, Eq, Show)
+pub enum CropEdge {
+    Vertical { fixed: model.Pt, height: f32, offset: f32 }
+    Horizontal { fixed: model.Pt, width: f32, offset: f32 }
+}
+
+/// Pointer gesture in progress. Points are in oriented image space.
+@derive(Copy, Eq, Show)
+pub enum Drag {
+    None
+    /// Drawing a new shape (the last one in the document).
+    Create { start: model.Pt }
+    Move { index: u64, last: model.Pt }
+    /// Handle `handle` left its corner `from` while `fixed` stays.
+    Handle { index: u64, handle: u64, fixed: model.Pt, from: model.Pt, cursor: Cursor }
+    /// Crop: the fixed corner while resizing or drawing.
+    CropCorner { fixed: model.Pt, offset: model.Pt, cursor: Cursor }
+    CropEdge { edge: CropEdge }
+    /// Crop: moving, with the pointer's offset from the crop origin.
+    CropMove { offset: model.Pt }
+    Slider { slider: Slider }
+    /// Color picker: scrubbing across pixels before releasing to commit.
+    Sample
+}
+
+/// The cursor over box corner `corner`, counted clockwise from the top left.
+pub fn diagonal(corner: u64) -> Cursor {
+    if corner % 2 == 0 { .ResizeUpLeftDownRight } else { .ResizeUpRightDownLeft }
+}
+
+/// The crop with the edge at `p`. A locked aspect `ratio` grows equally on either side of the
+/// opposite midpoint.
+pub fn CropEdge.resize(e: CropEdge, p: model.Pt, ratio: Option<f32>) -> model.Rect {
+    match e {
+        .Vertical { fixed, height, offset } => {
+            let x = p.x - offset
+            let h: f32 = if ratio is .Some(r) { (x - fixed.x).abs() / r } else { height }
+            model.Rect.spanning(model.pt(fixed.x, fixed.y - h / 2.0), model.pt(x, fixed.y + h / 2.0))
+        }
+        .Horizontal { fixed, width, offset } => {
+            let y = p.y - offset
+            let w: f32 = if ratio is .Some(r) { (y - fixed.y).abs() * r } else { width }
+            model.Rect.spanning(model.pt(fixed.x - w / 2.0, fixed.y), model.pt(fixed.x + w / 2.0, y))
+        }
+    }
+}
+
+/// What pressing at `p` does to `crop`: resize it within `handle` pixels of its border, move it
+/// from inside, or draw a new one from outside.
+pub fn crop_drag(crop: model.Rect, p: model.Pt, handle: f32) -> Drag {
+    if !crop.contains(p, handle) {
+        return .CropCorner { fixed: p, offset: model.pt(0.0, 0.0), cursor: .Crosshair }
+    }
+    let center = crop.center()
+    match (grabbed(p.x, crop.x, crop.right(), handle), grabbed(p.y, crop.y, crop.bottom(), handle)) {
+        (.Some((x, dx)), .Some((y, dy))) => {
+            let cursor: Cursor = if (x == crop.x) == (y == crop.y) { .ResizeUpLeftDownRight } else { .ResizeUpRightDownLeft }
+            .CropCorner { fixed: model.pt(x, y), offset: model.pt(dx, dy), cursor }
+        }
+        (.Some((x, offset)), .None) => .CropEdge(.Vertical { fixed: model.pt(x, center.y), height: crop.h, offset })
+        (.None, .Some((y, offset))) => .CropEdge(.Horizontal { fixed: model.pt(center.x, y), width: crop.w, offset })
+        (.None, .None) => .CropMove(p.sub(crop.origin()))
+    }
+}
+
+/// The far side and the pointer's offset when `v` grabs one side of `lo..hi`.
+priv fn grabbed(v: f32, lo: f32, hi: f32, handle: f32) -> Option<(f32, f32)> {
+    // Keep a move target in the middle even on small crops.
+    let reach = handle.min((hi - lo) / 3.0)
+    if v <= lo + reach { return .Some((hi, v - lo)) }
+    if v >= hi - reach { return .Some((lo, v - hi)) }
+    .None
+}
+
+pub fn Drag.cursor(d: Drag) -> Option<Cursor> {
+    match d {
+        .None | .Sample => .None
+        .Move { .. } | .CropMove(_) => .Some(.ClosedHand)
+        .Handle { cursor, .. } | .CropCorner { cursor, .. } => .Some(cursor)
+        .Create(_) | .Slider(.Shade) => .Some(.Crosshair)
+        .Slider(_) | .CropEdge(.Vertical { .. }) => .Some(.ResizeLeftRight)
+        .CropEdge(.Horizontal { .. }) => .Some(.ResizeUpDown)
+    }
+}
+
+/// The crop corner `p` constrained by the aspect `ratio` around the fixed corner.
+pub fn constrain(fixed: model.Pt, p: model.Pt, ratio: Option<f32>) -> model.Pt {
+    let .Some(r) = ratio else { return p }
+    let d = p.sub(fixed)
+    let w = d.x.abs()
+    let h = d.y.abs()
+    if w / h.max(1.0) > r { w = h * r } else { h = w / r }
+    model.pt(fixed.x + w.copysign(d.x), fixed.y + h.copysign(d.y))
+}

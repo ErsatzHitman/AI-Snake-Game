@@ -1,0 +1,54 @@
+namespace edit
+
+test "hex parser handles three and six digit inputs" {
+    assert parse_hex("#ff3b30") == .Some(0xff3b30)
+    assert parse_hex("0A84FF") == .Some(0x0a84ff)
+    assert parse_hex("  #1c1c1e ") == .Some(0x1c1c1e)
+    assert parse_hex("#f0a") == .Some(0xff00aa)
+    assert parse_hex("0cf") == .Some(0x00ccff)
+    assert parse_hex("") == .None
+    assert parse_hex("#") == .None
+    assert parse_hex("#12345") == .None
+    assert parse_hex("#1234567") == .None
+    assert parse_hex("#zzzzzz") == .None
+    assert parse_hex("##12345") == .None
+    assert parse_hex("é1") == .None
+    // Live 6-digit parser must not fire on 3-digit prefixes while typing a full hex code.
+    assert parse_hex_6("#f0a") == .None
+    assert parse_hex_6("#f0a1b2") == .Some(0xf0a1b2)
+}
+
+test "the hex field takes one # and six digits" {
+    let field = ""
+    assert append_hex(mut field, "#f0")
+    assert append_hex(mut field, "x#a1")
+    assert field == "#F0A1"
+    assert !append_hex(mut field, "xyz é")
+    assert append_hex(mut field, "b2c3d4")
+    assert field == "#F0A1B2"
+    let bare = ""
+    assert append_hex(mut bare, "12#34567")
+    assert bare == "123456"
+}
+
+test "hsv round trips every palette color" {
+    for color in COLORS { assert hsv_to_rgb(rgb_to_hsv(color)) == color }
+    for color in [0x000000u32, 0xff0000, 0x00ff00, 0x0000ff, 0x808080, 0x123456] {
+        assert hsv_to_rgb(rgb_to_hsv(color)) == color
+    }
+    assert rgb_to_hsv(0) == Hsv { h: 0.0, s: 0.0, v: 0.0 }
+    // The far end of the hue bar is red again.
+    assert hsv_to_rgb(Hsv { h: 1.0, s: 1.0, v: 1.0 }) == 0xff0000
+    assert hsv_to_rgb(Hsv { h: 0.5, s: 1.0, v: 1.0 }) == 0x00ffff
+}
+
+test "colors print as six uppercase digits" {
+    assert format_hex(0x0a84ff) == "#0A84FF"
+    assert format_hex(0) == "#000000"
+    assert format_hex(0xff123456) == "#123456"
+}
+
+test "ticks and markers contrast with their color" {
+    assert is_light(0xffffff) && is_light(0xffcc00) && !is_light(0xff3b30) && !is_light(0x1c1c1e)
+    assert marker_on(0xffffff) == 0 && marker_on(0x8c8c8c) == 0xffffff && marker_on(0x8d8d8d) == 0
+}

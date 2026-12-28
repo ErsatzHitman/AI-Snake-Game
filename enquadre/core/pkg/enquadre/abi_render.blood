@@ -1,5 +1,269 @@
 /// Exports of the `render` package.
+///
+/// Pixels are straight RGBA8 with rows packed. Functions that emit an image return its size as
+/// `width << 32 | height`, or 0 without output when they refuse their input.
 namespace enquadre
 
-@export("enq_render_ready")
-pub fn render_ready() -> bool { render.ready() }
+/// Makes a renderer for a TrueType font file. 0 when the font can't be read.
+@export("enq_render_new")
+pub fn render_new(font: [u8]) -> u64 {
+    let .Some(r) = render.Renderer.new(font.to_vec()) else { return 0 }
+    std.hot.box_new<render.Renderer>(move r)
+}
+
+@export("enq_render_free")
+pub fn render_free(handle: u64) -> bool { std.hot.try_box_drop<render.Renderer>(handle) }
+
+/// Keeps the source-oriented pixels that image shapes with this layer id draw. False when the id
+/// is taken or the size is wrong.
+@export("enq_render_add_layer")
+pub fn render_add_layer(handle: u64, id: u64, width: u32, height: u32, pixels: [u8]) -> bool {
+    let .Some(r) = std.hot.try_box_take<render.Renderer>(handle) else { return false }
+    defer { std.hot.box_put<render.Renderer>(handle, move r) }
+    r.add_layer(id, width, height, pixels.to_vec())
+}
+
+@export("enq_render_has_layer")
+pub fn render_has_layer(handle: u64, id: u64) -> bool {
+    let .Some(r) = std.hot.try_box_take<render.Renderer>(handle) else { return false }
+    defer { std.hot.box_put<render.Renderer>(handle, move r) }
+    r.has_layer(id)
+}
+
+/// Forgets every layer whose id isn't in the JSON list.
+@export("enq_render_keep_layers")
+pub fn render_keep_layers(handle: u64, ids: [u8]) -> bool {
+    let .Some(kept) = render_decode<Vec<u64>>(ids) else { return false }
+    let .Some(r) = std.hot.try_box_take<render.Renderer>(handle) else { return false }
+    defer { std.hot.box_put<render.Renderer>(handle, move r) }
+    r.keep_layers(kept)
+    true
+}
+
+/// Composes a JSON [[render.Job]] over the capture and emits the image. `preview` gives the small
+/// version for a drag instead.
+@export("enq_render_compose")
+pub fn render_compose(
+    handle: u64,
+    source: [u8],
+    width: u32,
+    height: u32,
+    json: [u8],
+    preview: bool,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> u64 {
+    let .Some(job) = render_decode<render.Job>(json) else { return 0 }
+    let .Some(r) = std.hot.try_box_take<render.Renderer>(handle) else { return 0 }
+    defer { std.hot.box_put<render.Renderer>(handle, move r) }
+    let made = if preview {
+        r.preview(source, width, height, job.document, job.layout, job.framed)
+    } else {
+        r.compose(source, width, height, job.document, job.layout, job.framed)
+    }
+    let .Some(out) = made else { return 0 }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, out.pixels) }
+    }
+    render_size(out.w, out.h)
+}
+
+/// The backdrop texture shown while a frame slider moves, for an output of `width` x `height`.
+@export("enq_render_preview_backdrop")
+pub fn render_preview_backdrop(
+    width: u32,
+    height: u32,
+    json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> u64 {
+    let .Some(frame) = render_decode<model.Frame>(json) else { return 0 }
+    let .Some(out) = render.preview_backdrop(width, height, frame) else { return 0 }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, out.pixels) }
+    }
+    render_size(out.w, out.h)
+}
+
+/// Emits the frame backgrounds as JSON.
+@export("enq_render_presets")
+pub fn render_presets(
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(render.presets()))) }
+    }
+    true
+}
+
+/// Emits the size of a text block as JSON.
+@export("enq_render_text_size")
+pub fn render_text_size(
+    handle: u64,
+    utf8: [u8],
+    font_size: f32,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Ok(text) = try std.text.from_utf8_slice(utf8) else { return false }
+    let .Some(r) = std.hot.try_box_take<render.Renderer>(handle) else { return false }
+    defer { std.hot.box_put<render.Renderer>(handle, move r) }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(r.text.size(text, font_size)))) }
+    }
+    true
+}
+
+/// Emits the caret position at a byte offset as a JSON point.
+@export("enq_render_text_offset")
+pub fn render_text_offset(
+    handle: u64,
+    utf8: [u8],
+    offset: u64,
+    font_size: f32,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Ok(text) = try std.text.from_utf8_slice(utf8) else { return false }
+    let .Some(r) = std.hot.try_box_take<render.Renderer>(handle) else { return false }
+    defer { std.hot.box_put<render.Renderer>(handle, move r) }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(r.text.offset(text, offset, font_size)))) }
+    }
+    true
+}
+
+/// Emits the rectangles covering a byte range as a JSON list.
+@export("enq_render_text_range_rects")
+pub fn render_text_range_rects(
+    handle: u64,
+    utf8: [u8],
+    start: u64,
+    end: u64,
+    font_size: f32,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Ok(text) = try std.text.from_utf8_slice(utf8) else { return false }
+    let .Some(r) = std.hot.try_box_take<render.Renderer>(handle) else { return false }
+    defer { std.hot.box_put<render.Renderer>(handle, move r) }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(r.text.range_rects(text, start, end, font_size)))) }
+    }
+    true
+}
+
+/// The byte offset closest to a point, or -1 for a bad handle or text.
+@export("enq_render_text_index_at")
+pub fn render_text_index_at(handle: u64, utf8: [u8], x: f32, y: f32, font_size: f32) -> i64 {
+    let .Ok(text) = try std.text.from_utf8_slice(utf8) else { return -1 }
+    let .Some(r) = std.hot.try_box_take<render.Renderer>(handle) else { return -1 }
+    defer { std.hot.box_put<render.Renderer>(handle, move r) }
+    r.text.index_at(text, model.pt(x, y), font_size).to_i64()
+}
+
+/// Emits the lines of `text` that the host should shape with the system's fonts, as JSON.
+@export("enq_render_missing_lines")
+pub fn render_missing_lines(
+    handle: u64,
+    utf8: [u8],
+    font_size: f32,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Ok(text) = try std.text.from_utf8_slice(utf8) else { return false }
+    let .Some(r) = std.hot.try_box_take<render.Renderer>(handle) else { return false }
+    defer { std.hot.box_put<render.Renderer>(handle, move r) }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(r.text.missing(text, font_size)))) }
+    }
+    true
+}
+
+/// The same for every text of a JSON [[render.Job]] composed or previewed.
+@export("enq_render_missing_text")
+pub fn render_missing_text(
+    handle: u64,
+    json: [u8],
+    preview: bool,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(job) = render_decode<render.Job>(json) else { return false }
+    let .Some(r) = std.hot.try_box_take<render.Renderer>(handle) else { return false }
+    defer { std.hot.box_put<render.Renderer>(handle, move r) }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(r.missing_text(job, preview)))) }
+    }
+    true
+}
+
+/// Gives the renderer a line the host shaped: a JSON header, then its glyphs' bitmaps in order.
+@export("enq_render_provide_line")
+pub fn render_provide_line(handle: u64, utf8: [u8], pixels: [u8]) -> bool {
+    let .Ok(header) = try std.text.from_utf8_slice(utf8) else { return false }
+    let .Some(line) = render.HostLine.read(header, pixels) else { return false }
+    let .Some(r) = std.hot.try_box_take<render.Renderer>(handle) else { return false }
+    defer { std.hot.box_put<render.Renderer>(handle, move r) }
+    r.text.provide(move line)
+}
+
+/// Emits a pasted picture turned back to source orientation, as [[render_add_layer]] wants it.
+@export("enq_render_unoriented")
+pub fn render_unoriented(
+    width: u32,
+    height: u32,
+    pixels: [u8],
+    turns: u8,
+    flip: bool,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> u64 {
+    if !render.is_image(width, height, pixels) { return 0 }
+    let out = render.unoriented(width, height, pixels, turns, flip)
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, out.pixels) }
+    }
+    render_size(out.w, out.h)
+}
+
+/// Emits an image file. `format` is 0 for PNG, 1 for JPEG at `quality` and 2 for WebP.
+@export("enq_render_encode")
+pub fn render_encode(
+    width: u32,
+    height: u32,
+    pixels: [u8],
+    format: u32,
+    quality: u32,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    if format > 2 { return false }
+    let .Some(file) = render.encode_pixels(width, height, pixels, render.Format.all()[format.to_u64()], quality) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, file) }
+    }
+    true
+}
+
+/// Reads a PNG, JPEG, WebP, BMP or GIF file and emits its pixels.
+@export("enq_render_decode")
+pub fn render_read(
+    file: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> u64 {
+    let .Ok(out) = try render.decode(file) else { return 0 }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, out.pixels) }
+    }
+    render_size(out.w, out.h)
+}
+
+priv fn render_size(w: u32, h: u32) -> u64 { (w.to_u64() << 32) | h.to_u64() }
+
+priv fn render_decode<T: std.Json>(json: [u8]) -> Option<T> {
+    let .Ok(text) = try std.text.from_utf8_slice(json) else { return .None }
+    (try std.json.decode<T>(text)).ok()
+}

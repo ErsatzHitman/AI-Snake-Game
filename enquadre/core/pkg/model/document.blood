@@ -1,0 +1,155 @@
+/// The document: shapes, orientation, crop and frame, and where its output image sits.
+namespace model
+
+/// Frame background: none (transparent), one of the renderer's presets, or a custom fill.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Background {
+    None
+    Preset { index: u64 }
+    Solid { color: Rgb }
+    /// Two `0xRRGGBB` stops and a clockwise angle in degrees from the top.
+    Gradient { from: u32, to: u32, angle: u16 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Frame {
+    pub enabled: bool
+    pub background: Background
+    /// Output pixels around the image.
+    pub padding: f32
+    /// Corner radius of the image, in output pixels.
+    pub radius: f32
+    pub shadow: bool
+}
+
+/// edit.here's defaults: Dusk, with padding and radius sized to the image.
+pub fn Frame.for_size(width: u32, height: u32) -> Frame {
+    let longest = std.num.max(width, height).to_f32()
+    Frame {
+        enabled: false
+        background: .Preset(0)
+        padding: (longest * 0.06).clamp(24.0, 400.0).round()
+        radius: (longest * 0.015).clamp(8.0, 120.0).round()
+        shadow: true
+    }
+}
+
+/// Maps between source and oriented space: flip horizontally, then turn clockwise.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Orient {
+    /// Clockwise quarter turns. Four turns are none.
+    pub turns: u8
+    pub flip: bool
+    /// Source size.
+    pub width: f32
+    pub height: f32
+}
+
+/// The size of the oriented image.
+pub fn Orient.size(o: Orient) -> Size {
+    if o.turns % 2 == 1 { Size { w: o.height, h: o.width } } else { Size { w: o.width, h: o.height } }
+}
+
+/// Source to oriented.
+pub fn Orient.fwd(o: Orient, p: Pt) -> Pt {
+    let q: Pt = if o.flip { pt(o.width - p.x, p.y) } else { p }
+    let w = o.width
+    let h = o.height
+    for _ in 0..o.turns % 4 {
+        q = pt(h - q.y, q.x)
+        std.mem.swap(mut w, mut h)
+    }
+    q
+}
+
+/// Oriented to source.
+pub fn Orient.inv(o: Orient, p: Pt) -> Pt {
+    let q = p
+    let size = o.size()
+    let w = size.w
+    let h = size.h
+    for _ in 0..o.turns % 4 {
+        // Undo one clockwise turn: (x, y) in (w, h) came from (y, w - x).
+        q = pt(q.y, w - q.x)
+        std.mem.swap(mut w, mut h)
+    }
+    if o.flip { pt(o.width - q.x, q.y) } else { q }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Document {
+    /// Paint order: later shapes draw on top.
+    pub shapes: Vec<Shape>
+    /// Clockwise quarter turns, 0..4.
+    pub turns: u8
+    pub flip: bool
+    /// Crop in oriented space, whole pixels. `None` keeps the whole image.
+    pub crop: Option<Rect>
+    /// Source pixels visible before an image layer extended the canvas beyond a manual crop.
+    pub source_clip: Option<Rect>
+    pub frame: Frame
+}
+
+/// The unedited document of a `width` x `height` capture.
+pub fn Document.new(width: u32, height: u32) -> Document {
+    Document {
+        shapes: []
+        turns: 0
+        flip: false
+        crop: .None
+        source_clip: .None
+        frame: Frame.for_size(width, height)
+    }
+}
+
+/// How the document turns a `width` x `height` source.
+pub fn Document.orient(d: Document, width: u32, height: u32) -> Orient {
+    Orient { turns: d.turns, flip: d.flip, width: width.to_f32(), height: height.to_f32() }
+}
+
+/// Rotates 90 degrees clockwise, carrying the crop along. `oriented` is the size before the turn.
+pub fn Document.rotate(mut d: Document, oriented: Size) {
+    d.crop = turned(d.crop, oriented.h)
+    d.source_clip = turned(d.source_clip, oriented.h)
+    d.turns = (d.turns % 4 + 1) % 4
+}
+
+priv fn turned(crop: Option<Rect>, h: f32) -> Option<Rect> {
+    let .Some(c) = crop else { return .None }
+    .Some(Rect.spanning(pt(h - c.y, c.x), pt(h - c.bottom(), c.right())))
+}
+
+/// Flips the oriented image horizontally, carrying the crop along.
+pub fn Document.flip(mut d: Document, oriented: Size) {
+    // A visual horizontal flip after `turns` clockwise turns is a source flip combined with the
+    // same turns only when the turn count is even; odd turns flip the source vertically, which is
+    // a horizontal flip plus a half turn.
+    d.flip = !d.flip
+    if d.turns % 2 == 1 { d.turns = (d.turns % 4 + 2) % 4 }
+    d.crop = flipped(d.crop, oriented.w)
+    d.source_clip = flipped(d.source_clip, oriented.w)
+}
+
+priv fn flipped(crop: Option<Rect>, w: f32) -> Option<Rect> {
+    let .Some(c) = crop else { return .None }
+    .Some(Rect { x: w - c.right(), ..c })
+}
+
+/// Where the output image sits: the visible oriented rect and the frame padding around it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Layout {
+    /// Visible part of the oriented image.
+    pub visible: Rect
+    pub source_clip: Option<Rect>
+    pub padding: f32
+}
+
+/// Oriented to output.
+pub fn Layout.to_output(l: Layout, p: Pt) -> Pt {
+    pt(p.x - l.visible.x + l.padding, p.y - l.visible.y + l.padding)
+}
+
+/// Output to oriented.
+pub fn Layout.from_output(l: Layout, p: Pt) -> Pt {
+    pt(p.x + l.visible.x - l.padding, p.y + l.visible.y - l.padding)
+}

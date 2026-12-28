@@ -1,0 +1,382 @@
+/// scRGB FP16 HDR-to-SDR tone mapping for Windows desktop captures.
+///
+/// When Windows HDR is enabled, DWM composes the desktop in linear scRGB
+/// (`DXGI_FORMAT_R16G16B16A16_FLOAT`, Rec.709 primaries, `1.0 = 80 nits`), scaling SDR windows by
+/// the display's `DISPLAYCONFIG_SDR_WHITE_LEVEL` slider while HDR content rises above it. GDI
+/// `BitBlt` clamps that buffer at `1.0` without dividing out the SDR white level, blowing out both
+/// SDR UI and HDR highlights. This module normalizes by the monitor's SDR white level, preserves
+/// pure SDR frames 1:1, and compresses true HDR highlights with ITU-R BT.2390 EETF in PQ space.
+namespace media
+
+/// Reference luminance of scRGB `1.0` in nits (cd/m^2).
+priv const SCRGB_WHITE_NITS: f32 = 80.0
+priv const PQ_MAX_NITS: f32 = 10_000.0
+
+// SMPTE ST 2084 (PQ) transfer constants.
+priv const PQ_M1: f32 = 2610.0 / 16384.0
+priv const PQ_M2: f32 = 2523.0 / 4096.0 * 128.0
+priv const PQ_C1: f32 = 3424.0 / 4096.0
+priv const PQ_C2: f32 = 2413.0 / 4096.0 * 32.0
+priv const PQ_C3: f32 = 2392.0 / 4096.0 * 32.0
+
+priv const SRGB_LUT_LEN: u64 = 4096
+priv const EETF_LUT_LEN: u64 = 1024
+priv const HIST_BINS: u64 = 128
+
+/// How DXGI reports the output's scanout orientation relative to upright desktop coordinates.
+@derive(Copy, Eq, Show)
+pub enum Rotation {
+    Identity
+    Rotate90
+    Rotate180
+    Rotate270
+}
+
+/// The byte order of the image written to. A Windows DIB is BGRA; the rest of the core is RGBA.
+@derive(Copy, Eq, Show)
+pub enum Channels {
+    Rgba
+    Bgra
+}
+
+/// Virtual-desktop and monitor placement for writing one tone-mapped HDR output into the image of
+/// the whole desktop.
+@derive(Copy, Eq, Show)
+pub struct TargetRegion {
+    pub desktop_left: i32
+    pub desktop_top: i32
+    pub desktop_width: u32
+    pub desktop_height: u32
+    pub monitor_left: i32
+    pub monitor_top: i32
+    pub monitor_width: u32
+    pub monitor_height: u32
+}
+
+/// Resolves the rotation to apply to an acquired DXGI texture of `(tex_w, tex_h)` targeting an
+/// upright monitor rectangle of `(desk_w, desk_h)`. Some Windows 10 drivers deliver already-upright
+/// textures on 90/270-degree outputs while others deliver unrotated scanout dimensions.
+pub fn effective_rotation(tex_w: u32, tex_h: u32, desk_w: u32, desk_h: u32, reported: Rotation) -> Option<Rotation> {
+    if tex_w == 0 || tex_h == 0 || desk_w == 0 || desk_h == 0 { return .None }
+    let upright = tex_w == desk_w && tex_h == desk_h
+    match reported {
+        .Identity | .Rotate180 => if upright { .Some(reported) } else { .None },
+        .Rotate90 | .Rotate270 => {
+            if tex_w == desk_h && tex_h == desk_w {
+                .Some(reported)
+            } else if upright {
+                .Some(.Identity)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Decodes one half-precision channel to a finite value: above PQ's range is its end, NaN and
+/// negative infinity are black.
+@inline
+priv fn channel_of(half: u16) -> f32 {
+    let v = std.f16.from_bits(half).to_f32()
+    let top = PQ_MAX_NITS / SCRGB_WHITE_NITS
+    if v >= -100.0 && v <= top {
+        v
+    } else if v > top {
+        top
+    } else if v.is_finite() {
+        -100.0
+    } else {
+        0.0
+    }
+}
+
+@inline
+priv fn read_scrgb_pixel(row: [u8], x: u64) -> (f32, f32, f32) {
+    let halves = std.bytes.load_u64_le(row, x * 8);
+    (channel_of(halves.to_u16()), channel_of((halves >> 16).to_u16()), channel_of((halves >> 32).to_u16()))
+}
+
+/// Linear luminance in nits -> SMPTE ST 2084 PQ signal in `[0, 1]`.
+priv fn pq_inv(nits: f32) -> f32 {
+    let y = std.f32.min(std.f32.max(nits, 0.0) / PQ_MAX_NITS, 1.0)
+    if y <= 0.0 { return 0.0 }
+    let ym = std.f32.pow(y, PQ_M1)
+    std.f32.pow((PQ_C1 + PQ_C2 * ym) / (1.0 + PQ_C3 * ym), PQ_M2)
+}
+
+/// SMPTE ST 2084 PQ signal in `[0, 1]` -> linear luminance in nits.
+priv fn pq_eotf(signal: f32) -> f32 {
+    let e = std.f32.clamp(signal, 0.0, 1.0)
+    if e <= 0.0 { return 0.0 }
+    let ep = std.f32.pow(e, 1.0 / PQ_M2)
+    let num = std.f32.max(ep - PQ_C1, 0.0)
+    let den = std.f32.max(PQ_C2 - PQ_C3 * ep, 1e-6)
+    PQ_MAX_NITS * std.f32.pow(num / den, 1.0 / PQ_M1)
+}
+
+/// ITU-R BT.2390 EETF in the PQ domain without black lift: leaves values below the knee untouched
+/// and rolls off `[knee, source_peak]` smoothly to `sdr_nits`. Returns output luminance in nits.
+priv fn bt2390_eetf_nits(nits: f32, sdr_nits: f32, source_peak: f32) -> f32 {
+    let clipped = std.f32.min(nits, sdr_nits)
+    if source_peak <= sdr_nits * 1.005 { return clipped }
+    let src_max = pq_inv(source_peak)
+    if src_max <= 0.0 { return clipped }
+    let max_lum = std.f32.min(pq_inv(sdr_nits) / src_max, 1.0)
+    let ks = 1.5 * max_lum - 0.5
+    if ks >= 1.0 { return clipped }
+    let e1 = std.f32.clamp(pq_inv(nits) / src_max, 0.0, 1.0)
+    if e1 <= ks { return clipped }
+    let t = (e1 - ks) / (1.0 - ks)
+    let t2 = t * t
+    let t3 = t2 * t
+    let e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks + (t3 - 2.0 * t2 + t) * (1.0 - ks) + (-2.0 * t3 + 3.0 * t2) * max_lum
+    pq_eotf(e2 * src_max)
+}
+
+/// Exact sRGB transfer function for linear light in `[0, 1]`.
+priv fn srgb_encode_exact(light: f32) -> f32 {
+    let l = std.f32.clamp(light, 0.0, 1.0)
+    if l <= 0.003_130_8 { 12.92 * l } else { 1.055 * std.f32.pow(l, 1.0 / 2.4) - 0.055 }
+}
+
+/// 4 KiB sqrt-indexed linear-to-sRGB table: preserves all 256 8-bit sRGB levels bit-exactly after
+/// FP16 scRGB round-trips without a power per pixel.
+priv fn make_srgb_lut() -> [u8; 4096] {
+    let table: [u8; 4096] = [0; 4096]
+    for i in 0..SRGB_LUT_LEN {
+        let root = i.to_f32() / 4095.0
+        table[i] = (srgb_encode_exact(root * root) * 255.0 + 0.5).to_u8()
+    }
+    table
+}
+priv const SRGB_LUT: [u8; 4096] = make_srgb_lut()
+
+@inline
+priv fn srgb_encode_u8(linear: f32) -> u8 {
+    if linear <= 0.0 { return 0 }
+    if linear >= 1.0 { return 255 }
+    SRGB_LUT[std.num.min((std.f32.sqrt(linear) * 4095.0 + 0.5).to_u64(), SRGB_LUT_LEN - 1)]
+}
+
+/// Estimates the frame's HDR peak luminance in nits (99.95th percentile of sampled pixels).
+/// Returns `sdr_nits` when the frame has no meaningful HDR highlights so pure SDR desktops keep
+/// exact 1:1 output.
+priv fn estimate_peak_nits(src: [u8], pitch: u64, tex_w: u64, tex_h: u64, sdr_scale: f32) -> f32 {
+    let sdr_nits = std.f32.clamp(sdr_scale * SCRGB_WHITE_NITS, 40.0, PQ_MAX_NITS)
+    let threshold = sdr_scale * 1.01
+    let pq_sdr = pq_inv(sdr_nits)
+    let pq_span = std.f32.max(1.0 - pq_sdr, 1e-6)
+
+    let step_x: u64 = if tex_w >= 64 { 4 } else { 1 }
+    let step_y: u64 = if tex_h >= 64 { 4 } else { 1 }
+    let hist: [u64; 128] = [0; 128]
+    let total_samples: u64 = 0
+    let above_count: u64 = 0
+
+    let y: u64 = 0
+    while y < tex_h {
+        let row = src[y * pitch..y * pitch + tex_w * 8]
+        let x: u64 = 0
+        while x < tex_w {
+            let (r, g, b) = read_scrgb_pixel(row, x)
+            let peak_c = std.f32.max(std.f32.max(r, g), b)
+            total_samples += 1
+            if peak_c > threshold {
+                let nits = std.f32.min(peak_c * SCRGB_WHITE_NITS, PQ_MAX_NITS)
+                let frac = std.f32.clamp((pq_inv(nits) - pq_sdr) / pq_span, 0.0, 1.0)
+                hist[std.num.min((frac * 127.0).to_u64(), HIST_BINS - 1)] += 1
+                above_count += 1
+            }
+            x += step_x
+        }
+        y += step_y
+    }
+
+    if above_count < std.num.clamp(total_samples / 2000, 1, 16) { return sdr_nits }
+
+    // 99.95th percentile from the top ignores isolated single-pixel specular spikes.
+    let drop_top = std.num.min(total_samples / 2000, above_count - 1)
+    let seen_top: u64 = 0
+    let bin: u64 = HIST_BINS
+    while bin > 0 {
+        seen_top += hist[bin - 1]
+        if seen_top > drop_top {
+            return std.f32.clamp(pq_eotf(pq_sdr + (bin.to_f32() / 128.0) * pq_span), sdr_nits, PQ_MAX_NITS)
+        }
+        bin -= 1
+    }
+    sdr_nits
+}
+
+/// Precomputed per-frame tone-mapping curve mapping scRGB peak channel -> normalized multiplier.
+priv struct ToneCurve {
+    inv_sdr_scale: f32
+    knee_scrgb: f32
+    peak_scrgb: f32
+    /// `mapped_norm / peak_c` indexed by `sqrt((peak_c - knee) / (peak - knee))`, or empty when the
+    /// frame has nothing to compress.
+    scale_lut: Vec<f32>
+}
+
+priv fn tone_curve(sdr: f32, peak_nits: f32) -> ToneCurve {
+    let sdr_scale = std.f32.max(sdr, 0.1)
+    let inv_sdr_scale = 1.0 / sdr_scale
+    let sdr_nits = sdr_scale * SCRGB_WHITE_NITS
+    if peak_nits <= sdr_nits * 1.005 {
+        return ToneCurve { inv_sdr_scale, knee_scrgb: sdr_scale, peak_scrgb: sdr_scale, scale_lut: [] }
+    }
+    let src_max = pq_inv(peak_nits)
+    let max_lum = std.f32.min(pq_inv(sdr_nits) / src_max, 1.0)
+    let ks = std.f32.clamp(1.5 * max_lum - 0.5, 0.0, 1.0)
+    let knee_nits = std.f32.min(pq_eotf(ks * src_max), sdr_nits)
+    let knee_scrgb = knee_nits / SCRGB_WHITE_NITS
+    let peak_scrgb = std.f32.max(peak_nits / SCRGB_WHITE_NITS, knee_scrgb + 1e-4)
+    let span = peak_scrgb - knee_scrgb
+
+    let lut: Vec<f32> = Vec.with_capacity(EETF_LUT_LEN)
+    for i in 0..EETF_LUT_LEN {
+        let root = i.to_f32() / 1023.0
+        let scrgb = knee_scrgb + root * root * span
+        let mapped_norm = bt2390_eetf_nits(scrgb * SCRGB_WHITE_NITS, sdr_nits, peak_nits) / sdr_nits
+        lut.push(if scrgb > 0.0 { mapped_norm / scrgb } else { inv_sdr_scale })
+    }
+    ToneCurve { inv_sdr_scale, knee_scrgb, peak_scrgb, scale_lut: lut }
+}
+
+/// Maps one scRGB pixel to 8-bit sRGB.
+@inline
+priv fn map_pixel(curve: ToneCurve, lut: [f32], r_in: f32, g_in: f32, b_in: f32) -> (u8, u8, u8) {
+    let peak_c = std.f32.max(std.f32.max(r_in, g_in), b_in)
+    if peak_c <= 0.0 { return (0, 0, 0) }
+
+    let mult = if lut.len() < 2 || peak_c <= curve.knee_scrgb {
+        curve.inv_sdr_scale
+    } else if peak_c >= curve.peak_scrgb {
+        1.0 / peak_c
+    } else {
+        let along = std.f32.clamp((peak_c - curve.knee_scrgb) / (curve.peak_scrgb - curve.knee_scrgb), 0.0, 1.0)
+        let u = std.f32.sqrt(along) * 1023.0
+        let i = std.num.min(u.to_u64(), lut.len() - 2)
+        lut[i] + (lut[i + 1] - lut[i]) * (u - i.to_f32())
+    }
+
+    let r = r_in * mult
+    let g = g_in * mult
+    let b = b_in * mult
+
+    // Wide-gamut scRGB colors (P3 / Rec.2020) can carry negative Rec.709 components; pull them
+    // into gamut toward their luminance rather than hard-clipping, which shifts hue.
+    let min_c = std.f32.min(std.f32.min(r, g), b)
+    if min_c < 0.0 {
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        if lum <= 0.0 { return (0, 0, 0) }
+        let t = lum / (lum - min_c)
+        r = lum + (r - lum) * t
+        g = lum + (g - lum) * t
+        b = lum + (b - lum) * t
+    };
+    (srgb_encode_u8(r), srgb_encode_u8(g), srgb_encode_u8(b))
+}
+
+/// The first and last-but-one position of a monitor's span that the desktop's span covers, and
+/// where the first lands on the desktop.
+priv fn overlap(desktop: i32, desktop_len: u32, monitor: i32, monitor_len: u32) -> (u64, u64, u64) {
+    let offset = monitor.to_i64() - desktop.to_i64()
+    let from = std.num.max(-offset, 0)
+    let to = std.num.clamp(desktop_len.to_i64() - offset, 0, monitor_len.to_i64())
+    if from >= to { return (0, 0, 0) }
+    (from.to_u64(), to.to_u64(), (offset + from).to_u64())
+}
+
+/// Tone-maps a mapped `DXGI_FORMAT_R16G16B16A16_FLOAT` texture into the monitor's rectangle inside
+/// the top-down image of the virtual desktop. Returns `false`, writing nothing, if buffer sizes or
+/// dimensions do not match or `sdr_scale` is NaN.
+pub fn tonemap_scrgb(
+    src: [u8],
+    src_row_pitch: u64,
+    tex_w: u32,
+    tex_h: u32,
+    reported_rotation: Rotation,
+    sdr_scale: f32,
+    place: TargetRegion,
+    channels: Channels,
+    mut dst: [u8],
+) -> bool {
+    if sdr_scale.is_nan() { return false }
+    let .Some(rotation) = effective_rotation(tex_w, tex_h, place.monitor_width, place.monitor_height, reported_rotation) else {
+        return false
+    }
+    let tw = tex_w.to_u64()
+    let th = tex_h.to_u64()
+    let row_bytes = tw * 8
+    let needed_src = (th - 1).saturating_mul(src_row_pitch).saturating_add(row_bytes)
+    if src_row_pitch < row_bytes || src.len() < needed_src { return false }
+    let stride = place.desktop_width.to_u64() * 4
+    if dst.len() < stride.saturating_mul(place.desktop_height.to_u64()) { return false }
+
+    let (x0, x1, dst_x) = overlap(place.desktop_left, place.desktop_width, place.monitor_left, place.monitor_width)
+    let (y0, y1, dst_y) = overlap(place.desktop_top, place.desktop_height, place.monitor_top, place.monitor_height)
+    if x0 >= x1 || y0 >= y1 { return true }
+
+    let curve = tone_curve(sdr_scale, estimate_peak_nits(src, src_row_pitch, tw, th, sdr_scale))
+    let red: u64 = if channels == .Bgra { 2 } else { 0 }
+
+    let from = Texture { bytes: src, pitch: src_row_pitch, width: tw, height: th }
+    for my in y0..y1 {
+        let start = (dst_y + my - y0) * stride + dst_x * 4
+        let end = start + (x1 - x0) * 4
+        if rotation == .Identity {
+            upright_row(from, curve, my, x0, red, mut dst[start..end])
+        } else {
+            turned_row(from, curve, rotation, my, x0, red, mut dst[start..end])
+        }
+    }
+    true
+}
+
+/// The mapped texture, its sizes in pixels and its row stride in bytes.
+@derive(Copy)
+priv struct Texture {
+    bytes: [u8]
+    pitch: u64
+    width: u64
+    height: u64
+}
+
+@inline
+priv fn texture_row(t: Texture, y: u64) -> [u8] from { t } { t.bytes[y * t.pitch..y * t.pitch + t.width * 8] }
+
+/// Fills `out` with monitor row `my` from column `x0` on.
+priv fn upright_row(t: Texture, curve: ToneCurve, my: u64, x0: u64, red: u64, mut out: [u8]) {
+    let row = texture_row(t, my)
+    let lut = curve.scale_lut.view_of()
+    for i in 0..out.len() / 4 {
+        let (r, g, b) = read_scrgb_pixel(row, x0 + i)
+        write_pixel(mut out, i * 4, red, map_pixel(curve, lut, r, g, b))
+    }
+}
+
+/// [[upright_row]] of a texture that arrives rotated.
+priv fn turned_row(t: Texture, curve: ToneCurve, rotation: Rotation, my: u64, x0: u64, red: u64, mut out: [u8]) {
+    let lut = curve.scale_lut.view_of()
+    for i in 0..out.len() / 4 {
+        let mx = x0 + i
+        let (sx, sy) = match rotation {
+            .Identity => (mx, my),
+            .Rotate90 => (my, t.height - 1 - mx),
+            .Rotate180 => (t.width - 1 - mx, t.height - 1 - my),
+            .Rotate270 => (t.width - 1 - my, mx),
+        }
+        let (r, g, b) = read_scrgb_pixel(texture_row(t, sy), sx)
+        write_pixel(mut out, i * 4, red, map_pixel(curve, lut, r, g, b))
+    }
+}
+
+/// Writes an opaque pixel whose red byte is at `red` (0 or 2) and blue byte at the other end.
+@inline
+priv fn write_pixel(mut out: [u8], at: u64, red: u64, rgb: (u8, u8, u8)) {
+    out[at + red] = rgb.0
+    out[at + 1] = rgb.1
+    out[at + 2 - red] = rgb.2
+    out[at + 3] = 255
+}

@@ -1,0 +1,99 @@
+/// Where updates come from. The host passes all of it in: with an empty [[Config]] there is no
+/// server to ask and no release page to open, so update checks are off.
+namespace update
+
+/// Maximum accepted size for a single release package (64 MiB).
+pub const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024
+/// Upper bound on the release manifest to guard against unexpected payloads.
+pub const MAX_RESPONSE_BYTES: u64 = 512 * 1024
+
+@derive(Eq, Show, std.Json)
+pub struct Config {
+    /// `https://` address of the release manifest.
+    pub manifest_url: str
+    /// `https://` address of the project's releases page. Release links and downloads outside it
+    /// are refused.
+    pub releases_url: str
+    /// Minisign public key: its base64 line or the whole key file. Without one updates are only
+    /// announced, never installed.
+    pub public_key: str
+    /// macOS bundle identifier an update's app must carry.
+    pub bundle_id: str
+}
+
+/// An `https` URL as host and path.
+@derive(Eq, Show, std.Json)
+pub struct Address {
+    pub host: str
+    pub path: str
+}
+
+/// Splits an `https` URL on the default port, or `.None` for anything else.
+pub fn https_address(url: str) -> Option<Address> {
+    let rest = std.text.strip_prefix(url, "https://") catch { std.NotFound { .. } => return .None }
+    if has_blank_or_control(url) || std.text.contains(url, "\\") || std.text.contains(url, "#") { return .None }
+    let slash = std.text.find(rest, "/") ?? rest.len
+    let host = rest[..slash].clone()
+    if host.len == 0 || std.text.contains(host, "@") || std.text.contains(host, ":") || std.text.contains(host, "?") { return .None }
+    .Some(Address { host, path: if slash < rest.len { rest[slash..].clone() } else { "/" } })
+}
+
+/// The manifest's address, unless updates are off.
+pub fn Config.manifest(c: Config) -> Option<str> {
+    let url = trimmed(c.manifest_url).to_owned()
+    if https_address(url) is .None || c.releases() is .None { return .None }
+    .Some(url)
+}
+
+/// The releases page without a trailing slash.
+pub fn Config.releases(c: Config) -> Option<str> {
+    let url = trimmed(c.releases_url).to_owned()
+    let end = url.len
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    let page = url[..end].clone()
+    if https_address(page) is .None || std.text.contains(page, "?") { return .None }
+    .Some(page)
+}
+
+/// Whether there is a server to check for updates.
+pub fn Config.is_enabled(c: Config) -> bool { c.manifest() is .Some(_) }
+
+/// The signing key's base64 line: the first one that is no comment.
+pub fn Config.key(c: Config) -> Option<str> {
+    let at: u64 = 0
+    loop {
+        let .Some(line) = next_line(c.public_key, mut at) else { return .None }
+        let text = trimmed(line).to_owned()
+        if text.len > 0 && text.byte(0) != '#' && !std.text.starts_with(text, "untrusted comment:") { return .Some(text) }
+    }
+}
+
+/// Whether `path` hides a `.`, `/` or `\` in a percent escape.
+priv fn has_escaped_separator(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    std.text.contains(lower, "%2e") || std.text.contains(lower, "%2f") || std.text.contains(lower, "%5c")
+}
+
+/// Restricts URLs opened from release metadata to the project's own releases page, rejecting
+/// traversal segments or encoded path separators that browsers normalize away. Anything else
+/// becomes the releases page itself, which is empty when updates are off.
+pub fn Config.safe_release_url(c: Config, url: str) -> str {
+    let .Some(page) = c.releases() else { return "" }
+    let rest = std.text.strip_prefix(url, "$page/") catch { std.NotFound { .. } => return page }
+    if rest.len == 0 || has_blank_or_control(url) || std.text.contains(url, "\\") { return page }
+    let end = std.num.min(std.text.find(rest, "?") ?? rest.len, std.text.find(rest, "#") ?? rest.len)
+    let path = rest[..end].clone()
+    if has_escaped_separator(path) { return page }
+    for part in std.text.split(path, "/") { if part == "." || part == ".." { return page } }
+    url.clone()
+}
+
+/// Whether `url` lies in the project's own release downloads.
+pub fn Config.is_download_url(c: Config, url: str) -> bool {
+    let .Some(page) = c.releases() else { return false }
+    let rest = std.text.strip_prefix(url, "$page/download/") catch { std.NotFound { .. } => return false }
+    if rest.len == 0 || has_blank_or_control(url) || has_escaped_separator(rest) { return false }
+    for mark in ["\\", "?", "#"] { if std.text.contains(url, mark) { return false } }
+    for part in std.text.split(rest, "/") { if part.len == 0 || part == "." || part == ".." { return false } }
+    true
+}

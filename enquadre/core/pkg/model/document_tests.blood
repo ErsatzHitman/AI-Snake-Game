@@ -1,0 +1,114 @@
+namespace model
+
+priv fn orients() -> Vec<Orient> {
+    let all: Vec<Orient> = []
+    for turns in 0u8..4 {
+        for flip in [false, true] { all.push(Orient { turns, flip, width: 40.0, height: 30.0 }) }
+    }
+    all
+}
+
+test "orientation round-trips" {
+    let p = pt(7.0, 11.0)
+    for o in orients() {
+        assert o.inv(o.fwd(p)) == p
+        assert o.fwd(o.inv(p)) == p
+    }
+}
+
+test "orientation keeps the image inside its size" {
+    for o in orients() {
+        let size = o.size()
+        assert Rect.spanning(o.fwd(pt(0.0, 0.0)), o.fwd(pt(40.0, 30.0))) == Rect.whole(size)
+    }
+}
+
+test "quarter turn maps top left to top right" {
+    let o = Orient { turns: 1, flip: false, width: 40.0, height: 30.0 }
+    assert o.size() == Size { w: 30.0, h: 40.0 }
+    assert o.fwd(pt(0.0, 0.0)) == pt(30.0, 0.0)
+}
+
+test "turn counts past a full turn wrap" {
+    let over = Orient { turns: 255, flip: true, width: 40.0, height: 30.0 }
+    let three = Orient { turns: 3, ..over }
+    assert over.size() == three.size() && over.fwd(pt(1.0, 2.0)) == three.fwd(pt(1.0, 2.0))
+    let d = Document.new(40, 30)
+    d.turns = 255
+    d.rotate(over.size())
+    assert d.turns == 0
+    d.turns = 255
+    d.flip(over.size())
+    assert d.turns == 1
+}
+
+test "rotate and flip move what the image shows" {
+    // The point the document shows at `p` moves the way the picture does, crop included.
+    let p = pt(4.0, 9.0)
+    for o in orients() {
+        let d = Document.new(40, 30)
+        d.turns = o.turns
+        d.flip = o.flip
+        let crop = Rect { x: 2.0, y: 3.0, w: 10.0, h: 5.0 }
+        d.crop = .Some(crop)
+        d.source_clip = .Some(crop)
+        let size = o.size()
+
+        let turned = d.clone()
+        turned.rotate(size)
+        let shown = turned.orient(40, 30).fwd(o.inv(p))
+        assert shown == pt(size.h - p.y, p.x)
+        assert turned.crop == .Some(Rect { x: size.h - 8.0, y: 2.0, w: 5.0, h: 10.0 })
+        assert turned.source_clip == turned.crop
+
+        let mirrored = d.clone()
+        mirrored.flip(size)
+        let shown = mirrored.orient(40, 30).fwd(o.inv(p))
+        assert shown == pt(size.w - p.x, p.y)
+        assert mirrored.crop == .Some(Rect { x: size.w - 12.0, ..crop })
+        mirrored.flip(size)
+        assert mirrored == d
+
+        for _ in 0u8..3 { turned.rotate(turned.orient(40, 30).size()) }
+        assert turned == d
+    }
+}
+
+test "frames are sized to the image" {
+    let small = Frame.for_size(100, 60)
+    assert small.padding == 24.0 && small.radius == 8.0
+    let hd = Frame.for_size(1080, 1920)
+    assert hd.padding == 115.0 && hd.radius == 29.0
+    let huge = Frame.for_size(std.u32.MAX, 1)
+    assert huge.padding == 400.0 && huge.radius == 120.0
+    assert !huge.enabled && huge.shadow && huge.background == .Preset(0)
+}
+
+test "layout round-trips between oriented and output" {
+    let l = Layout { visible: Rect { x: 10.0, y: 5.0, w: 40.0, h: 30.0 }, source_clip: .None, padding: 20.0 }
+    assert l.to_output(pt(10.0, 5.0)) == pt(20.0, 20.0)
+    assert l.from_output(l.to_output(pt(3.0, 4.0))) == pt(3.0, 4.0)
+}
+
+test "documents round-trip through JSON" {
+    let d = Document.new(40, 30)
+    d.shapes.push(Shape {
+        kind: .Text { at: pt(1.0, 2.0), text: "a", background: .None }
+        crop_with_source: true
+        color: rgb(0xff0000)
+        size: 4.0
+    })
+    d.turns = 3
+    d.crop = .Some(Rect { x: -1.5, y: 0.0, w: 10.0, h: 5.0 })
+    for background in [
+        Background.None
+        Background.Preset(9)
+        Background.Solid(rgb(0x123456))
+        Background.Gradient { from: 0xff0000, to: 0x0000ff, angle: 359 }
+    ] {
+        d.frame.background = background
+        assert std.json.decode<Document>(std.json.encode(d))? == d
+    }
+    let bare = Document.new(100, 60)
+    assert std.json.encode(bare) == "{\"shapes\":[],\"turns\":0,\"flip\":false,\"crop\":null,\"source_clip\":null,\"frame\":{\"enabled\":false,\"background\":{\"Preset\":{\"index\":0}},\"padding\":24.0,\"radius\":8.0,\"shadow\":true}}"
+}

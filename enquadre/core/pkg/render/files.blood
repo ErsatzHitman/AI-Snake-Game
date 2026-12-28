@@ -1,0 +1,76 @@
+/// Image files: PNG, lossless WebP and flattened JPEG out; those and BMP and GIF in.
+namespace render
+
+/// Export formats, as in edit.here's export menu.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Format { Png, Jpeg, Webp }
+
+pub fn Format.all() -> [Format; 3] { [.Png, .Jpeg, .Webp] }
+
+pub fn Format.label(f: Format) -> str {
+    match f {
+        .Png => "PNG"
+        .Jpeg => "JPEG"
+        .Webp => "WebP"
+    }
+}
+
+pub fn Format.extension(f: Format) -> str {
+    match f {
+        .Png => "png"
+        .Jpeg => "jpg"
+        .Webp => "webp"
+    }
+}
+
+/// `source` as a file, JPEG at `quality` (1 to 100). JPEG has no alpha, so transparent pixels
+/// flatten onto white. WebP is lossless, and holds at most 16384 pixels a side.
+pub fn encode(source: image.Image, format: Format, quality: u32) -> Vec<u8> fails { image.Error } {
+    match format {
+        .Png => image.png_encode(source)?
+        .Webp => image.webp_encode(source)?
+        .Jpeg => {
+            let q = std.num.clamp(quality, 1, 100)
+            if is_opaque(source.pixels) { image.jpeg_encode(source, q)? } else { image.jpeg_encode(on_white(source), q)? }
+        }
+    }
+}
+
+/// [[encode]] for pixels that aren't an image yet. `None` when they aren't `w` x `h` or don't
+/// fit the format.
+pub fn encode_pixels(w: u32, h: u32, pixels: [u8], format: Format, quality: u32) -> Option<Vec<u8>> {
+    if !is_image(w, h, pixels) { return .None }
+    (try encode(image.Image { w, h, pixels: pixels.to_vec() }, format, quality)).ok()
+}
+
+priv fn on_white(source: image.Image) -> image.Image {
+    let white: u32 = 0xffffffff
+    let out = image.Image { w: source.w, h: source.h, pixels: source.pixels.clone() }
+    let dst = out.pixels.view_of_mut()
+    let at: u64 = 0
+    while at + 4 <= dst.len() {
+        let ink = std.bytes.load_u32_le(dst, at)
+        let alpha = ink >> 24
+        if alpha == 0 {
+            std.bytes.store_u32_le_slice(mut dst, at, white)
+        } else if alpha < 255 {
+            std.bytes.store_u32_le_slice(mut dst, at, laid_over(white, ink) | 0xff000000)
+        }
+        at += 4
+    }
+    out
+}
+
+/// Most pixels a pasted or opened picture may have. A larger one is refused before anything is
+/// allocated for it.
+pub const MAX_DECODED: u64 = 67_108_864
+
+/// Reads a pasted or opened picture. An animation gives its first frame.
+pub fn decode(bytes: [u8]) -> image.Image fails { image.Error } {
+    let caps = image.Caps { max_pixels: MAX_DECODED, max_chunks: 65536 }
+    let header = image.inspect(bytes, caps)?
+    match header.format {
+        .Png | .Jpeg | .Gif | .Webp | .Bmp => image.decode(bytes, caps)?
+        _ => fail image.Error.Unsupported
+    }
+}

@@ -1,0 +1,258 @@
+/// One use of the capture screen, from the frozen screenshots to the choice. It has an [[Output]] for
+/// each capture, usually a display, and one [[Selector]], which works on one output at a time.
+namespace capture
+
+/// How the capture screen starts.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Options {
+    pub toggles: Toggles
+    pub buttons: Buttons
+    /// Quick copy or save: finishing a selection runs them at once instead of showing the bar.
+    pub instant: bool
+    /// X11: the pointer stops at the last pixel, so a drag there reaches the edge.
+    pub last_pixel_is_edge: bool
+    /// Wayland: a click selects the output even when snapping is off.
+    pub click_output: bool
+    /// Keep the screenshot lighter outside the selection, as on Windows.
+    pub light_dim: bool
+    /// Letters are pressed plain and shortcuts with Command, as on a Mac.
+    pub mac_keys: bool
+}
+
+/// What an event did and what the app does next.
+@derive(Eq, Show, std.Json)
+pub struct Reply {
+    pub response: Response
+    /// The output the selection is on.
+    pub output: u32
+    /// Something changed on the screen: render `output`, or every output when `all` is set.
+    pub redraw: bool
+    /// The selection moved to another output.
+    pub all: bool
+    /// Done and Quick: the pixels to take from `output`.
+    pub selection: Option<Rect>
+    /// PickColor: the color to copy, as `#RRGGBB`.
+    pub color: Option<str>
+    /// The switches, when a key flipped one: save them for the next capture.
+    pub toggles: Option<Toggles>
+    /// A button is held: keep the pointer until it is released.
+    pub captured: bool
+    /// The pointer is on the action bar: show an arrow instead of a crosshair.
+    pub on_bar: bool
+}
+
+/// What the capture screen has now, as [[Session.state]] tells it.
+@derive(Eq, Show, std.Json)
+pub struct State {
+    pub output: u32
+    pub cursor: Point
+    pub live: Option<Rect>
+    pub dragging: bool
+    pub selected: bool
+    pub bar: Option<BarLayout>
+    pub hot: Option<Action>
+    pub focus: Option<Action>
+    pub pressed: Option<Action>
+    pub toggles: Toggles
+}
+
+/// A pointer event on an output.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Pointer {
+    Down
+    Move
+    Up
+    RightDown
+    RightUp
+}
+
+/// The event of a number, in the order above.
+pub fn Pointer.from_number(event: u32) -> Option<Pointer> {
+    match event {
+        0 => .Some(.Down)
+        1 => .Some(.Move)
+        2 => .Some(.Up)
+        3 => .Some(.RightDown)
+        4 => .Some(.RightUp)
+        _ => .None
+    }
+}
+
+pub struct Session {
+    options: Options
+    outputs: Vec<Output>
+    active: u64
+    sel: Selector
+}
+
+pub fn Session.new(options: Options) -> Session {
+    let sel = Selector.new(0, 0, [], .None, 0, options.toggles)
+    sel.instant = options.instant
+    Session { options, outputs: [], active: 0, sel }
+}
+
+pub fn Session.len(s: Session) -> u64 { s.outputs.len() }
+
+pub fn Session.light_dim(s: Session) -> bool { s.options.light_dim }
+
+/// Adds a capture; events and frames name it by its place in the order added. The selection starts on
+/// the first.
+pub fn Session.add(mut s: Session, move output: Output) {
+    s.outputs.push(move output)
+    if s.outputs.len() == 1 { activate(mut s, 0) }
+}
+
+/// Moves the selection to an output. Each is its own capture, with its own windows to snap to.
+priv fn activate(mut s: Session, index: u64) {
+    s.active = index
+    let output = s.outputs[index]
+    let (width, height) = (output.width, output.height)
+    // How far a press may move and still count as a click, on the display that has most of the image.
+    let main = output.monitors[0]
+    for m in output.monitors {
+        if m.area.width().to_i64() * m.area.height().to_i64() > main.area.width().to_i64() * main.area.height().to_i64() { main = m }
+    }
+    let slop = (3.0 * main.scale).round().to_i32()
+    s.sel.retarget(width, height, output.targets.clone(), output.last, slop)
+    s.sel.click_output = s.options.click_output
+    s.sel.last_pixel_is_edge = s.options.last_pixel_is_edge
+}
+
+/// The action bar in image pixels of the selection's output, while it shows.
+pub fn Session.bar(s: Session) -> Option<BarLayout> {
+    if !s.sel.selected || s.active >= s.outputs.len() { return .None }
+    .Some(s.outputs[s.active].bar_layout(s.sel.rect(), s.options.buttons))
+}
+
+/// A pointer event at `p`, in image pixels of the output it is on. Pressing on, or hovering into,
+/// another output moves the selection there; a drag in progress stays on its own output, and events
+/// elsewhere do nothing.
+pub fn Session.pointer(mut s: Session, index: u64, event: Pointer, p: Point) -> Reply {
+    if index >= s.outputs.len() { return reply(s, .Ignored, false) }
+    // Right-click cancels from any output without switching the active one.
+    if event == .RightDown { return finish(s, s.sel.right_down(), false, s.sel.toggles) }
+    if event == .RightUp { return finish(s, s.sel.right_up(), false, s.sel.toggles) }
+    let switch = index != s.active && match event {
+        .Down => !s.sel.right_pressed
+        .Move => !s.sel.dragging && !s.sel.selected && !s.sel.right_pressed
+        _ => false
+    }
+    if switch { activate(mut s, index) } else if index != s.active { return reply(s, .Ignored, false) }
+    let bar = s.bar()
+    let button: Option<Action> = if bar is .Some(bar) { bar.button_at(p) } else { .None }
+    let response = match event {
+        .Down => s.sel.pointer_down(p, button)
+        .Up => s.sel.pointer_up(p, button)
+        _ => s.sel.pointer_move(p, button)
+    }
+    let out = finish(s, response, switch, s.sel.toggles)
+    if s.bar() is .Some(bar) { out.on_bar = bar.contains(p) }
+    out
+}
+
+/// A key press. R brings the last region back on the output it was on, which may not be this one.
+pub fn Session.key(mut s: Session, key: Key, mods: Mods) -> Reply {
+    if s.outputs.len() == 0 { return reply(s, if key == .Escape { .Cancel } else { .Ignored }, false) }
+    let before = s.sel.toggles
+    let switch = false
+    if key == .Repeat && !s.sel.selected && !s.sel.dragging && s.outputs[s.active].last.is_none() {
+        for i in 0..s.outputs.len() {
+            if s.outputs[i].last.is_some() {
+                activate(mut s, i)
+                switch = true
+                break
+            }
+        }
+    }
+    let response = s.sel.key(key, mods)
+    finish(s, response, switch, before)
+}
+
+/// A key press as the window system reports it. Other keys do nothing.
+pub fn Session.press(mut s: Session, press: KeyPress) -> Reply {
+    let .Some(key) = press.named(s.options.mac_keys) else { return reply(s, .Ignored, false) }
+    s.key(key, press.mods())
+}
+
+/// A key press as an X11 or Wayland keysym; `held` has the modifiers and its `key` is unused.
+/// Shift+Tab may come as a keysym of its own.
+pub fn Session.keysym(mut s: Session, sym: u32, held: KeyPress) -> Reply {
+    let plain = !held.ctrl && !held.alt && !held.logo
+    let ctrl_only = held.ctrl && !held.shift && !held.alt && !held.logo
+    let .Some(key) = from_keysym(sym, ctrl_only, plain) else { return reply(s, .Ignored, false) }
+    s.key(key, Mods { shift: held.shift || sym == ISO_LEFT_TAB, ctrl: held.ctrl })
+}
+
+/// Space released: a drag goes back to moving its corner.
+pub fn Session.space_up(mut s: Session) { s.sel.space_up() }
+
+/// The platform took the pointer away mid-press: drops the drag or button press without acting on it.
+pub fn Session.lost_capture(mut s: Session) -> Reply {
+    s.sel.lost_capture()
+    finish(s, .Redraw, false, s.sel.toggles)
+}
+
+priv fn reply(s: Session, response: Response, switched: bool) -> Reply {
+    Reply {
+        response
+        output: s.active.to_u32()
+        redraw: switched || response == .Cursor || response == .Redraw
+        all: switched
+        selection: .None
+        color: .None
+        toggles: .None
+        captured: s.sel.dragging || s.sel.pressed.is_some() || s.sel.right_pressed
+        on_bar: false
+    }
+}
+
+/// The reply to `response`, with what the app needs to act on it. `before`: the switches before the
+/// event.
+priv fn finish(s: Session, response: Response, switched: bool, before: Toggles) -> Reply {
+    let out = reply(s, response, switched)
+    match response {
+        .Done(_) | .Quick => out.selection = .Some(s.sel.rect())
+        .PickColor(p) => out.color = .Some(format_hex(s.outputs[s.active].color_at(p)))
+        _ => {}
+    }
+    if s.sel.toggles != before { out.toggles = .Some(s.sel.toggles) }
+    out
+}
+
+pub fn Session.state(s: Session) -> State {
+    State {
+        output: s.active.to_u32()
+        cursor: s.sel.cursor
+        live: s.sel.live()
+        dragging: s.sel.dragging
+        selected: s.sel.selected
+        bar: s.bar()
+        hot: s.sel.hot
+        focus: s.sel.focus
+        pressed: s.sel.pressed
+        toggles: s.sel.toggles
+    }
+}
+
+/// Copies `area` of an output's screenshot into `out`, which has its size. False when they don't fit.
+pub fn Session.crop(s: Session, index: u64, area: Rect, mut out: [u8]) -> bool {
+    index < s.outputs.len() && s.outputs[index].crop(area, mut out)
+}
+
+/// Draws an output's frame into `out`: its RGBA pixels as the last call left them, or anything when
+/// `fresh`. Returns the rects it changed, or None when there is no such output or `out` isn't its size.
+pub fn Session.render(mut s: Session, index: u64, mut out: [u8], fresh: bool) -> Option<Vec<Rect>> {
+    if index >= s.outputs.len() || out.len() != s.outputs[index].image.len() { return .None }
+    .Some(s.outputs[index].render(s.sel, index == s.active, s.options.buttons, mut out, fresh))
+}
+
+/// Shows or hides the prompt that asks for a click while another app keeps the keyboard.
+pub fn Session.set_prompt(mut s: Session, shown: bool) {
+    if s.outputs.len() == 0 { return }
+    if shown { s.outputs[s.active].show_prompt(s.sel.cursor) } else { for i in 0..s.outputs.len() { s.outputs[i].hide_prompt() } }
+}
+
+/// Prepares the bar of every display, once the first frame is on its way.
+pub fn Session.warm(mut s: Session) {
+    for i in 0..s.outputs.len() { s.outputs[i].warm(s.options.buttons) }
+}

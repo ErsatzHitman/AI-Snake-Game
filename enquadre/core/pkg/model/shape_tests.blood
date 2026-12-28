@@ -1,0 +1,291 @@
+namespace model
+
+/// Every character is half the font size wide.
+priv fn half_em(text: str, font_size: f32) -> Size {
+    Size { w: text.len().to_f32() * font_size * 0.5, h: font_size * 1.2 }
+}
+
+priv fn shape(kind: Kind, size: f32) -> Shape {
+    Shape { kind: kind.clone(), crop_with_source: false, color: Rgb { r: 255, g: 0, b: 255 }, size }
+}
+
+priv fn image(rect: Rect) -> Shape { shape(.Image { rect, layer: 7 }, 0.0) }
+
+priv fn upright(w: f32, h: f32) -> Orient { Orient { turns: 0, flip: false, width: w, height: h } }
+
+priv fn box_of(s: Shape) -> Rect { s.rect() ?? Rect.default() }
+
+const BOX: Rect = Rect { x: 10.0, y: 20.0, w: 40.0, h: 30.0 }
+
+/// One shape of every kind.
+priv fn one_of_each() -> Vec<Shape> {
+    let a = pt(1.0, 2.0)
+    let b = pt(30.0, 40.5)
+    [
+        shape(.Pen([a, b, pt(5.0, 5.0)]), 4.0)
+        shape(.Arrow { a, b }, 4.0)
+        shape(.Line { a, b }, 4.0)
+        shape(.Rectangle { rect: BOX, fill: .None }, 4.0)
+        shape(.Circle { rect: BOX, fill: .Some(0xff8800) }, 4.0)
+        shape(.Highlight(BOX), 4.0)
+        shape(.Text { at: a, text: "Hi \"there\"\nyou \u{1f600}", background: .Some(0) }, 4.0)
+        shape(.Redact { rect: BOX, style: .Blur, strength: 0.35, outside: true }, 4.0)
+        shape(.Spotlight(BOX), 4.0)
+        shape(.Step { at: b, number: 12 }, 4.0)
+        image(BOX)
+    ]
+}
+
+test "image layer resizes without stretching" {
+    let s = image(Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 })
+    let orient = upright(1000.0, 1000.0)
+    let handles = s.handles()
+    let fixed = handles[0]
+    let from = handles[2]
+    s.drag_handle(2, fixed, from, pt(100.0, 30.0), orient, (4, 2))
+    assert s.rect() == .Some(Rect { x: 0.0, y: 0.0, w: 100.0, h: 50.0 })
+    // Pulled up and left past the anchor, the box flips over it at the same ratio.
+    s.drag_handle(2, fixed, from, pt(-10.0, -60.0), orient, (4, 2))
+    assert s.rect() == .Some(Rect { x: -120.0, y: -60.0, w: 120.0, h: 60.0 })
+}
+
+test "image layer stays within twice the image" {
+    // A 1 x 1000 picture pasted into a 1000 x 1000 image, then pulled 1000 px wide: the width
+    // would make it 1000000 px tall, so the height stops at twice the image instead.
+    let orient = upright(1000.0, 1000.0)
+    let r = layer_rect(1, 1000, orient.size(), pt(500.0, 500.0))
+    assert r.w <= 1000.0 && r.h <= 1000.0
+    let aspect = r.w / r.h
+    let s = image(r)
+    let handles = s.handles()
+    s.drag_handle(2, handles[0], handles[2], pt(handles[0].x + 1000.0, handles[0].y + 10.0), orient, (1, 1000))
+    let r = box_of(s)
+    assert (r.h - LAYER_MAX * 1000.0).abs() < 0.01
+    assert (r.w / r.h - aspect).abs() < 1e-6
+    // A wide picture is held by the width the same way.
+    let s = image(Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 })
+    s.drag_handle(2, pt(0.0, 0.0), pt(40.0, 20.0), pt(1e6, 1e6), orient, (40, 20))
+    assert s.rect() == .Some(Rect { x: 0.0, y: 0.0, w: 2000.0, h: 1000.0 })
+}
+
+test "a quarter turn swaps the layer's ratio" {
+    let s = image(Rect { x: 0.0, y: 0.0, w: 20.0, h: 24.0 })
+    let orient = Orient { turns: 1, flip: true, width: 200.0, height: 120.0 }
+    s.drag_handle(2, pt(0.0, 0.0), pt(20.0, 24.0), pt(40.0, 10.0), orient, (24, 20))
+    let r = box_of(s)
+    assert (r.w - 40.0).abs() < 1e-4 && (r.h - 48.0).abs() < 1e-4
+}
+
+test "a strip clamped to one pixel does not jump on the next drag" {
+    // A 1000x1 strip resized to 100x0.1 commits as 100x1; a 1 px drag must not jump to 1000.
+    let s = image(Rect { x: 0.0, y: 500.0, w: 100.0, h: 1.0 })
+    let orient = upright(1000.0, 1000.0)
+    let fixed = pt(0.0, 500.0)
+    let from = pt(100.0, 501.0)
+    s.drag_handle(2, fixed, from, pt(101.0, 501.0), orient, (1000, 1))
+    let first = box_of(s)
+    s.drag_handle(2, fixed, from, pt(102.0, 501.0), orient, (1000, 1))
+    let second = box_of(s)
+    assert (first.w - 101.0).abs() < 1e-3 && (first.h - 0.101).abs() < 1e-4
+    assert (second.w - 102.0).abs() < 1e-3 && (second.h - 0.102).abs() < 1e-4
+}
+
+test "a layer never collapses, not even one without pixels" {
+    let s = image(Rect { x: 5.0, y: 5.0, w: 10.0, h: 10.0 })
+    s.drag_handle(2, pt(5.0, 5.0), pt(15.0, 15.0), pt(5.0, 5.0), upright(100.0, 100.0), (0, 0))
+    assert s.rect() == .Some(Rect { x: 5.0, y: 5.0, w: 4.0, h: 4.0 })
+}
+
+test "layers land centered on whole pixels" {
+    let whole = Size { w: 40.0, h: 30.0 }
+    assert layer_rect(30, 4, Size { w: 20.0, h: 10.0 }, pt(10.0, 5.0)) == Rect { x: -5.0, y: 3.0, w: 30.0, h: 4.0 }
+    assert layer_rect(0, 0, whole, pt(3.0, 3.0)) == Rect { x: 3.0, y: 3.0, w: 1.0, h: 1.0 }
+    assert layer_rect(800, 100, whole, pt(20.0, 15.0)) == Rect { x: -20.0, y: 10.0, w: 80.0, h: 10.0 }
+}
+
+test "box handle keeps its anchor across successive moves" {
+    let s = shape(.Rectangle { rect: Rect.spanning(pt(20.0, 20.0), pt(100.0, 100.0)), fill: .None }, 4.0)
+    let orient = upright(1000.0, 1000.0)
+    let handles = s.handles()
+    s.drag_handle(0, handles[2], handles[0], pt(110.0, 110.0), orient, (0, 0))
+    s.drag_handle(0, handles[2], handles[0], pt(140.0, 140.0), orient, (0, 0))
+    assert s.rect() == .Some(Rect.spanning(handles[2], pt(140.0, 140.0)))
+}
+
+test "every kind resizes by its own handles" {
+    let orient = upright(100.0, 100.0)
+    let p = pt(3.0, 4.0)
+    for s in one_of_each() {
+        let handles = s.handles()
+        let dragged = s.clone()
+        dragged.drag_handle(1, pt(10.0, 50.0), pt(50.0, 20.0), p, orient, (4, 3))
+        match s.kind {
+            .Arrow { a, b } | .Line { a, b } => {
+                assert handles == [a, b]
+                assert dragged.handles() == [a, p]
+                dragged.drag_handle(0, b, a, p, orient, (0, 0))
+                assert dragged.handles() == [p, p]
+            }
+            .Pen(_) | .Text { .. } | .Step { .. } => {
+                assert handles.is_empty()
+                assert dragged == s
+            }
+            .Circle { .. } => {
+                assert box_of(dragged) == Rect.square(pt(10.0, 50.0), p)
+                assert dragged.kind == .Circle { rect: box_of(dragged), fill: .Some(0xff8800) }
+            }
+            .Image { .. } => assert dragged.kind == .Image { rect: box_of(dragged), layer: 7 }
+            _ => {
+                assert handles == BOX.corners()
+                assert box_of(dragged) == Rect.spanning(pt(10.0, 50.0), p)
+            }
+        }
+        assert dragged.size == s.size && dragged.color == s.color
+    }
+}
+
+test "arrows hit near their ends and heads only" {
+    // Points well outside the arrowhead and shaft still miss.
+    let arrow = shape(.Arrow { a: pt(20.0, 60.0), b: pt(175.0, 60.0) }, 12.0)
+    assert !arrow.hit(pt(130.0, 10.0), 6.0, half_em)
+    assert !arrow.hit(pt(195.0, 60.0), 6.0, half_em)
+    // The shaft is 12 px wide; the head's back corners are 28.8 px out.
+    assert arrow.hit(pt(60.0, 66.0), 0.0, half_em)
+    assert !arrow.hit(pt(60.0, 67.0), 0.0, half_em)
+    assert arrow.hit(pt(128.0, 85.0), 0.0, half_em)
+    // Zero-length and f32-collapsed arrows hit only near their endpoints, never distant collinear points.
+    let ends = [(pt(50.0, 50.0), pt(50.0, 50.0)), (pt(999.99994, 999.99994), pt(1000.0, 1000.0))]
+    for (a, b) in ends {
+        let degenerate = shape(.Arrow { a, b }, 4.0)
+        assert degenerate.hit(b, 0.0, half_em)
+        assert !degenerate.hit(pt(b.x + 100.0, b.y + 100.0), 6.0, half_em)
+        assert !degenerate.hit(pt(b.x - 100.0, b.y - 100.0), 6.0, half_em)
+    }
+}
+
+test "pen strokes hit along every segment" {
+    let pen = shape(.Pen([pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 10.0)]), 2.0)
+    assert pen.hit(pt(5.0, 1.0), 0.0, half_em)
+    assert pen.hit(pt(11.0, 6.0), 0.0, half_em)
+    assert !pen.hit(pt(5.0, 5.0), 1.0, half_em)
+    assert pen.bounds(half_em) == Rect { x: -1.0, y: -1.0, w: 12.0, h: 12.0 }
+    let dot = shape(.Pen([pt(3.0, 3.0)]), 2.0)
+    assert dot.hit(pt(3.0, 4.0), 0.0, half_em)
+    assert !dot.hit(pt(3.0, 4.5), 0.0, half_em)
+    assert dot.is_visible()
+    // The editor never makes one, but JSON can.
+    let empty = shape(.Pen([]), 2.0)
+    assert !empty.hit(pt(0.0, 0.0), 100.0, half_em)
+    assert empty.bounds(half_em) == Rect.default()
+    assert empty.map({ p => p }) == empty
+}
+
+test "outlines hit on the stroke, fills anywhere" {
+    let outline = shape(.Rectangle { rect: BOX, fill: .None }, 4.0)
+    let filled = shape(.Rectangle { rect: BOX, fill: .Some(0) }, 4.0)
+    for (p, on_outline, on_filled) in [
+        (pt(8.0, 30.0), true, true)
+        (pt(11.5, 30.0), true, true)
+        (pt(12.0, 30.0), false, true)
+        (pt(30.0, 35.0), false, true)
+        (pt(7.5, 30.0), false, false)
+    ] {
+        assert outline.hit(p, 0.0, half_em) == on_outline
+        assert filled.hit(p, 0.0, half_em) == on_filled
+    }
+    assert outline.hit(pt(7.5, 30.0), 0.5, half_em)
+    let ring = shape(.Circle { rect: Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 }, fill: .None }, 2.0)
+    assert ring.hit(pt(20.5, 10.0), 0.0, half_em)
+    assert ring.hit(pt(19.0, 10.0), 0.0, half_em)
+    assert !ring.hit(pt(10.0, 10.0), 0.0, half_em)
+    // The box's corner is outside the circle.
+    assert !ring.hit(pt(1.0, 1.0), 0.0, half_em)
+}
+
+test "text bounds use the caller's measure" {
+    let plain = shape(.Text { at: pt(10.0, 20.0), text: "abcd", background: .None }, 4.0)
+    assert plain.font_size() == 20.0
+    assert plain.bounds(half_em) == Rect { x: 10.0, y: 20.0, w: 40.0, h: 24.0 }
+    // A background pads the sides only.
+    let padded = shape(.Text { at: pt(10.0, 20.0), text: "abcd", background: .Some(0xffffff) }, 4.0)
+    assert padded.bounds(half_em) == Rect { x: 6.0, y: 20.0, w: 48.0, h: 24.0 }
+    assert padded.hit(pt(6.0, 30.0), 0.0, half_em) && !plain.hit(pt(6.0, 30.0), 0.0, half_em)
+    // Empty text keeps room for the caret.
+    let empty = shape(.Text { at: pt(0.0, 0.0), text: "", background: .None }, 4.0)
+    assert empty.bounds(half_em).w == 6.0
+    // Other shapes never measure.
+    for s in one_of_each() {
+        let calls: u64 = 0
+        s.bounds({ t, f =>
+            calls += 1
+            half_em(t, f)
+        })
+        assert (calls == 1) == (s.kind is .Text { .. })
+    }
+}
+
+test "steps grow with the stroke" {
+    let step = shape(.Step { at: pt(20.0, 20.0), number: 1 }, 4.0)
+    assert step.step_radius(1.0) == 15.0 && step.step_radius(2.0) == 22.0
+    assert step.bounds(half_em) == Rect { x: 5.0, y: 5.0, w: 30.0, h: 30.0 }
+    assert step.hit(pt(35.0, 20.0), 0.0, half_em) && !step.hit(pt(35.5, 20.0), 0.0, half_em)
+}
+
+test "arrow bounds reach past the head" {
+    let arrow = shape(.Arrow { a: pt(0.0, 0.0), b: pt(10.0, 0.0) }, 10.0)
+    assert arrow.bounds(half_em) == Rect { x: -24.0, y: -24.0, w: 58.0, h: 48.0 }
+}
+
+test "just-drawn shapes under two pixels are dropped" {
+    let near = Rect { x: 0.0, y: 0.0, w: 1.9, h: 50.0 }
+    for kind in [
+        Kind.Rectangle { rect: near, fill: .None }
+        Kind.Highlight(near)
+        Kind.Spotlight(near)
+        Kind.Redact { rect: near, style: .Black, strength: 1.0, outside: false }
+        Kind.Image { rect: near, layer: 0 }
+        Kind.Line { a: pt(0.0, 0.0), b: pt(1.0, 1.0) }
+        Kind.Text { at: pt(0.0, 0.0), text: " \n\t\u{3000}\u{a0}", background: .None }
+        Kind.Text { at: pt(0.0, 0.0), text: "", background: .Some(0) }
+    ] {
+        assert !shape(kind, 4.0).is_visible()
+    }
+    for s in one_of_each() { assert s.is_visible() }
+    assert shape(.Line { a: pt(0.0, 0.0), b: pt(0.0, 2.0) }, 4.0).is_visible()
+}
+
+test "mapping moves geometry and nothing else" {
+    let d = pt(5.0, -3.0)
+    for s in one_of_each() {
+        let moved = s.map { p => p.add(d) }
+        let from = s.bounds(half_em)
+        let to = moved.bounds(half_em)
+        // Sums round once more here than in the mapped shape.
+        assert to.origin().sub(from.origin().add(d)).length() < 1e-4
+        assert (to.w - from.w).abs() < 1e-4 && (to.h - from.h).abs() < 1e-4
+        assert moved != s
+        assert moved.map({ p => p.sub(d) }) == s
+        assert moved.size == s.size && moved.color == s.color && moved.crop_with_source == s.crop_with_source
+    }
+}
+
+test "colors split and join" {
+    assert rgb(0x12abef) == Rgb { r: 0x12, g: 0xab, b: 0xef }
+    assert rgb(0xff12abef).hex() == 0x12abef
+}
+
+test "shapes round-trip through JSON" {
+    for s in one_of_each() {
+        assert std.json.decode<Shape>(std.json.encode(s))? == s
+    }
+}
+
+test "the JSON is what serde writes for the Rust types" {
+    let s = shape(.Redact { rect: BOX, style: .Pixelate, strength: 0.5, outside: false }, 4.0)
+    assert std.json.encode(s) == "{\"kind\":{\"Redact\":{\"rect\":{\"x\":10.0,\"y\":20.0,\"w\":40.0,\"h\":30.0},\"style\":\"Pixelate\",\"strength\":0.5,\"outside\":false}},\"crop_with_source\":false,\"color\":{\"r\":255,\"g\":0,\"b\":255},\"size\":4.0}"
+}
+
+test "layers are equal when their ids are" {
+    assert image(BOX) == image(BOX)
+    assert image(BOX) != shape(.Image { rect: BOX, layer: 8 }, 0.0)
+}

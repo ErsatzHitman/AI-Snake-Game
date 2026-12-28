@@ -1,0 +1,520 @@
+/// The stage: where the image sits in the window, and pressing, dragging and releasing on it.
+/// Also the sliders and the color picker's areas, which are dragged the same way.
+namespace edit
+
+/// The image's place on the stage.
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub rect: model.Rect
+    /// Logical pixels per output pixel, before snapping `rect` to device pixels.
+    pub zoom: f32
+}
+
+/// Whether the crop tool shows the whole canvas.
+priv fn cropping(s: Session) -> bool { s.tool is .Crop }
+
+/// The composed image's size, before zooming.
+priv fn frame_size(s: Session) -> model.Size {
+    let (w, h) = s.editor.output_size(cropping(s))
+    model.Size { w: w.to_f32(), h: h.to_f32() }
+}
+
+/// Image placement on the stage and the zoom it uses.
+pub fn Session.placement(s: Session) -> Placement {
+    let image = frame_size(s)
+    let top = HEADER + STAGE_TOP
+    let available_w = (s.viewport.w - 2.0 * STAGE_PAD).max(1.0)
+    let available_h = (s.viewport.h - top - STAGE_PAD).max(1.0)
+    // Fitting never enlarges past 100%: small captures stay crisp.
+    let fit = (available_w / image.w).min(available_h / image.h).min(1.0 / s.scale)
+    let zoom = s.zoom ?? fit
+    let w = snapped(s, image.w * zoom).max(1.0 / s.scale)
+    let h = snapped(s, image.h * zoom).max(1.0 / s.scale)
+    let x = snapped(s, STAGE_PAD + (available_w - w) / 2.0 + s.pan.x)
+    let y = snapped(s, top + (available_h - h) / 2.0 + s.pan.y)
+    Placement { rect: model.Rect { x, y, w, h }, zoom }
+}
+
+priv fn snapped(s: Session, v: f32) -> f32 { (v * s.scale).round() / s.scale }
+
+/// Logical pixels per output pixel.
+pub fn Session.view_scale(s: Session) -> f32 { s.placement().rect.w / frame_size(s).w }
+
+/// Window position to oriented image space, and back.
+pub fn Session.to_work(s: Session, p: model.Pt) -> model.Pt {
+    let rect = s.placement().rect
+    let k = rect.w / frame_size(s).w
+    s.editor.layout(cropping(s)).from_output(model.pt((p.x - rect.x) / k, (p.y - rect.y) / k))
+}
+
+pub fn Session.to_view(s: Session, p: model.Pt) -> model.Pt {
+    let rect = s.placement().rect
+    let k = rect.w / frame_size(s).w
+    let out = s.editor.layout(cropping(s)).to_output(p)
+    model.pt(rect.x + out.x * k, rect.y + out.y * k)
+}
+
+priv fn rect_view(s: Session, r: model.Rect) -> model.Rect {
+    model.Rect.spanning(s.to_view(r.origin()), s.to_view(model.pt(r.right(), r.bottom())))
+}
+
+/// The center of the part of the image the stage shows, in oriented space: where a pasted picture
+/// goes, so it lands in view even when zoomed in.
+pub fn Session.visible_center(s: Session) -> model.Pt {
+    let rect = s.placement().rect
+    let left = rect.x.max(0.0)
+    let top = rect.y.max(HEADER)
+    let right = rect.right().min(s.viewport.w)
+    let bottom = rect.bottom().min(s.viewport.h)
+    s.to_work(model.pt(left + (right - left).max(0.0) / 2.0, top + (bottom - top).max(0.0) / 2.0))
+}
+
+pub fn Session.crop_rect(s: Session) -> model.Rect { s.editor.doc.crop ?? model.Rect.whole(s.editor.orient().size()) }
+
+priv fn wheel(mut s: Session, dx: f32, dy: f32, ctrl: bool) {
+    if ctrl {
+        apply(mut s, .Zoom(if dy > 0.0 { 1 } else { -1 }))
+    } else if s.zoom.is_some() {
+        s.pan = near(s.pan.add(near(model.pt(dx, dy))))
+    }
+}
+
+// ---- color picker ----------------------------------------------------------------------------
+
+/// The pixel of the composed image under window position `at`.
+pub fn Session.pixel_at(s: Session, at: model.Pt) -> Option<PixelAsk> {
+    let rect = s.placement().rect
+    let size = frame_size(s)
+    let x = (at.x - rect.x) / rect.w * size.w
+    let y = (at.y - rect.y) / rect.h * size.h
+    if x >= 0.0 && y >= 0.0 && x < size.w && y < size.h { .Some(PixelAsk { x: x.to_u32(), y: y.to_u32() }) } else { .None }
+}
+
+priv fn ask_pixel(mut s: Session, at: model.Pt, why: PixelUse) -> bool {
+    let .Some(pixel) = s.pixel_at(at) else { return false }
+    s.pixel_wait = .Some(PixelWait { at, pixel, why })
+    true
+}
+
+priv fn hover_color(mut s: Session, at: model.Pt) {
+    if at.y <= HEADER || !ask_pixel(mut s, at, .Hover) { s.hover_sample = .None }
+}
+
+/// The host read the color under the pointer.
+priv fn sampled_pixel(mut s: Session, wait: PixelWait, color: Option<u32>) {
+    let .Some(rgb) = color else {
+        if wait.why is .Hover { s.hover_sample = .None }
+        return
+    }
+    s.hover_sample = .Some(Sample { at: wait.at, x: wait.pixel.x, y: wait.pixel.y, color: rgb & 0xffffff })
+    if wait.why is .Press { s.drag = .Sample }
+}
+
+/// Copies `#RRGGBB` for `color` and advances `copy_request` so text recognition in flight can't
+/// overwrite the newer clipboard value.
+priv fn copy_hex(mut s: Session, color: u32) {
+    s.copy_request += 1
+    let hex = format_hex(color)
+    effect(mut s, .CopyText { text: hex, done: "Copied $hex", failed: "Could not copy color. Try again." })
+}
+
+// ---- pointer ---------------------------------------------------------------------------------
+
+/// The resize that pressing at `p` starts, if a handle of the selected shape is within `reach`.
+priv fn handle_drag(s: Session, p: model.Pt, reach: f32) -> Option<Drag> {
+    let .Some(index) = s.selection() else { return .None }
+    let shape = s.editor.oriented(index)
+    if shape.rect().is_none() && !(shape.kind is .Arrow { .. } | .Line { .. }) { return .None }
+    let handles = shape.handles()
+    let count = handles.len()
+    for i in 0..count {
+        let h = handles[i]
+        if (h.x - p.x).abs() <= reach && (h.y - p.y).abs() <= reach {
+            let cursor: Cursor = if count == 2 { .Crosshair } else { diagonal(i) }
+            return .Some(.Handle { index, handle: i, fixed: handles[(i + count / 2) % count], from: h, cursor })
+        }
+    }
+    .None
+}
+
+/// The cursor for the last pointer position.
+pub fn Session.cursor(s: Session) -> Cursor {
+    if s.drag.cursor() is .Some(cursor) { return cursor }
+    let .Some(at) = s.pointer else { return .Arrow }
+    if at.y <= HEADER || s.tool is .Frame || is_covered(s) { return .Arrow }
+    if s.tool is .ColorPicker {
+        let shown = if s.hover_sample is .Some(sample) { sample.at == at } else { false }
+        return if shown { .None } else { .Crosshair }
+    }
+    let p = s.to_work(at)
+    let scale = s.view_scale()
+    if cropping(s) {
+        let drag = crop_drag(s.crop_rect(), p, HANDLE / scale)
+        return if drag is .CropMove(_) { .OpenHand } else { drag.cursor() ?? .Arrow }
+    }
+    if handle_drag(s, p, HANDLE / scale) is .Some(drag) { return drag.cursor() ?? .Arrow }
+    if s.tool is .Text { return .IBeam }
+    if !(s.tool is .Select) { return .Crosshair }
+    let .Some(i) = s.hit(p, GRAB / scale) else { return .Arrow }
+    if s.typing_index() == .Some(i) { .IBeam } else { .OpenHand }
+}
+
+priv fn press(mut s: Session, at: model.Pt, clicks: u32) {
+    input(mut s)
+    focus_editor(mut s)
+    s.format_menu = false
+    s.picker = .None
+    s.hex_select_all = false
+    if s.tool is .ColorPicker {
+        ask_pixel(mut s, at, .Press)
+        return
+    }
+    let scale = s.view_scale()
+    let p = s.to_work(at)
+    if cropping(s) { s.drag = crop_drag(s.crop_rect(), p, HANDLE / scale) } else if !(s.tool is .Frame) {
+        if s.typing.is_some() && s.typing_index() != s.hit(p, GRAB / scale) { finish_text(mut s) }
+        // A selected shape's handles win over drawing.
+        if handle_drag(s, p, HANDLE / scale) is .Some(drag) {
+            s.drag = drag
+            return
+        }
+        press_shape(mut s, p, s.hit(p, GRAB / scale), clicks)
+    }
+    changed(mut s)
+}
+
+/// Presses at `p` in oriented space, over shape `hit`, with a tool that selects or draws.
+priv fn press_shape(mut s: Session, p: model.Pt, hit: Option<u64>, clicks: u32) {
+    if s.tool is .Select {
+        s.selected = hit
+        let .Some(i) = hit else { return }
+        s.editing_fill = false
+        if clicks == 2 && text_at(s, i).is_some() {
+            begin_typing(mut s, i)
+        } else if s.typing_index() != .Some(i) {
+            s.drag = .Move { index: i, last: p }
+        }
+        return
+    }
+    if !(s.tool is .Text) {
+        s.editor.push_oriented(new_shape(s, p))
+        s.selected = .None
+        s.drag = .Create(p)
+        return
+    }
+    if hit is .Some(i) && text_at(s, i).is_some() {
+        s.selected = .Some(i)
+        if s.typing_index() != .Some(i) {
+            begin_typing(mut s, i)
+            return
+        }
+        commit_composition(mut s)
+        let shape = s.editor.oriented(i)
+        if shape.kind is .Text { at, text, .. } {
+            s.caret_wait = .Some(CaretAsk { text: text.clone(), at: p.sub(at), font_size: shape.font_size() })
+        }
+        return
+    }
+    // Text sits with its first line centered on the click.
+    let font = s.size * model.TEXT_SIZE_FACTOR
+    let index = s.editor.push_oriented(new_shape(s, model.pt(p.x, p.y - font * 0.625)))
+    s.typing = .Some(TextEdit.at_end(index, ""))
+    s.selected = .Some(index)
+}
+
+priv fn place_caret(mut s: Session, offset: u64) {
+    let .Some(edit) = s.typing else { return }
+    let .Some(text) = text_at(s, edit.index) else { return }
+    let edit = edit
+    edit.selected = clamp_range(text, caret(offset))
+    s.typing = .Some(edit)
+}
+
+/// A new shape of the current tool, empty at `start`.
+priv fn new_shape(s: Session, start: model.Pt) -> model.Shape {
+    let rect = model.Rect.spanning(start, start)
+    let color = s.color
+    let kind: model.Kind = match s.tool {
+        .Pen => .Pen([start])
+        .Arrow => .Arrow { a: start, b: start }
+        .Shapes => match s.shape_tool {
+            .Rectangle => .Rectangle { rect, fill: s.fill }
+            .Circle => .Circle { rect, fill: s.fill }
+            .Line => .Line { a: start, b: start }
+        }
+        .Highlight => {
+            color = s.highlight
+            .Highlight(rect)
+        }
+        .Redact => {
+            color = 0
+            .Redact { rect, style: s.redact, strength: s.strength, outside: s.outside }
+        }
+        .Text => .Text { at: start, text: "", background: s.text_background }
+        .Step => .Step { at: start, number: next_step(s.editor.doc) }
+        _ => {
+            color = 0
+            .Spotlight(rect)
+        }
+    }
+    model.Shape { kind, crop_with_source: false, color: model.rgb(color), size: s.size }
+}
+
+/// Numbers continue from the highest marker, so deleting one never renumbers others.
+priv fn next_step(d: model.Document) -> u32 {
+    let highest: u32 = 0
+    for shape in d.shapes {
+        if shape.kind is .Step { number, .. } { highest = std.num.max(highest, number) }
+    }
+    highest.saturating_add(1)
+}
+
+priv fn drag_to(mut s: Session, at: model.Pt, shift: bool) {
+    input(mut s)
+    let p = s.to_work(at)
+    let ratio = aspect_ratio(s.aspect)
+    match s.drag {
+        .None => {}
+        .Slider(slider) => {
+            let before = slider_values(s)
+            slide(mut s, slider, at)
+            if slider_values(s) != before { preview_slider(mut s) }
+        }
+        .Sample => {
+            let _ = ask_pixel(mut s, at, .Scrub)
+        }
+        .Create(start) => {
+            stretch(mut s, start, p, shift)
+            changed(mut s)
+        }
+        .Move { index, last } => {
+            if index < s.editor.doc.shapes.len() {
+                let delta = p.sub(last)
+                let moved = s.editor.oriented(index).map({ q => q.add(delta) })
+                s.editor.set_oriented(index, moved)
+                s.drag = .Move { index, last: p }
+            }
+            changed(mut s)
+        }
+        .Handle { index, handle, fixed, from, .. } => {
+            if index < s.editor.doc.shapes.len() { s.editor.drag_handle(index, handle, fixed, from, p) }
+            changed(mut s)
+        }
+        // Only the overlay changes until a crop is committed.
+        .CropEdge(edge) => s.editor.set_crop(edge.resize(p, ratio))
+        .CropCorner { fixed, offset, .. } => {
+            s.editor.set_crop(model.Rect.spanning(fixed, constrain(fixed, p.sub(offset), ratio)))
+        }
+        .CropMove(offset) => {
+            let crop = s.crop_rect()
+            let area = s.editor.layout(true).visible
+            let origin = p.sub(offset)
+            s.editor.set_crop(model.Rect {
+                x: origin.x.max(area.x + 1.0 - crop.w).min(area.right() - 1.0)
+                y: origin.y.max(area.y + 1.0 - crop.h).min(area.bottom() - 1.0)
+                w: crop.w
+                h: crop.h
+            })
+        }
+    }
+}
+
+/// Draws the last shape from `start` to `p`.
+priv fn stretch(mut s: Session, start: model.Pt, p: model.Pt, shift: bool) {
+    let count = s.editor.doc.shapes.len()
+    if count == 0 { return }
+    let shape = s.editor.oriented(count - 1)
+    let box = model.Rect.spanning(start, p)
+    let square = model.Rect.square(start, p)
+    let kind: model.Kind = match shape.kind {
+        .Pen(points) => {
+            let line = points.clone()
+            if line.len() == 0 || line[line.len() - 1] != p { line.push(p) }
+            .Pen(line)
+        }
+        .Arrow { a, .. } => .Arrow { a, b: p }
+        .Line { a, .. } => .Line { a, b: p }
+        .Circle { fill, .. } => .Circle { rect: square, fill }
+        .Rectangle { fill, .. } => .Rectangle { rect: if shift { square } else { box }, fill }
+        .Highlight(_) => .Highlight(box)
+        .Redact { style, strength, outside, .. } => .Redact { rect: box, style, strength, outside }
+        .Spotlight(_) => .Spotlight(box)
+        .Text { .. } | .Step { .. } | .Image { .. } => shape.kind.clone()
+    }
+    shape.kind = kind
+    s.editor.set_oriented(count - 1, shape)
+}
+
+/// Ends the gesture. `at` is `None` when the button went up outside the window.
+priv fn release(mut s: Session, at: Option<model.Pt>) {
+    let drag = s.drag
+    s.drag = .None
+    match drag {
+        .None => return
+        .Create(_) => {
+            let count = s.editor.doc.shapes.len()
+            if count > 0 {
+                if s.editor.doc.shapes[count - 1].is_visible() {
+                    s.selected = .Some(count - 1)
+                } else {
+                    s.editor.edit()
+                    s.editor.doc.shapes.truncate(count - 1)
+                }
+            }
+            s.editor.commit()
+        }
+        .Slider(slider) => {
+            if at is .Some(end) { slide(mut s, slider, end) }
+            if s.typing.is_none() { s.editor.commit() } else { focus_editor(mut s) }
+            store_prefs(mut s)
+            if s.selected.is_none() && !(s.tool is .Frame) { return }
+        }
+        .Sample => {
+            let .Some(sample) = s.hover_sample else { return }
+            let color = sample.color
+            if s.sampling_return is .Some(tool) {
+                s.sampling_return = .None
+                s.tool = tool
+                s.hover_sample = .None
+                pick(mut s, color, true)
+                store_prefs(mut s)
+                changed(mut s)
+            } else {
+                s.picked_color = .Some(color)
+                s.color = color
+                copy_hex(mut s, color)
+                store_prefs(mut s)
+            }
+            return
+        }
+        .Move { index, .. } | .Handle { index, .. } => {
+            if index < s.editor.doc.shapes.len() { s.editor.commit_placement(index) }
+        }
+        .CropCorner { .. } | .CropEdge(_) | .CropMove(_) => s.editor.commit()
+    }
+    changed(mut s)
+}
+
+// ---- sliders ---------------------------------------------------------------------------------
+
+/// Slider position 0..1 and its label.
+pub fn Session.slider_value(s: Session, slider: Slider) -> (f32, str) {
+    let frame = s.editor.doc.frame
+    match slider {
+        .Size => {
+            let size = if s.selected_shape() is .Some(shape) { shape.size } else { s.size }
+            let label = if s.styling_text() { plain((size * model.TEXT_SIZE_FACTOR).round()) } else { plain(size) }
+            ((size - 1.0) / 23.0, "$label px")
+        }
+        .Strength => {
+            let strength = s.strength
+            if s.selected_shape() is .Some(shape) && shape.kind is .Redact { strength: v, .. } { strength = v }
+            (strength, "${plain((strength * 100.0).round())}%")
+        }
+        .Padding => (frame.padding / s.max_padding(), plain(frame.padding))
+        .Radius => (frame.radius / 120.0, plain(frame.radius))
+        .Hue | .Shade => (0.0, "")
+    }
+}
+
+pub fn Session.max_padding(s: Session) -> f32 {
+    let size = s.editor.orient().size()
+    (size.w.max(size.h) * 0.25).clamp(64.0, 400.0).round()
+}
+
+priv fn set_slider(mut s: Session, slider: Slider, t: f32) {
+    let part = t.clamp(0.0, 1.0)
+    match slider {
+        .Size => {
+            s.size = (1.0 + part * 23.0).round()
+            if s.selection() is .Some(i) {
+                s.editor.edit()
+                s.editor.doc.shapes[i].size = s.size
+            }
+        }
+        .Strength => {
+            s.strength = (part * 20.0).round() / 20.0
+            let .Some(i) = s.selection() else { return }
+            let kind = s.editor.doc.shapes[i].kind.clone()
+            if kind is .Redact { rect, style, outside, .. } {
+                s.editor.edit()
+                s.editor.doc.shapes[i].kind = .Redact { rect, style, strength: s.strength, outside }
+            }
+        }
+        .Padding => {
+            let padding = (part * s.max_padding()).round()
+            s.editor.edit()
+            s.editor.doc.frame.padding = padding
+        }
+        .Radius => {
+            s.editor.edit()
+            s.editor.doc.frame.radius = (part * 120.0).round()
+        }
+        .Hue | .Shade => {}
+    }
+}
+
+/// How far `v` is along `start..start + length`, 0 to 1.
+priv fn fraction(v: f32, start: f32, length: f32) -> f32 {
+    if length > 0.0 { ((v - start) / length).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Moves a slider or the color picker to the pointer.
+priv fn slide(mut s: Session, slider: Slider, at: model.Pt) {
+    let b = s.sliders[slider_slot(slider)]
+    let tx = fraction(at.x, b.x, b.w)
+    let ty = fraction(at.y, b.y, b.h)
+    if !(slider is .Hue | .Shade) {
+        set_slider(mut s, slider, tx)
+        return
+    }
+    let c = s.picker ?? Hsv { h: 0.0, s: 1.0, v: 1.0 }
+    let hsv: Hsv = if slider is .Hue { Hsv { h: tx, s: c.s, v: c.v } } else { Hsv { h: c.h, s: tx, v: 1.0 - ty } }
+    let color = hsv_to_rgb(hsv)
+    s.picker = .Some(hsv)
+    s.hex_input = format_hex(color)
+    s.hex_select_all = false
+    pick(mut s, color, false)
+}
+
+/// What a slider can change, to skip moves that change nothing.
+@derive(Copy, Eq)
+priv struct SliderValues {
+    frame: model.Frame
+    size: f32
+    strength: f32
+    color: u32
+    highlight: u32
+    fill: Option<u32>
+}
+
+priv fn slider_values(s: Session) -> SliderValues {
+    SliderValues {
+        frame: s.editor.doc.frame
+        size: s.size
+        strength: s.strength
+        color: s.color
+        highlight: s.highlight
+        fill: s.current_fill()
+    }
+}
+
+/// Shows a slider's effect without composing at full size.
+priv fn preview_slider(mut s: Session) {
+    if s.selected.is_none() && !(s.tool is .Frame) { return }
+    if s.preview is .None {
+        // Content below the frame mask never changes during a frame gesture. Keep it, and apply
+        // padding, corners and shadows in the same paint as the thumb.
+        let still = s.tool is .Frame && s.editor.doc.frame.enabled && only_content(s.editor.doc)
+        s.preview = if still { .Frame } else { .Composite }
+    }
+    s.revision += 1
+}
+
+/// Whether every shape is painted with the image, inside the frame's rounded corners.
+priv fn only_content(d: model.Document) -> bool {
+    for shape in d.shapes {
+        if !(shape.kind is .Image { .. } | .Text { .. }) { return false }
+    }
+    true
+}

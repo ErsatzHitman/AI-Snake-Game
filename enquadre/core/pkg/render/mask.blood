@@ -1,0 +1,134 @@
+/// Antialiased coverage, one float per pixel, for the shapes that need more than a scanline.
+namespace render
+
+/// Coverage over a box of pixels. Strokes add with `max`, so overlapping segments of one shape
+/// never double their edges, and the shape blends once.
+///
+/// Whole coordinates are i64: a float far outside the image saturates and still has room for the
+/// margins added to it.
+pub struct Mask {
+    x0: i64
+    y0: i64
+    width: i64
+    height: i64
+    data: Vec<f32>
+}
+
+/// A mask over `bounds` and two pixels around it, inside `clip`.
+priv fn mask_over(bounds: model.Rect, clip: model.PixelRect) -> Mask {
+    let x0 = clamped(bounds.x.floor().to_i64(), -2, clip.x0, clip.x1)
+    let y0 = clamped(bounds.y.floor().to_i64(), -2, clip.y0, clip.y1)
+    let width = std.num.max(clamped(bounds.right().ceil().to_i64(), 2, clip.x0, clip.x1) - x0, 0)
+    let height = std.num.max(clamped(bounds.bottom().ceil().to_i64(), 2, clip.y0, clip.y1) - y0, 0)
+    Mask { x0, y0, width, height, data: Vec.filled<f32>((width * height).to_u64(), 0.0) }
+}
+
+/// `v + by` held inside `low..=high`, or `low` when they are out of order.
+priv fn clamped(v: i64, by: i64, low: u32, high: u32) -> i64 {
+    let moved = std.num.clamp(v, -(1 << 40), 1 << 40) + by
+    std.num.max(std.num.min(moved, high.to_i64()), low.to_i64())
+}
+
+/// `v` as a whole number small enough to add to.
+@inline
+priv fn whole_i64(v: f32) -> i64 { std.num.clamp(v.to_i64(), -(1 << 40), 1 << 40) }
+
+@inline
+pub fn Mask.add(mut m: Mask, x: i64, y: i64, coverage: f32) {
+    let lx = x - m.x0
+    let ly = y - m.y0
+    if lx >= 0 && ly >= 0 && lx < m.width && ly < m.height {
+        let at = (ly * m.width + lx).to_u64()
+        m.data[at] = m.data[at].max(coverage.min(1.0))
+    }
+}
+
+/// A round-capped segment of radius `r`.
+pub fn Mask.capsule(mut m: Mask, a: model.Pt, b: model.Pt, r: f32) {
+    let pad = whole_i64(r.ceil()) + 1
+    let ya = std.num.max(whole_i64(a.y.min(b.y).floor()) - pad, m.y0)
+    let yb = std.num.min(whole_i64(a.y.max(b.y).ceil()) + pad, m.y0 + m.height)
+    let xa = std.num.max(whole_i64(a.x.min(b.x).floor()) - pad, m.x0)
+    let xb = std.num.min(whole_i64(a.x.max(b.x).ceil()) + pad, m.x0 + m.width)
+    for y in ya..yb {
+        let cy = y.to_f32() + 0.5
+        // Only the part of the segment within reach of this row can touch it. One spare pixel
+        // on each side covers rounding.
+        let (left, right) = row_reach(a, b, cy, r + 0.5)
+        let from = std.num.max(whole_i64(left.floor()) - 1, xa)
+        let to = std.num.min(whole_i64(right.ceil()) + 1, xb)
+        for x in from..to {
+            let coverage = (r + 0.5 - model.distance(model.pt(x.to_f32() + 0.5, cy), a, b)).min(1.0)
+            if coverage > 0.0 { m.add(x, y, coverage) }
+        }
+    }
+}
+
+/// The columns within `reach` of the part of `a`-`b` whose height is within `reach` of `y`.
+@inline
+priv fn row_reach(a: model.Pt, b: model.Pt, y: f32, reach: f32) -> (f32, f32) {
+    if a.y == b.y { return (a.x.min(b.x) - reach, a.x.max(b.x) + reach) }
+    let u = column_at(a, b, y - reach)
+    let v = column_at(a, b, y + reach)
+    (u.min(v) - reach, u.max(v) + reach)
+}
+
+/// Where the segment crosses height `y`, or its nearer end.
+@inline
+priv fn column_at(a: model.Pt, b: model.Pt, y: f32) -> f32 {
+    a.x + (b.x - a.x) * ((y - a.y) / (b.y - a.y)).clamp(0.0, 1.0)
+}
+
+/// Fills where `inside` holds, sampling 4x4 points per pixel for smooth edges. Only pixels
+/// touching `area` are sampled, minus those wholly inside `hole`: `inside` must not hold outside
+/// `area` or anywhere in `hole`. Dragging a shape repaints it on every move, so sampling the
+/// whole mask of a long arrow or a large rectangle would make drawing slow.
+pub fn Mask.fill(mut m: Mask, area: model.Rect, hole: Option<model.Rect>, inside: model.Pt -> bool) {
+    let x0 = std.num.max(whole_i64(area.x.floor()), m.x0)
+    let y0 = std.num.max(whole_i64(area.y.floor()), m.y0)
+    let x1 = std.num.min(whole_i64(area.right().ceil()), m.x0 + m.width)
+    let y1 = std.num.min(whole_i64(area.bottom().ceil()), m.y0 + m.height)
+    // Pixels whose whole square lies in the hole, end exclusive.
+    let empty = hole ?? model.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let hx0 = whole_i64(empty.x.ceil())
+    let hy0 = whole_i64(empty.y.ceil())
+    let hx1 = whole_i64(empty.right().floor())
+    let hy1 = whole_i64(empty.bottom().floor())
+    for y in y0..y1 {
+        let x = x0
+        while x < x1 {
+            if y >= hy0 && y < hy1 && x >= hx0 && x < hx1 {
+                x = hx1
+                continue
+            }
+            let hits: u32 = 0
+            for sy in 0u32..4 {
+                let py = y.to_f32() + (sy.to_f32() + 0.5) / 4.0
+                for sx in 0u32..4 {
+                    if inside(model.pt(x.to_f32() + (sx.to_f32() + 0.5) / 4.0, py)) { hits += 1 }
+                }
+            }
+            if hits > 0 { m.add(x, y, hits.to_f32() / 16.0) }
+            x += 1
+        }
+    }
+}
+
+/// Blends `color` into the image under the mask, which lies inside it.
+pub fn Mask.paint(m: Mask, mut img: image.Image, color: model.Rgb) {
+    let ink = opaque(color)
+    let stride = img.w.to_u64()
+    let width = m.width.to_u64()
+    for ly in 0..m.height.to_u64() {
+        let row = m.data.view_of()[ly * width..(ly + 1) * width]
+        let start = ((m.y0.to_u64() + ly) * stride + m.x0.to_u64()) * 4
+        paint_row(row, mut img.pixels.slice_mut(start, start + width * 4), ink)
+    }
+}
+
+priv fn paint_row(row: [f32], mut dst: [u8], ink: u32) {
+    for x in 0..row.len() {
+        let coverage = row[x]
+        if coverage > 0.0 { over(mut dst, x * 4, ink, coverage) }
+    }
+}

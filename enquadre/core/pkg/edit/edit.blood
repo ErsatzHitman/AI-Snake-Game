@@ -1,4 +1,325 @@
-/// Placeholder until the port lands.
+/// The editor without a screen: the document and its undo history, the tools, and what every
+/// pointer move, key and button does to them.
+///
+/// - [[Editor]] (this file) holds the document, its history and the pixels of image layers.
+/// - [[Session]] (`session.blood`) adds the tools, the selection, the gesture in progress and the
+///   window's geometry. It takes one [[Command]] at a time.
+/// - [[View]] (`view.blood`) is everything the window shows, computed after each command.
+///
+/// The package never sees the screenshot itself or a font. The host composes images from
+/// [[Editor.scene]], and answers a view's [[Asks]] when a command needs a text's size, the
+/// character under the pointer or the color of a pixel.
 namespace edit
 
-pub fn ready() -> bool { true }
+/// The pixels of an image layer, turned back to source orientation like the capture. Ids are
+/// never reused, so an id always names the same pixels.
+pub struct Layer {
+    pub id: u64
+    pub width: u32
+    pub height: u32
+    /// Straight RGBA8, row by row.
+    pub pixels: Vec<u8>
+}
+
+/// The size of an image and the document history.
+pub struct Editor {
+    /// Source size in pixels.
+    pub width: u32
+    pub height: u32
+    /// The document as currently shown, including a gesture in progress.
+    doc: model.Document
+    /// Whether `doc` is a gesture in progress. It becomes one undo step on [[Editor.commit]].
+    live: bool
+    history: Vec<model.Document>
+    index: u64
+    saved: model.Document
+    layers: Vec<Layer>
+    next_layer: u64
+}
+
+/// Everything the renderer needs besides pixels: see [[Editor.scene]].
+@derive(Eq, Show, std.Json)
+pub struct Scene {
+    pub document: model.Document
+    pub orient: model.Orient
+    pub layout: model.Layout
+    /// Whether to paint the frame around the image.
+    pub framed: bool
+    /// Whether the result is the source image unchanged, so nothing needs composing.
+    pub source_only: bool
+}
+
+/// The longest side a source image may have. `f32` counts whole pixels exactly up to here.
+pub const MAX_SIDE: u32 = 16_777_216
+
+/// Bigger canvases are refused: at low zoom a short pointer movement can otherwise allocate
+/// gigabytes. An image that is already bigger keeps its own size as the limit.
+const CANVAS_AREA: f32 = 64_000_000.0
+const CANVAS_SIDE: f32 = 16_384.0
+
+/// The unedited document of a `width` x `height` image.
+pub fn Editor.new(width: u32, height: u32) -> Editor {
+    let document = model.Document.new(width, height)
+    Editor {
+        width
+        height
+        doc: document.clone()
+        live: false
+        history: [document.clone()]
+        index: 0
+        saved: document
+        layers: []
+        next_layer: 1
+    }
+}
+
+pub fn Editor.has_unsaved_edits(e: Editor) -> bool { e.doc != e.saved }
+
+/// An undo followed by an edit can replace the saved step at the same history index.
+pub fn Editor.mark_saved(mut e: Editor, move snapshot: model.Document) { e.saved = snapshot }
+
+/// Starts or continues a gesture. Call it before changing `doc`.
+pub fn Editor.edit(mut e: Editor) { e.live = true }
+
+/// Ends the gesture; records an undo step when the document changed.
+pub fn Editor.commit(mut e: Editor) {
+    if !e.live { return }
+    e.live = false
+    if e.doc == e.history[e.index] { return }
+    let forgets = e.index + 1 < e.history.len()
+    e.history.truncate(e.index + 1)
+    e.history.push(e.doc.clone())
+    e.index += 1
+    if forgets { drop_unused_layers(mut e) }
+}
+
+pub fn Editor.cancel(mut e: Editor) { show_step(mut e) }
+
+pub fn Editor.can_undo(e: Editor) -> bool { e.index > 0 }
+
+pub fn Editor.can_redo(e: Editor) -> bool { e.index + 1 < e.history.len() }
+
+pub fn Editor.undo(mut e: Editor) {
+    if e.index > 0 { e.index -= 1 }
+    show_step(mut e)
+}
+
+pub fn Editor.redo(mut e: Editor) {
+    if e.can_redo() { e.index += 1 }
+    show_step(mut e)
+}
+
+priv fn show_step(mut e: Editor) {
+    e.live = false
+    e.doc = e.history[e.index].clone()
+}
+
+pub fn Editor.orient(e: Editor) -> model.Orient { e.doc.orient(e.width, e.height) }
+
+/// Crops to `rect` (oriented space) and drops the document's earlier crop. Keeps at least one
+/// pixel of overlap with the canvas shown by the crop tool, and ignores a rect with none.
+pub fn Editor.set_crop(mut e: Editor, rect: model.Rect) {
+    let area = e.layout(true).visible
+    let .Some((x0, x1)) = crop_axis(rect.x, rect.right(), area.x, area.right()) else { return }
+    let .Some((y0, y1)) = crop_axis(rect.y, rect.bottom(), area.y, area.bottom()) else { return }
+    if !set_canvas(mut e, model.Rect.spanning(model.pt(x0, y0), model.pt(x1, y1))) { return }
+    e.doc.source_clip = e.doc.crop
+    let cropped = e.doc.crop.is_some()
+    for i in 0..e.doc.shapes.len() {
+        let clips = e.doc.shapes[i].kind is .Image { .. } | .Text { .. }
+        e.doc.shapes[i].crop_with_source = cropped && clips
+    }
+}
+
+/// One axis of a crop on whole pixels.
+priv fn crop_axis(start: f32, end: f32, low: f32, high: f32) -> Option<(f32, f32)> {
+    let first = start.round()
+    let last = end.round()
+    // A click on the far edge selects the last pixel. Never stretch a disjoint drag to reach the
+    // canvas, since that breaks the selected aspect ratio.
+    if first == last && first == high { return .Some((high - 1.0, high)) }
+    let stop = last.max(first + 1.0)
+    if first < high && stop > low { .Some((first, stop)) } else { .None }
+}
+
+/// Shows `rect` of the oriented image, which may reach past its edges. False when it's too big.
+priv fn set_canvas(mut e: Editor, rect: model.Rect) -> bool {
+    let size = e.orient().size()
+    let whole = model.Rect.whole(size)
+    let canvas = rect.union(whole)
+    let area = (size.w * size.h).max(CANVAS_AREA)
+    let side = size.w.max(size.h).max(CANVAS_SIDE)
+    if !(canvas.w * canvas.h <= area && canvas.w.max(canvas.h) <= side) { return false }
+    e.edit()
+    e.doc.crop = if rect == whole { .None } else { .Some(rect) }
+    true
+}
+
+/// Output placement. `uncropped` shows the whole oriented image without the frame, for the crop
+/// tool.
+pub fn Editor.layout(e: Editor, uncropped: bool) -> model.Layout {
+    let whole = model.Rect.whole(e.orient().size())
+    if uncropped {
+        // Keep the viewport fixed during a drag, then fit the expanded canvas on release.
+        let visible: model.Rect = if e.history[e.index].crop is .Some(crop) { whole.union(crop) } else { whole }
+        return model.Layout { visible, source_clip: .None, padding: 0.0 }
+    }
+    model.Layout {
+        visible: e.doc.crop ?? whole
+        source_clip: e.doc.source_clip
+        padding: if e.doc.frame.enabled { e.doc.frame.padding.round() } else { 0.0 }
+    }
+}
+
+/// The size of the composed image in pixels.
+pub fn Editor.output_size(e: Editor, uncropped: bool) -> (u32, u32) {
+    let l = e.layout(uncropped)
+    let padding = std.num.min(l.padding.to_u32(), MAX_SIDE) * 2
+    (std.num.min(l.visible.w.to_u32(), MAX_SIDE) + padding, std.num.min(l.visible.h.to_u32(), MAX_SIDE) + padding)
+}
+
+/// What to compose for the window (`uncropped` while cropping), Copy and Save.
+pub fn Editor.scene(e: Editor, uncropped: bool) -> Scene {
+    let layout = e.layout(uncropped)
+    let framed = !uncropped && e.doc.frame.enabled
+    Scene { document: e.doc.clone(), orient: e.orient(), layout, framed, source_only: !framed && e.shows_source(layout) }
+}
+
+/// Whether `layout` shows the source image as it is.
+pub fn Editor.shows_source(e: Editor, layout: model.Layout) -> bool {
+    e.doc.shapes.is_empty() && e.doc.turns == 0 && !e.doc.flip && layout.source_clip.is_none()
+        && layout.visible == model.Rect.whole(e.orient().size())
+}
+
+/// Shape `index` in oriented space.
+pub fn Editor.oriented(e: Editor, index: u64) -> model.Shape {
+    let orient = e.orient()
+    e.doc.shapes[index].map({ p => orient.fwd(p) })
+}
+
+/// Replaces shape `index` with `shape`, given in oriented space.
+pub fn Editor.set_oriented(mut e: Editor, index: u64, shape: model.Shape) {
+    let orient = e.orient()
+    let placed = shape.map({ p => orient.inv(p) })
+    placed.crop_with_source = false
+    e.edit()
+    e.doc.shapes[index] = placed
+}
+
+/// Adds `shape`, given in oriented space, on top and returns its index.
+pub fn Editor.push_oriented(mut e: Editor, shape: model.Shape) -> u64 {
+    let orient = e.orient()
+    e.edit()
+    e.doc.shapes.push(shape.map({ p => orient.inv(p) }))
+    e.doc.shapes.len() - 1
+}
+
+/// Topmost shape under `p` (oriented space). `measure` is as in [[model.Shape.bounds]].
+pub fn Editor.hit(e: Editor, p: model.Pt, tolerance: f32, measure: (str, f32) -> model.Size) -> Option<u64> {
+    // Hover runs on every pointer move. Transform the pointer once instead of cloning each
+    // stroke. Text stays upright, so only its origin moves with the image.
+    let orient = e.orient()
+    let source = orient.inv(p)
+    let clipped = if e.doc.source_clip is .Some(clip) { !clip.contains(p, 0.0) } else { false }
+    let i = e.doc.shapes.len()
+    while i > 0 {
+        i -= 1
+        let shape: view model.Shape = e.doc.shapes[i]
+        if clipped && shape.crop_with_source { continue }
+        let local: model.Pt = if shape.kind is .Text { at, .. } { p.sub(orient.fwd(at)).add(at) } else { source }
+        if shape.hit(local, tolerance, measure) { return .Some(i) }
+    }
+    .None
+}
+
+/// Resizes shape `index` by a handle: see [[model.Shape.drag_handle]].
+pub fn Editor.drag_handle(mut e: Editor, index: u64, handle: u64, fixed: model.Pt, from: model.Pt, p: model.Pt) {
+    let shape = e.oriented(index)
+    let bitmap: (u32, u32) = if shape.kind is .Image { layer, .. } { e.layer_size(layer) } else { (0, 0) }
+    shape.drag_handle(handle, fixed, from, p, e.orient(), bitmap)
+    e.set_oriented(index, shape)
+}
+
+/// Ends a move or resize of shape `index`, growing the canvas around an image layer. A layer that
+/// needs too big a canvas is put back and gets `None`.
+///
+/// Fits once on release so resizing the viewport cannot move the pointer's anchor mid-drag. Image
+/// layers also snap to whole output pixels so subsequent flips and rotations match the rendered
+/// pixels instead of re-rounding half-pixel edges in the opposite direction.
+pub fn Editor.commit_placement(mut e: Editor, index: u64) -> Option<u64> {
+    if e.live && e.doc.shapes[index].kind is .Image { .. } {
+        let shape = e.oriented(index)
+        if shape.rect() is .Some(rect) {
+            let layer = model.Rect {
+                x: rect.x.round()
+                y: rect.y.round()
+                w: rect.w.round().max(1.0)
+                h: rect.h.round().max(1.0)
+            }
+            let visible = e.layout(false).visible
+            let expanded = visible.union(layer)
+            if expanded != visible && !set_canvas(mut e, expanded) {
+                e.cancel()
+                return .None
+            }
+            if layer != rect {
+                let orient = e.orient()
+                shape.set_rect(layer)
+                e.doc.shapes[index] = shape.map({ p => orient.inv(p) })
+            }
+        }
+    }
+    e.commit()
+    .Some(index)
+}
+
+/// Adds a picture around `center` (oriented space) and returns its index, or `None` when it's
+/// empty, `pixels` isn't `width` x `height` or the canvas would get too big. Adding the layer and
+/// any extra canvas takes one undo step.
+pub fn Editor.add_layer(mut e: Editor, width: u32, height: u32, pixels: [u8], center: model.Pt) -> Option<u64> {
+    if !is_image(pixels, width, height) { return .None }
+    let orient = e.orient()
+    let rect = model.layer_rect(width, height, orient.size(), center)
+    let id = e.next_layer
+    e.next_layer += 1
+    // Stored like the capture: turned back to source orientation, so the layer shows upright now
+    // and follows later turns and flips.
+    let odd = e.doc.turns % 2 == 1
+    e.layers.push(Layer {
+        id
+        width: if odd { height } else { width }
+        height: if odd { width } else { height }
+        pixels: unoriented(pixels, width, height, e.doc.turns, e.doc.flip)
+    })
+    let kind: model.Kind = .Image { rect, layer: id }
+    let index = e.push_oriented(model.Shape { kind, crop_with_source: false, color: model.rgb(0), size: 0.0 })
+    let placed = e.commit_placement(index)
+    if placed.is_none() { drop_unused_layers(mut e) }
+    placed
+}
+
+/// The stored pixels of layer `id`.
+pub fn Editor.layer(e: Editor, id: u64) -> Option<view Layer> {
+    for i in 0..e.layers.len() {
+        if e.layers[i].id == id { return e.layers.get_view(i) }
+    }
+    .None
+}
+
+pub fn Editor.layer_size(e: Editor, id: u64) -> (u32, u32) {
+    if e.layer(id) is .Some(l) { (l.width, l.height) } else { (0, 0) }
+}
+
+/// Frees the pixels no undo step can show again.
+priv fn drop_unused_layers(mut e: Editor) {
+    let used: Set<u64> = Set.new()
+    note_layers(e.doc, mut used)
+    for d in e.history { note_layers(d, mut used) }
+    e.layers.retain({ l => used.contains(l.id) })
+}
+
+priv fn note_layers(d: model.Document, mut used: Set<u64>) {
+    for s in d.shapes {
+        if s.kind is .Image { layer, .. } { used.insert(layer) }
+    }
+}

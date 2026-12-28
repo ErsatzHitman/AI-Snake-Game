@@ -1,0 +1,233 @@
+/// Install-method detection for Enquadre across Linux, macOS, and Windows.
+namespace update
+
+/// How this copy of Enquadre was installed.
+@derive(Copy, Eq, Show, std.Json)
+pub enum InstallMethod {
+    /// Direct download: Windows Setup/portable zip, macOS DMG, Linux tarball, or a local build.
+    Direct
+    /// Linux AppImage (`APPIMAGE` environment variable set).
+    AppImage
+    /// Homebrew Cask (`/Applications/Enquadre.app` managed by `brew install --cask`).
+    HomebrewCask
+    /// Homebrew Formula (macOS Cellar or Linuxbrew).
+    HomebrewFormula
+    /// Windows Scoop package.
+    Scoop
+    /// Linux Flatpak sandbox (`FLATPAK_ID` or `/.flatpak-info`).
+    Flatpak
+    /// Linux Snap package (`SNAP`).
+    Snap
+    /// System package manager (APT, DNF, Pacman, Nix, MacPorts, etc.).
+    DistroPackage
+}
+
+/// Managed installs defer updates to their package manager and never run update checks.
+pub fn InstallMethod.is_managed(m: InstallMethod) -> bool { m != .Direct && m != .AppImage }
+
+/// Display name of the package manager for managed installs.
+pub fn InstallMethod.manager_name(m: InstallMethod) -> Option<str> {
+    match m {
+        .HomebrewCask | .HomebrewFormula => .Some("Homebrew"),
+        .Scoop => .Some("Scoop"),
+        .Flatpak => .Some("Flatpak"),
+        .Snap => .Some("Snap"),
+        .DistroPackage => .Some("your system package manager"),
+        .Direct | .AppImage => .None,
+    }
+}
+
+/// Upgrade command shown in Settings for package managers with a single known command.
+/// `flatpak_id` is the sandbox's own `FLATPAK_ID`.
+pub fn InstallMethod.upgrade_command(m: InstallMethod, flatpak_id: str) -> Option<str> {
+    match m {
+        .HomebrewCask => .Some("brew upgrade --cask enquadre"),
+        .HomebrewFormula => .Some("brew upgrade enquadre"),
+        .Scoop => .Some("scoop update enquadre"),
+        .Flatpak => .Some(if flatpak_id.len > 0 { "flatpak update $flatpak_id" } else { "flatpak update" }),
+        .Snap => .Some("snap refresh enquadre"),
+        .DistroPackage | .Direct | .AppImage => .None,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Platform {
+    Windows
+    MacOs
+    Linux
+}
+
+priv fn Platform.paths(p: Platform) -> std.path.PathFlavor { if p == .Windows { .Windows } else { .Posix } }
+
+/// Inputs read from the environment and filesystem for install-method detection. An unset
+/// variable is empty.
+@derive(Eq, Show, std.Json)
+pub struct InstallContext {
+    pub flatpak_id: str
+    pub flatpak_info_exists: bool
+    pub snap: str
+    pub appimage: str
+    pub scoop: str
+    pub scoop_global: str
+    pub home: str
+    /// True when one of [[cask_probes]] holds: Homebrew has the running version, with
+    /// `Enquadre.app` moved out into Applications.
+    pub homebrew_cask_present: bool
+}
+
+/// A place Homebrew may keep the running version: it does when `dir` is a folder and `app`, the
+/// bundle before it moves into Applications, does not exist.
+@derive(Eq, Show, std.Json)
+pub struct CaskProbe {
+    pub dir: str
+    pub app: str
+}
+
+/// Where to look for a Homebrew cask of `version`. `prefix` is `HOMEBREW_PREFIX`, if set.
+pub fn cask_probes(prefix: str, version: str) -> Vec<CaskProbe> {
+    let out: Vec<CaskProbe> = []
+    for root in [prefix.clone(), "/opt/homebrew", "/usr/local"] {
+        if root.len == 0 { continue }
+        let dir = std.path.join_in(.Posix, root, "Caskroom/enquadre/$version")
+        out.push(CaskProbe { app: "$dir/Enquadre.app", dir })
+    }
+    out
+}
+
+/// `path` with `/` separators and without a Windows verbatim prefix.
+priv fn normalize_path(path: str) -> str {
+    let norm = std.text.replace(path, "\\", "/")
+    for prefix in ["//?/UNC/", "//?/unc/"] {
+        if std.text.starts_with(norm, prefix) { return "//${norm[prefix.len..]}" }
+    }
+    if std.text.starts_with(norm, "//?/") { return norm[4..].clone() }
+    norm
+}
+
+priv fn starts_with_any(s: str, prefixes: [str]) -> bool {
+    for p in prefixes { if std.text.starts_with(s, p) { return true } }
+    false
+}
+
+/// `dir` without its trailing slashes.
+priv fn without_slashes(dir: str) -> str {
+    let end = dir.len
+    while end > 0 && dir.byte(end - 1) == '/' { end -= 1 }
+    dir[..end].clone()
+}
+
+priv fn is_macos_app_bundle_install(exe: str, home: str) -> bool {
+    if std.text.starts_with(exe, "/Applications/Enquadre.app/") { return true }
+    home.len > 0 && std.text.starts_with(exe, "${without_slashes(normalize_path(home))}/Applications/Enquadre.app/")
+}
+
+/// Pure install-method classification from platform, executable path, and environment context.
+pub fn detect_install_method(platform: Platform, exe: str, ctx: InstallContext) -> InstallMethod {
+    let norm = normalize_path(exe)
+    match platform {
+        .Linux => {
+            if ctx.flatpak_id.len > 0 || ctx.flatpak_info_exists || std.text.starts_with(norm, "/app/") { return .Flatpak }
+            if ctx.snap.len > 0 || std.text.starts_with(norm, "/snap/") { return .Snap }
+            if ctx.appimage.len > 0 { return .AppImage }
+            if std.text.contains(norm, "/linuxbrew/") || std.text.contains(norm, "/Cellar/") { return .HomebrewFormula }
+            let system = std.text.starts_with(norm, "/usr/") && !std.text.starts_with(norm, "/usr/local/")
+            if system || starts_with_any(norm, ["/bin/", "/sbin/", "/nix/store/", "/gnu/store/", "/run/current-system/"][..]) {
+                return .DistroPackage
+            }
+            .Direct
+        },
+        .MacOs => {
+            if std.text.contains(norm, "/Cellar/") { return .HomebrewFormula }
+            if std.text.contains(norm, "/Caskroom/") { return .HomebrewCask }
+            if ctx.homebrew_cask_present && is_macos_app_bundle_install(norm, ctx.home) { return .HomebrewCask }
+            if starts_with_any(norm, ["/nix/store/", "/opt/local/"][..]) { return .DistroPackage }
+            .Direct
+        },
+        .Windows => {
+            let lower = std.text.ascii_lower_str(norm)
+            for root in [ctx.scoop.clone(), ctx.scoop_global.clone()] {
+                let base = without_slashes(std.text.ascii_lower_str(std.text.replace(root, "\\", "/")))
+                if base.len > 0 && (std.text.starts_with(lower, "$base/apps/") || std.text.starts_with(lower, "$base/shims/")) {
+                    return .Scoop
+                }
+            }
+            if std.text.contains(lower, "/scoop/apps/enquadre/") || std.text.contains(lower, "/scoop/shims/") { return .Scoop }
+            .Direct
+        },
+    }
+}
+
+/// How this copy was installed, in Settings' words.
+@derive(Eq, Show, std.Json)
+pub struct InstallInfo {
+    pub method: InstallMethod
+    pub is_managed: bool
+    pub manager_name: Option<str>
+    pub upgrade_command: Option<str>
+}
+
+pub fn describe_install(platform: Platform, exe: str, ctx: InstallContext) -> InstallInfo {
+    let method = detect_install_method(platform, exe, ctx)
+    InstallInfo { method, is_managed: method.is_managed(), manager_name: method.manager_name(), upgrade_command: method.upgrade_command(ctx.flatpak_id) }
+}
+
+/// Release package format eligible for in-place updates on direct installs.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PackageKind {
+    WindowsInstaller
+    WindowsPortable
+    MacOsDmg
+    LinuxAppImage
+    LinuxTarball
+}
+
+/// The release package a copy updates from. `arch` is the release's name for the processor.
+@derive(Eq, Show, std.Json)
+pub struct Package {
+    pub kind: PackageKind
+    pub arch: str
+}
+
+/// Exact release asset filename of this package.
+pub fn Package.asset_name(p: Package, version: Version) -> str {
+    let v = version.text()
+    match p.kind {
+        .WindowsInstaller => "enquadre-$v-windows-${p.arch}-Setup.exe",
+        .WindowsPortable => "enquadre-$v-windows-${p.arch}-portable.zip",
+        .MacOsDmg => "enquadre-$v-macos-${p.arch}.dmg",
+        .LinuxAppImage => "enquadre-$v-linux-${p.arch}.AppImage",
+        .LinuxTarball => "enquadre-$v-linux-${p.arch}.tar.xz",
+    }
+}
+
+/// Returns the enclosing `*.app` bundle for `.../Foo.app/Contents/MacOS/Foo`.
+pub fn macos_app_bundle(exe: str) -> Option<str> {
+    let .Some(macos) = std.path.parent_view_in(.Posix, exe) else { return .None }
+    if (std.path.file_name_view_in(.Posix, macos) ?? "") != "MacOS" { return .None }
+    let .Some(contents) = std.path.parent_view_in(.Posix, macos) else { return .None }
+    if (std.path.file_name_view_in(.Posix, contents) ?? "") != "Contents" { return .None }
+    let .Some(bundle) = std.path.parent_view_in(.Posix, contents) else { return .None }
+    if (std.path.extension_view_in(.Posix, bundle) ?? "") != "app" { return .None }
+    .Some(bundle.to_owned())
+}
+
+/// True when macOS launched the bundle from a read-only App Translocation mount.
+pub fn is_app_translocated(path: str) -> bool { std.text.contains(normalize_path(path), "/AppTranslocation/") }
+
+/// Pure selection of the matching release package for an in-place update, or `.None` for managed
+/// builds, unsupported architectures, or macOS copies outside a writable app bundle. `cpu` is the
+/// target's name for the processor (`x86_64` or `aarch64`).
+pub fn detect_update_package(platform: Platform, cpu: str, method: InstallMethod, exe: str, has_windows_uninstaller: bool) -> Option<Package> {
+    if method.is_managed() || (cpu != "x86_64" && cpu != "aarch64") { return .None }
+    let arch = if cpu == "aarch64" { "arm64" } else if platform == .Linux { "amd64" } else { "x64" }
+    let kind: PackageKind = match platform {
+        .Windows => if has_windows_uninstaller { .WindowsInstaller } else { .WindowsPortable },
+        .MacOs => {
+            let .Some(bundle) = macos_app_bundle(exe) else { return .None }
+            if is_app_translocated(bundle) { return .None }
+            .MacOsDmg
+        },
+        .Linux => if method == .AppImage { .LinuxAppImage } else { .LinuxTarball },
+    }
+    .Some(Package { kind, arch })
+}

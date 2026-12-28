@@ -1,0 +1,839 @@
+/// Verified in-place installation as a sequence of actions for the host: lock, verify, download,
+/// stage, swap, clean up, then relaunch, or undo and report the error.
+///
+/// Nothing is fetched before the release's signature and version check out, and nothing installed
+/// is touched before the download matches its signed digest. The host runs each [[Action]] and
+/// answers with a [[Reply]]; every staging folder and mounted image is gone by the final action.
+namespace update
+
+/// What the host knows about the running copy. An unset variable is empty.
+@derive(Eq, Show, std.Json)
+pub struct Site {
+    pub platform: Platform
+    /// The target's name for the processor, such as `x86_64`.
+    pub cpu: str
+    pub method: InstallMethod
+    pub exe: str
+    /// Whether `Uninstall.exe` lies beside the executable.
+    pub has_uninstaller: bool
+    /// `APPIMAGE`.
+    pub appimage: str
+    /// The `updates` folder beside `settings.txt`.
+    pub updates_dir: str
+    /// `SystemRoot`.
+    pub system_root: str
+    /// `HOME`.
+    pub home: str
+    pub temp_dir: str
+    /// The HTTP user agent.
+    pub agent: str
+    /// This process, which the updated build waits for.
+    pub pid: u32
+}
+
+pub fn Site.package(s: Site) -> Option<Package> {
+    detect_update_package(s.platform, s.cpu, s.method, s.exe, s.has_uninstaller)
+}
+
+/// How to start the updated build or its installer right before this process exits.
+@derive(Eq, Show, std.Json)
+pub struct Launch {
+    pub program: str
+    pub args: Vec<str>
+    /// A last argument Windows must get without quotes, or empty.
+    pub raw_arg: str
+    pub env_remove: Vec<str>
+    /// The message for a failed start, to be followed by `: ` and the reason.
+    pub error: str
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Action {
+    /// Take the exclusive `update.lock` and keep it until this process exits or the update fails.
+    /// `Denied` when another process holds it; `Failed` carries the whole message.
+    Lock
+    /// Create a folder, with its missing parents if `parents`.
+    MakeDir { path: str, parents: bool }
+    /// Create an empty file with a random name. Answer with its `Path`.
+    MakeTempFile { dir: str, prefix: str, suffix: str }
+    /// Create a folder with a random name in the first of `dirs` that allows it and, unless that
+    /// is empty, lies on the volume of `same_volume_as`. Answer with its `Path`.
+    MakeTempDir { dirs: Vec<str>, prefix: str, same_volume_as: str }
+    /// Fetch `url` into `dest`, never more than `size` bytes, and answer `Downloaded`. Windows
+    /// asks `host` for `path`; the others run `program` with `args` and hash the file. `Failed`
+    /// carries the whole message.
+    Download { url: str, host: str, path: str, dest: str, size: u64, program: str, args: Vec<str> }
+    /// Run a program without a window and answer `Exited`. A `path_env` that isn't empty is its `PATH`.
+    Run { program: str, args: Vec<str>, path_env: str }
+    /// Answer with what is at `path` as `Found`. `follow` looks through a symbolic link.
+    Inspect { path: str, follow: bool }
+    /// Give `to` the mode of `from` (`0o755` if that can't be read) and the user every right.
+    CopyMode { from: str, to: str }
+    /// Move a file, replacing `to`.
+    Rename { from: str, to: str }
+    /// Exchange two folders in one step (`renamex_np` with `RENAME_SWAP`). `Denied` when the user
+    /// lacks permission.
+    SwapFolders { a: str, b: str }
+    Copy { from: str, to: str }
+    /// Delete a file or a folder with all it holds, if there.
+    Remove { path: str }
+    /// The update is in place: start `launch` and exit.
+    Finish { launch: Launch }
+    /// The update failed and the installed copy is as it was.
+    Fail { error: str }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FileKind {
+    Missing
+    File
+    Folder
+    Other
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Reply {
+    Done
+    Path { path: str }
+    Downloaded { bytes: u64, sha256: str }
+    /// `output` is what the program wrote to its error output, then a newline and its standard
+    /// output if there is any.
+    Exited { ok: bool, output: str }
+    Found { kind: FileKind, bytes: u64 }
+    /// Not permitted, or already locked.
+    Denied { error: str }
+    Failed { error: str }
+}
+
+/// The action whose reply is due.
+@derive(Copy, Eq, Show)
+priv enum Step {
+    Lock
+    SetupDir
+    SetupFile
+    SetupDownload
+    SetupClear
+    SetupPlace
+    ZipStage
+    ZipDownload
+    ZipFolder
+    ZipUnpack
+    ZipCheck
+    ZipClear
+    ZipSetAside
+    ZipPlace
+    ZipRestore
+    AppTeam
+    AppTarget
+    AppCaches
+    AppStage
+    AppDownload
+    AppMountFolder
+    AppMount
+    AppCheck
+    AppVerify
+    AppIdentity
+    AppCopy
+    AppTrust
+    AppSwap
+    AppClear
+    AppAdmin
+    AppTouch
+    ImageFile
+    ImageDownload
+    ImageMode
+    ImagePlace
+    TarStage
+    TarDownload
+    TarFolder
+    TarTool
+    TarFallbackTool
+    TarUnpack
+    TarBinary
+    TarLooseBinary
+    TarMode
+    TarPlace
+    LicenseNew
+    LicenseOld
+    LicenseCopy
+    Detach
+    ForceDetach
+    Clean
+    Over
+}
+
+/// One update from start to end. Begin with [[Installer.start]], then pass each reply to
+/// [[Installer.next]] until it answers `Finish` or `Fail`.
+pub struct Installer {
+    config: Config
+    current: Version
+    release: Release
+    site: Site
+    step: Step
+    arch: str
+    asset: ReleaseAsset
+    digest: str
+    /// The executable, AppImage or bundle being replaced, and its folder.
+    target: str
+    folder: str
+    /// The temporary file or folder to remove at the end.
+    stage: str
+    /// The disk image to detach at the end.
+    mount: str
+    /// The unpacked replacement.
+    fresh: str
+    /// The signing team of the installed app.
+    team: str
+    license: str
+    problem: str
+    outcome: Option<Launch>
+}
+
+pub fn Installer.new(config: Config, current: Version, release: Release, site: Site) -> Installer {
+    Installer {
+        config: config.clone()
+        current: current.clone()
+        release: release.clone()
+        site: site.clone()
+        step: .Lock
+        arch: ""
+        asset: ReleaseAsset { name: "", url: "", size: 0 }
+        digest: ""
+        target: ""
+        folder: ""
+        stage: ""
+        mount: ""
+        fresh: ""
+        team: ""
+        license: ""
+        problem: ""
+        outcome: .None
+    }
+}
+
+/// The first action.
+pub fn Installer.start(mut i: Installer) -> Action {
+    if !i.config.is_enabled() { return stop(mut i, "Updates are not set up in this build.") }
+    expect(mut i, .Lock, .Lock)
+}
+
+priv fn expect(mut i: Installer, step: Step, move action: Action) -> Action {
+    i.step = step
+    action
+}
+
+/// Fails with `problem` after cleaning up.
+priv fn stop(mut i: Installer, problem: str) -> Action {
+    i.problem = if problem.len > 0 { problem.clone() } else { "The update failed." }
+    clean_up(mut i)
+}
+
+priv fn stop_with(mut i: Installer, what: str, reply: Reply) -> Action { stop(mut i, "$what: ${reply.trouble()}") }
+
+/// Succeeds after cleaning up.
+priv fn succeed(mut i: Installer, move launch: Launch) -> Action {
+    i.outcome = .Some(launch)
+    clean_up(mut i)
+}
+
+/// The next cleanup action, or the final one once nothing is left.
+priv fn clean_up(mut i: Installer) -> Action {
+    if i.mount.len > 0 { return detach(mut i) }
+    if i.stage.len > 0 {
+        let path = i.stage.clone()
+        i.stage = ""
+        return expect(mut i, .Clean, .Remove { path })
+    }
+    i.step = .Over
+    match i.outcome {
+        .Some(launch) => .Finish { launch: launch.clone() },
+        .None => .Fail { error: i.problem.clone() },
+    }
+}
+
+priv fn detach(mut i: Installer) -> Action {
+    let args: Vec<str> = ["detach", "-quiet", i.mount.clone()]
+    expect(mut i, .Detach, run("/usr/bin/hdiutil", args))
+}
+
+priv fn run(program: str, move args: Vec<str>) -> Action { .Run { program: program.clone(), args, path_env: "" } }
+
+/// Whether the action worked.
+priv fn Reply.is_ok(r: Reply) -> bool {
+    match r {
+        .Done => true,
+        .Exited { ok, .. } => ok,
+        .Path { .. } | .Downloaded { .. } | .Found { .. } => true,
+        .Denied { .. } | .Failed { .. } => false,
+    }
+}
+
+/// The reason a reply is not the one expected.
+priv fn Reply.trouble(r: Reply) -> str {
+    match r {
+        .Denied { error } | .Failed { error } => error.clone(),
+        .Done | .Exited { .. } | .Path { .. } | .Downloaded { .. } | .Found { .. } => "unexpected reply",
+    }
+}
+
+/// Whether the program could not even start.
+priv fn Reply.is_unstarted(r: Reply) -> bool { !(r is .Exited { .. }) }
+
+priv fn Reply.made_path(r: Reply) -> Option<str> {
+    if r is .Path { path } && path.len > 0 { .Some(path.clone()) } else { .None }
+}
+
+/// Whether the reply is a real file with something in it.
+priv fn Reply.is_full_file(r: Reply) -> bool {
+    if r is .Found { kind, bytes } { kind == .File && bytes > 0 } else { false }
+}
+
+priv fn Reply.is_kind(r: Reply, want: FileKind) -> bool {
+    if r is .Found { kind, .. } { kind == want } else { false }
+}
+
+priv fn join(i: Installer, dir: str, name: str) -> str { std.path.join_in(i.site.platform.flavor(), dir, name) }
+
+priv fn Platform.flavor(p: Platform) -> std.path.PathFlavor { if p == .Windows { .Windows } else { .Posix } }
+
+/// Checks the release and starts the update for this kind of install.
+priv fn begin(mut i: Installer) -> Action {
+    if !is_stable_update(i.current, i.release.version) { return stop(mut i, "No newer stable release is available.") }
+    let .Some(key) = i.config.key() else {
+        return stop(mut i, "This build does not have an update signing key. Download the release manually.")
+    }
+    let .Some(package) = i.site.package() else {
+        return stop(mut i, "Automatic updates are not available for this installation.")
+    }
+    let .Some(manifest) = i.release.manifest.clone() else {
+        return stop(mut i, "This release does not include a signed update manifest.")
+    }
+    let name = package.asset_name(i.release.version)
+    let .Some(asset) = manifest.asset(name) else { return stop(mut i, "Release does not include $name.") }
+    // Verify the signature and version binding before making any download request.
+    let digest = verify_signed_sums(key, i.release.version, manifest.sha256sums, manifest.sha256sums_sig, name) catch { e => {
+        return stop(mut i, e.message)
+    } }
+    i.asset = asset
+    i.digest = digest
+    i.arch = package.arch.clone()
+    match package.kind {
+        .WindowsInstaller => begin_setup(mut i),
+        .WindowsPortable => begin_zip(mut i),
+        .MacOsDmg => begin_app(mut i),
+        .LinuxAppImage => begin_image(mut i),
+        .LinuxTarball => begin_tar(mut i),
+    }
+}
+
+/// Remembers what to replace. False when it has no folder.
+priv fn aim(mut i: Installer, target: str) -> bool {
+    let .Some(folder) = std.path.parent_view_in(i.site.platform.flavor(), target) else { return false }
+    i.folder = folder.to_owned()
+    i.target = target.clone()
+    true
+}
+
+/// A staging folder beside the target proves write access and guarantees same-volume renames.
+priv fn stage_beside(mut i: Installer, step: Step) -> Action {
+    let dirs: Vec<str> = [i.folder.clone()]
+    expect(mut i, step, .MakeTempDir { dirs, prefix: ".enquadre-update-", same_volume_as: "" })
+}
+
+priv fn cannot_write(mut i: Installer, reply: Reply) -> Action {
+    let folder = i.folder.clone()
+    stop(mut i, "Cannot write to $folder: ${reply.trouble()}. Open the release page instead.")
+}
+
+priv fn download(mut i: Installer, step: Step, dest: str) -> Action {
+    let url = i.asset.url.clone()
+    let size = i.asset.size
+    if !i.config.is_download_url(url) { return stop(mut i, "Update download URL is outside Enquadre's GitHub Releases.") }
+    if size == 0 || size > MAX_ASSET_BYTES { return stop(mut i, "Update download size is out of bounds.") }
+    let .Some(address) = https_address(url) else { return stop(mut i, "Unexpected update host.") }
+    let program = curl_program(i.site.platform)
+    let args = download_args(i.site.agent, url, dest, size)
+    expect(mut i, step, .Download { url, host: address.host, path: address.path, dest: dest.clone(), size, program, args })
+}
+
+/// Why the download can't be used, or `.None` when it is exactly the signed file.
+priv fn download_problem(i: Installer, reply: Reply) -> Option<str> {
+    match reply {
+        .Downloaded { bytes, sha256 } => {
+            if bytes == i.asset.size && std.text.ascii_lower_str(sha256) == i.digest { return .None }
+            .Some("Downloaded update failed checksum verification.")
+        },
+        .Denied { error } | .Failed { error } => .Some(error.clone()),
+        .Done | .Exited { .. } | .Path { .. } | .Found { .. } => .Some("Could not download the update."),
+    }
+}
+
+/// Answers the last action's reply with the next action. After `Finish` or `Fail` it repeats that.
+pub fn Installer.next(mut i: Installer, reply: Reply) -> Action {
+    match i.step {
+        .Lock => {
+            if reply is .Denied { .. } { return stop(mut i, "An update is already in progress.") }
+            if !reply.is_ok() { return stop(mut i, reply.trouble()) }
+            begin(mut i)
+        },
+        .SetupDir | .SetupFile | .SetupDownload | .SetupClear | .SetupPlace => next_setup(mut i, reply),
+        .ZipStage | .ZipDownload | .ZipFolder | .ZipUnpack | .ZipCheck | .ZipClear | .ZipSetAside | .ZipPlace | .ZipRestore => next_zip(mut i, reply),
+        .AppTeam | .AppTarget | .AppCaches | .AppStage | .AppDownload | .AppMountFolder | .AppMount | .AppCheck | .AppVerify | .AppIdentity => next_app_check(mut i, reply),
+        .AppCopy | .AppTrust | .AppSwap | .AppClear | .AppAdmin | .AppTouch => next_app_swap(mut i, reply),
+        .ImageFile | .ImageDownload | .ImageMode | .ImagePlace => next_image(mut i, reply),
+        .TarStage | .TarDownload | .TarFolder | .TarTool | .TarFallbackTool | .TarUnpack | .TarBinary | .TarLooseBinary | .TarMode | .TarPlace => next_tar(mut i, reply),
+        .LicenseNew | .LicenseOld | .LicenseCopy => next_license(mut i, reply),
+        .Detach => {
+            if !(reply is .Exited { ok, .. } && ok) {
+                let args: Vec<str> = ["detach", "-force", "-quiet", i.mount.clone()]
+                return expect(mut i, .ForceDetach, run("/usr/bin/hdiutil", args))
+            }
+            after_detach(mut i)
+        },
+        .ForceDetach => after_detach(mut i),
+        .Clean | .Over => clean_up(mut i),
+    }
+}
+
+// ---- Windows ------------------------------------------------------------------------------------
+
+/// The running executable's name with `.old` added, beside it.
+pub fn portable_backup_path(exe: str) -> str { "$exe.old" }
+
+/// NSIS takes the folder unquoted to the end of the line, so quotes and line breaks can't pass.
+pub fn is_nsis_install_dir(dir: str) -> bool {
+    let bytes: [u8] = dir
+    for b in bytes { if b == 0 || b == '\r' || b == '\n' || b == '"' { return false } }
+    dir.len > 0
+}
+
+priv fn begin_setup(mut i: Installer) -> Action {
+    let exe = i.site.exe.clone()
+    if !aim(mut i, exe) { return stop(mut i, "Could not determine install directory.") }
+    if !is_nsis_install_dir(i.folder) { return stop(mut i, "Install folder path contains unsupported characters.") }
+    let path = i.site.updates_dir.clone()
+    expect(mut i, .SetupDir, .MakeDir { path, parents: true })
+}
+
+priv fn next_setup(mut i: Installer, reply: Reply) -> Action {
+    match i.step {
+        .SetupDir => {
+            if !reply.is_ok() { return stop_with(mut i, "Could not create update folder", reply) }
+            let dir = i.site.updates_dir.clone()
+            expect(mut i, .SetupFile, .MakeTempFile { dir, prefix: "setup-", suffix: ".tmp" })
+        },
+        .SetupFile => {
+            let .Some(path) = reply.made_path() else { return stop_with(mut i, "Could not create temporary update file", reply) }
+            i.stage = path.clone()
+            download(mut i, .SetupDownload, path)
+        },
+        .SetupDownload => {
+            if download_problem(i, reply) is .Some(problem) { return stop(mut i, problem) }
+            i.fresh = join(i, i.site.updates_dir, "enquadre-${i.release.version.text()}-Setup.exe")
+            let path = i.fresh.clone()
+            expect(mut i, .SetupClear, .Remove { path })
+        },
+        .SetupClear => {
+            let from = i.stage.clone()
+            let to = i.fresh.clone()
+            expect(mut i, .SetupPlace, .Rename { from, to })
+        },
+        _ => {
+            if !reply.is_ok() { return stop_with(mut i, "Could not stage update installer", reply) }
+            i.stage = ""
+            let launch = Launch {
+                program: i.fresh.clone()
+                args: ["/S", "/RELAUNCH"]
+                raw_arg: "/D=${i.folder}"
+                env_remove: []
+                error: "Could not start the update installer"
+            }
+            succeed(mut i, launch)
+        },
+    }
+}
+
+priv fn begin_zip(mut i: Installer) -> Action {
+    let exe = i.site.exe.clone()
+    if !aim(mut i, exe) { return stop(mut i, "Could not determine Enquadre folder.") }
+    stage_beside(mut i, .ZipStage)
+}
+
+/// Swaps the executable by way of a `.old` backup, so a running one can be replaced, and puts it
+/// back when the new one can't take its place.
+priv fn next_zip(mut i: Installer, reply: Reply) -> Action {
+    let extract = join(i, i.stage, "extract")
+    let backup = portable_backup_path(i.target)
+    let target = i.target.clone()
+    match i.step {
+        .ZipStage => {
+            let .Some(path) = reply.made_path() else { return cannot_write(mut i, reply) }
+            i.stage = path.clone()
+            let dest = join(i, path, "portable.zip")
+            download(mut i, .ZipDownload, dest)
+        },
+        .ZipDownload => {
+            if download_problem(i, reply) is .Some(problem) { return stop(mut i, problem) }
+            expect(mut i, .ZipFolder, .MakeDir { path: extract, parents: false })
+        },
+        .ZipFolder => {
+            if !reply.is_ok() { return stop_with(mut i, "Could not create extraction folder", reply) }
+            let root = if i.site.system_root.len > 0 { i.site.system_root.clone() } else { r"C:\Windows" }
+            let tar = join(i, join(i, root, "System32"), "tar.exe")
+            let args: Vec<str> = ["-xf", join(i, i.stage, "portable.zip"), "-C", extract]
+            expect(mut i, .ZipUnpack, run(tar, args))
+        },
+        .ZipUnpack => {
+            if reply.is_unstarted() { return stop_with(mut i, "Could not unpack update archive", reply) }
+            if !reply.is_ok() { return stop(mut i, "Could not unpack update archive.") }
+            i.fresh = join(i, extract, "Enquadre.exe")
+            let path = i.fresh.clone()
+            expect(mut i, .ZipCheck, .Inspect { path, follow: false })
+        },
+        .ZipCheck => {
+            if !reply.is_full_file() {
+                let missing = !(reply is .Found { .. }) || reply.is_kind(.Missing)
+                return stop(mut i, if missing { "Update archive did not contain Enquadre.exe." } else { "Update archive did not contain a valid Enquadre.exe." })
+            }
+            expect(mut i, .ZipClear, .Remove { path: backup })
+        },
+        .ZipClear => expect(mut i, .ZipSetAside, .Rename { from: target, to: backup }),
+        .ZipSetAside => {
+            if !reply.is_ok() { return stop_with(mut i, "Could not move current executable out of the way", reply) }
+            let from = i.fresh.clone()
+            expect(mut i, .ZipPlace, .Rename { from, to: target })
+        },
+        .ZipPlace => {
+            if !reply.is_ok() {
+                i.problem = "Could not put updated executable in place: ${reply.trouble()}"
+                return expect(mut i, .ZipRestore, .Rename { from: backup, to: target })
+            }
+            i.license = join(i, extract, "LICENSE.txt")
+            check_license(mut i)
+        },
+        _ => clean_up(mut i),
+    }
+}
+
+// ---- macOS --------------------------------------------------------------------------------------
+
+/// The `Identifier` and `TeamIdentifier` of `codesign -dv --verbose=2` output.
+@derive(Eq, Show)
+pub struct CodeIdentity {
+    pub identifier: Option<str>
+    pub team: Option<str>
+}
+
+pub fn parse_codesign_identity(output: str) -> CodeIdentity {
+    let found = CodeIdentity { identifier: .None, team: .None }
+    let at: u64 = 0
+    loop {
+        let .Some(line) = next_line(output, mut at) else { break }
+        let text = trimmed(line).to_owned()
+        if std.text.starts_with(text, "Identifier=") {
+            let value = trimmed(text[11..]).to_owned()
+            if value.len > 0 { found.identifier = .Some(value) }
+        } else if std.text.starts_with(text, "TeamIdentifier=") {
+            let value = trimmed(text[15..]).to_owned()
+            if value.len > 0 && value != "not set" { found.team = .Some(value) }
+        }
+    }
+    found
+}
+
+priv fn sh_quote(path: str) -> str { "'${std.text.replace(path, "'", r"'\''")}'" }
+
+pub fn applescript_escape(script: str) -> str { std.text.replace(std.text.replace(script, "\\", r"\\"), "\"", "\\\"") }
+
+/// A shell command that replaces `target` with `staged` using `backup` on the same volume and
+/// restores `backup` if moving `staged` into place fails.
+pub fn privileged_macos_swap_shell(staged: str, target: str, backup: str) -> str {
+    let s = sh_quote(staged)
+    let t = sh_quote(target)
+    let b = sh_quote(backup)
+    "mv -f $t $b && { mv -f $s $t || { mv -f $b $t; exit 1; }; } && rm -rf $b"
+}
+
+priv fn begin_app(mut i: Installer) -> Action {
+    let .Some(bundle) = macos_app_bundle(i.site.exe) else {
+        return stop(mut i, "Enquadre must run from an Enquadre.app bundle to update in place.")
+    }
+    if is_app_translocated(bundle) || !aim(mut i, bundle) { return stop(mut i, "Move Enquadre.app to Applications before updating.") }
+    expect(mut i, .AppTeam, codesign_identity(bundle))
+}
+
+priv fn codesign_identity(bundle: str) -> Action { run("/usr/bin/codesign", ["-dv", "--verbose=2", bundle.clone()]) }
+
+priv fn app_caches(i: Installer) -> str { join(i, i.site.home, "Library/Caches/Enquadre") }
+
+/// Downloads and mounts the disk image, then checks the app's Apple code signature, bundle
+/// identifier and signing team before anything is copied out.
+priv fn next_app_check(mut i: Installer, reply: Reply) -> Action {
+    let mount = join(i, i.stage, "mount")
+    let mounted_app = join(i, mount, "Enquadre.app")
+    let target = i.target.clone()
+    match i.step {
+        .AppTeam => {
+            if reply is .Exited { ok, output } && ok { i.team = parse_codesign_identity(output).team ?? "" }
+            expect(mut i, .AppTarget, .Inspect { path: target, follow: true })
+        },
+        .AppTarget => {
+            if !(reply is .Found { .. }) { return stop_with(mut i, "Could not inspect $target", reply) }
+            if reply.is_kind(.Missing) { return stop(mut i, "Could not inspect $target: it does not exist") }
+            if i.site.home.len == 0 { return stage_app(mut i) }
+            let path = app_caches(i)
+            expect(mut i, .AppCaches, .MakeDir { path, parents: true })
+        },
+        .AppCaches => stage_app(mut i),
+        .AppStage => {
+            let .Some(path) = reply.made_path() else {
+                return stop(mut i, "Could not create a staging folder on the same volume as Enquadre.app.")
+            }
+            i.stage = path.clone()
+            let dest = join(i, path, "Enquadre.dmg")
+            download(mut i, .AppDownload, dest)
+        },
+        .AppDownload => {
+            if download_problem(i, reply) is .Some(problem) { return stop(mut i, problem) }
+            expect(mut i, .AppMountFolder, .MakeDir { path: mount, parents: false })
+        },
+        .AppMountFolder => {
+            if !reply.is_ok() { return stop_with(mut i, "Could not prepare disk image mount", reply) }
+            let args: Vec<str> = ["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount, join(i, i.stage, "Enquadre.dmg")]
+            expect(mut i, .AppMount, run("/usr/bin/hdiutil", args))
+        },
+        .AppMount => {
+            if reply.is_unstarted() { return stop_with(mut i, "Could not mount update disk image", reply) }
+            if !reply.is_ok() { return stop(mut i, "Could not mount update disk image.") }
+            i.mount = mount
+            expect(mut i, .AppCheck, .Inspect { path: mounted_app, follow: false })
+        },
+        .AppCheck => {
+            if !reply.is_kind(.Folder) {
+                let missing = !(reply is .Found { .. }) || reply.is_kind(.Missing)
+                return stop(mut i, if missing { "Update disk image did not contain Enquadre.app." } else { "Update disk image did not contain a valid Enquadre.app bundle." })
+            }
+            expect(mut i, .AppVerify, run("/usr/bin/codesign", ["--verify", "--deep", "--strict", mounted_app]))
+        },
+        .AppVerify => {
+            if reply.is_unstarted() { return stop_with(mut i, "Could not verify macOS code signature", reply) }
+            if !reply.is_ok() { return stop(mut i, "Updated Enquadre.app failed macOS code signature verification.") }
+            expect(mut i, .AppIdentity, codesign_identity(mounted_app))
+        },
+        _ => {
+            if reply.is_unstarted() { return stop_with(mut i, "Could not inspect macOS code signature", reply) }
+            let identity = CodeIdentity { identifier: .None, team: .None }
+            if reply is .Exited { output, .. } { identity = parse_codesign_identity(output) }
+            if !reply.is_ok() { return stop(mut i, "Could not inspect macOS code signature.") }
+            if (identity.identifier ?? "") != i.config.bundle_id || i.config.bundle_id.len == 0 {
+                return stop(mut i, "Updated app bundle identifier does not match Enquadre.")
+            }
+            if i.team.len > 0 && (identity.team ?? "") != i.team {
+                return stop(mut i, "Updated app signing team does not match the installed app.")
+            }
+            i.fresh = join(i, i.stage, "Enquadre.app")
+            let args: Vec<str> = [mounted_app, i.fresh.clone()]
+            expect(mut i, .AppCopy, run("/usr/bin/ditto", args))
+        },
+    }
+}
+
+/// The bundle can only be swapped in one step on its own volume.
+priv fn stage_app(mut i: Installer) -> Action {
+    let dirs: Vec<str> = [i.folder.clone()]
+    if i.site.home.len > 0 { dirs.push(app_caches(i)) }
+    dirs.push(i.site.temp_dir.clone())
+    let same_volume_as = i.target.clone()
+    expect(mut i, .AppStage, .MakeTempDir { dirs, prefix: ".enquadre-update-", same_volume_as })
+}
+
+/// The image is gone: carry on with the copied app, or finish cleaning up.
+priv fn after_detach(mut i: Installer) -> Action {
+    i.mount = ""
+    if i.problem.len > 0 { return clean_up(mut i) }
+    let args: Vec<str> = ["-dr", "com.apple.quarantine", i.fresh.clone()]
+    expect(mut i, .AppTrust, run("/usr/bin/xattr", args))
+}
+
+/// Swaps the copied app in, asking for administrator rights only when the folder needs them.
+priv fn next_app_swap(mut i: Installer, reply: Reply) -> Action {
+    let staged = i.fresh.clone()
+    let target = i.target.clone()
+    match i.step {
+        .AppCopy => {
+            if reply.is_unstarted() { return stop_with(mut i, "Could not copy updated Enquadre.app", reply) }
+            if !reply.is_ok() { return stop(mut i, "Could not copy updated Enquadre.app.") }
+            detach(mut i)
+        },
+        .AppTrust => expect(mut i, .AppSwap, .SwapFolders { a: staged, b: target }),
+        .AppSwap => {
+            if reply is .Denied { .. } {
+                let shell = privileged_macos_swap_shell(staged, target, join(i, i.stage, "Enquadre.old.app"))
+                let script = "do shell script \"${applescript_escape(shell)}\" with administrator privileges"
+                return expect(mut i, .AppAdmin, run("/usr/bin/osascript", ["-e", script]))
+            }
+            if !reply.is_ok() { return stop_with(mut i, "Could not replace Enquadre.app", reply) }
+            // The staged path now holds the replaced bundle.
+            expect(mut i, .AppClear, .Remove { path: staged })
+        },
+        .AppAdmin => {
+            if reply.is_unstarted() { return stop_with(mut i, "Could not request administrator permission to update", reply) }
+            if !reply.is_ok() { return stop(mut i, "Administrator permission is required to replace Enquadre.app.") }
+            touch_app(mut i)
+        },
+        .AppClear => touch_app(mut i),
+        _ => relaunch(mut i),
+    }
+}
+
+/// Touching the bundle tells LaunchServices and Finder to refresh its version metadata.
+priv fn touch_app(mut i: Installer) -> Action {
+    let args: Vec<str> = [i.target.clone()]
+    expect(mut i, .AppTouch, run("/usr/bin/touch", args))
+}
+
+// ---- Linux --------------------------------------------------------------------------------------
+
+priv fn begin_image(mut i: Installer) -> Action {
+    let image = i.site.appimage.clone()
+    if image.len == 0 { return stop(mut i, "APPIMAGE path is not set.") }
+    if !aim(mut i, image) { return stop(mut i, "Could not determine AppImage folder.") }
+    let dir = i.folder.clone()
+    expect(mut i, .ImageFile, .MakeTempFile { dir, prefix: ".enquadre-update-", suffix: "" })
+}
+
+priv fn next_image(mut i: Installer, reply: Reply) -> Action {
+    let fresh = i.stage.clone()
+    let target = i.target.clone()
+    match i.step {
+        .ImageFile => {
+            let .Some(path) = reply.made_path() else { return cannot_write(mut i, reply) }
+            i.stage = path.clone()
+            download(mut i, .ImageDownload, path)
+        },
+        .ImageDownload => {
+            if download_problem(i, reply) is .Some(problem) { return stop(mut i, problem) }
+            expect(mut i, .ImageMode, .CopyMode { from: target, to: fresh })
+        },
+        .ImageMode => {
+            if !reply.is_ok() { return stop_with(mut i, "Could not set executable permissions on updated file", reply) }
+            expect(mut i, .ImagePlace, .Rename { from: fresh, to: target })
+        },
+        _ => {
+            if !reply.is_ok() { return stop_with(mut i, "Could not replace AppImage", reply) }
+            i.stage = ""
+            relaunch(mut i)
+        },
+    }
+}
+
+priv fn begin_tar(mut i: Installer) -> Action {
+    let exe = i.site.exe.clone()
+    if !aim(mut i, exe) { return stop(mut i, "Could not determine install folder.") }
+    stage_beside(mut i, .TarStage)
+}
+
+priv fn unpack_tar(mut i: Installer, tool: str) -> Action {
+    let args: Vec<str> = ["-xJf", join(i, i.stage, "release.tar.xz"), "--no-same-owner", "--no-same-permissions", "-C", join(i, i.stage, "extract")]
+    // Restrict PATH so tar's xz decompressor also resolves only from trusted system dirs.
+    expect(mut i, .TarUnpack, .Run { program: tool.clone(), args, path_env: "/usr/bin:/bin" })
+}
+
+priv fn next_tar(mut i: Installer, reply: Reply) -> Action {
+    let extract = join(i, i.stage, "extract")
+    let unpacked = join(i, extract, "enquadre-${i.release.version.text()}-linux-${i.arch}")
+    match i.step {
+        .TarStage => {
+            let .Some(path) = reply.made_path() else { return cannot_write(mut i, reply) }
+            i.stage = path.clone()
+            let dest = join(i, path, "release.tar.xz")
+            download(mut i, .TarDownload, dest)
+        },
+        .TarDownload => {
+            if download_problem(i, reply) is .Some(problem) { return stop(mut i, problem) }
+            expect(mut i, .TarFolder, .MakeDir { path: extract, parents: false })
+        },
+        .TarFolder => {
+            if !reply.is_ok() { return stop_with(mut i, "Could not create extraction folder", reply) }
+            expect(mut i, .TarTool, .Inspect { path: "/usr/bin/tar", follow: true })
+        },
+        .TarTool => {
+            if reply.is_kind(.File) { return unpack_tar(mut i, "/usr/bin/tar") }
+            expect(mut i, .TarFallbackTool, .Inspect { path: "/bin/tar", follow: true })
+        },
+        .TarFallbackTool => {
+            if reply.is_kind(.File) { return unpack_tar(mut i, "/bin/tar") }
+            stop(mut i, "System tar (/usr/bin/tar or /bin/tar) was not found.")
+        },
+        .TarUnpack => {
+            if reply.is_unstarted() { return stop_with(mut i, "Could not extract update archive", reply) }
+            if !reply.is_ok() { return stop(mut i, "Could not extract update archive.") }
+            i.fresh = join(i, unpacked, "Enquadre")
+            let path = i.fresh.clone()
+            expect(mut i, .TarBinary, .Inspect { path, follow: false })
+        },
+        .TarBinary | .TarLooseBinary => {
+            if reply.is_full_file() {
+                let from = i.target.clone()
+                let to = i.fresh.clone()
+                return expect(mut i, .TarMode, .CopyMode { from, to })
+            }
+            if i.step == .TarLooseBinary { return stop(mut i, "Update archive did not contain the Enquadre binary.") }
+            i.fresh = join(i, extract, "Enquadre")
+            let path = i.fresh.clone()
+            expect(mut i, .TarLooseBinary, .Inspect { path, follow: false })
+        },
+        .TarMode => {
+            if !reply.is_ok() { return stop_with(mut i, "Could not set executable permissions on updated file", reply) }
+            let from = i.fresh.clone()
+            let to = i.target.clone()
+            expect(mut i, .TarPlace, .Rename { from, to })
+        },
+        _ => {
+            if !reply.is_ok() { return stop_with(mut i, "Could not replace Enquadre binary", reply) }
+            i.license = join(i, unpacked, "LICENSE")
+            check_license(mut i)
+        },
+    }
+}
+
+// ---- shared endings -----------------------------------------------------------------------------
+
+/// Refreshes the license beside the executable, if both copies exist.
+priv fn check_license(mut i: Installer) -> Action {
+    let path = i.license.clone()
+    expect(mut i, .LicenseNew, .Inspect { path, follow: true })
+}
+
+priv fn next_license(mut i: Installer, reply: Reply) -> Action {
+    let from = i.license.clone()
+    let to = join(i, i.folder, if i.site.platform == .Windows { "LICENSE.txt" } else { "LICENSE" })
+    match i.step {
+        .LicenseNew => {
+            if !reply.is_kind(.File) { return relaunch(mut i) }
+            expect(mut i, .LicenseOld, .Inspect { path: to, follow: true })
+        },
+        .LicenseOld => {
+            if !reply.is_kind(.File) { return relaunch(mut i) }
+            expect(mut i, .LicenseCopy, .Copy { from, to })
+        },
+        _ => relaunch(mut i),
+    }
+}
+
+/// Ends with the updated build waiting for this process to exit.
+priv fn relaunch(mut i: Installer) -> Action {
+    let program = i.target.clone()
+    let pid = "${i.site.pid}"
+    let launch = Launch { program, args: ["--wait-pid", pid.clone()], raw_arg: "", env_remove: [], error: "Could not relaunch Enquadre" }
+    if i.site.platform == .MacOs {
+        launch.args = ["-n", launch.program.clone(), "--args", "--wait-pid", pid]
+        launch.program = "/usr/bin/open"
+    }
+    if i.site.platform == .Linux {
+        // Strip AppImage mount variables so a relaunched AppImage mounts its new payload cleanly
+        // instead of inheriting paths from the replaced instance.
+        launch.env_remove = ["APPIMAGE", "APPDIR", "ARGV0", "OWD", "ENQUADRE_REPORT_FD"]
+    }
+    succeed(mut i, launch)
+}

@@ -1,10 +1,186 @@
-/// Points and rectangles in image pixels, shared by every other package.
+/// The editable screenshot document: shapes kept as objects (so they can be selected, moved,
+/// restyled and reordered), orientation, crop and frame.
+///
+/// Coordinate spaces, all in image pixels:
+/// - source: the captured bitmap. Shapes are stored here, so rotating or flipping keeps them on
+///   the content they mark.
+/// - oriented: the source after flip then rotation. Crops live here, and every edit and hit test
+///   happens here, on shapes mapped with [[Orient.fwd]].
+/// - output: the cropped oriented image, offset by the frame padding when the frame is on.
+///
+/// The model follows edit.here's image document (MIT, Copyright (c) 2026 OpenCore).
+///
+/// This file: points, rectangles and arrowheads. `shape.blood`: shapes. `document.blood`: the
+/// document, its orientation and its layout.
 namespace model
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Default, std.Json)
 pub struct Pt {
     pub x: f32
     pub y: f32
 }
 
 pub fn pt(x: f32, y: f32) -> Pt { Pt { x, y } }
+
+pub fn Pt.add(a: Pt, b: Pt) -> Pt { pt(a.x + b.x, a.y + b.y) }
+
+pub fn Pt.sub(a: Pt, b: Pt) -> Pt { pt(a.x - b.x, a.y - b.y) }
+
+/// The distance from the origin.
+pub fn Pt.length(p: Pt) -> f32 { p.x.hypot(p.y) }
+
+/// A width and a height in pixels, which may be fractional (text, a zoomed image).
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct Size {
+    pub w: f32
+    pub h: f32
+}
+
+/// Axis-aligned rectangle with non-negative size.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct Rect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Whole pixels: `x1` and `y1` are one past the last column and row.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct PixelRect {
+    pub x0: u32
+    pub y0: u32
+    pub x1: u32
+    pub y1: u32
+}
+
+/// The rect with `a` and `b` as opposite corners.
+pub fn Rect.spanning(a: Pt, b: Pt) -> Rect {
+    Rect { x: a.x.min(b.x), y: a.y.min(b.y), w: (a.x - b.x).abs(), h: (a.y - b.y).abs() }
+}
+
+/// The rect at the origin that covers `size`.
+pub fn Rect.whole(size: Size) -> Rect { Rect { x: 0.0, y: 0.0, w: size.w, h: size.h } }
+
+/// The square from `fixed` towards `pointer`, as wide as the longer of the two distances.
+pub fn Rect.square(fixed: Pt, pointer: Pt) -> Rect {
+    let delta = pointer.sub(fixed)
+    let side = delta.x.abs().max(delta.y.abs())
+    Rect.spanning(fixed, fixed.add(pt(side.copysign(delta.x), side.copysign(delta.y))))
+}
+
+pub fn Rect.origin(r: Rect) -> Pt { pt(r.x, r.y) }
+
+pub fn Rect.center(r: Rect) -> Pt { pt(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+pub fn Rect.right(r: Rect) -> f32 { r.x + r.w }
+
+pub fn Rect.bottom(r: Rect) -> f32 { r.y + r.h }
+
+/// Top-left, top-right, bottom-right, bottom-left.
+pub fn Rect.corners(r: Rect) -> [Pt; 4] {
+    [pt(r.x, r.y), pt(r.right(), r.y), pt(r.right(), r.bottom()), pt(r.x, r.bottom())]
+}
+
+/// Whether `p` is inside the rect or within `pad` of it. The edges count.
+pub fn Rect.contains(r: Rect, p: Pt, pad: f32) -> bool {
+    p.x >= r.x - pad && p.x <= r.right() + pad && p.y >= r.y - pad && p.y <= r.bottom() + pad
+}
+
+pub fn Rect.offset(r: Rect, d: Pt) -> Rect { Rect { x: r.x + d.x, y: r.y + d.y, ..r } }
+
+/// The smallest rect that covers both.
+pub fn Rect.union(r: Rect, o: Rect) -> Rect {
+    let x = r.x.min(o.x)
+    let y = r.y.min(o.y)
+    Rect { x, y, w: r.right().max(o.right()) - x, h: r.bottom().max(o.bottom()) - y }
+}
+
+/// The rect with every side moved out by `by`.
+pub fn Rect.grow(r: Rect, by: f32) -> Rect {
+    Rect { x: r.x - by, y: r.y - by, w: r.w + 2.0 * by, h: r.h + 2.0 * by }
+}
+
+/// Whole-pixel rect clamped to `width` x `height`.
+pub fn Rect.pixels(r: Rect, width: u32, height: u32) -> PixelRect {
+    PixelRect {
+        x0: pixel(r.x, width)
+        y0: pixel(r.y, height)
+        x1: pixel(r.right(), width)
+        y1: pixel(r.bottom(), height)
+    }
+}
+
+/// `v` rounded and clamped to `0..=max`; NaN is 0.
+priv fn pixel(v: f32, max: u32) -> u32 { v.round().clamp(0.0, max.to_f32()).to_u32() }
+
+/// The rect with every side moved in by `by`, down to an empty rect.
+pub fn inset(r: Rect, by: f32) -> Rect {
+    Rect { x: r.x + by, y: r.y + by, w: (r.w - 2.0 * by).max(0.0), h: (r.h - 2.0 * by).max(0.0) }
+}
+
+/// Distance from `p` to the segment `a`-`b`.
+pub fn distance(p: Pt, a: Pt, b: Pt) -> f32 {
+    let d = b.sub(a)
+    let v = p.sub(a)
+    let length = d.x * d.x + d.y * d.y
+    let t: f32 = if length == 0.0 { 0.0 } else { ((v.x * d.x + v.y * d.y) / length).clamp(0.0, 1.0) }
+    (v.x - t * d.x).hypot(v.y - t * d.y)
+}
+
+/// An arrow's painted head: how far it reaches back from the tip and its triangle, tip first.
+@derive(Copy, Eq, Show)
+pub struct ArrowHead {
+    pub length: f32
+    pub corners: [Pt; 3]
+}
+
+/// Length and half width of a full-size arrowhead. The renderer and [[Shape.bounds]] share it.
+pub fn arrow_head(width: f32, scale: f32) -> (f32, f32) {
+    let length = (width * 4.0).max(10.0 * scale)
+    (length, length * 0.6)
+}
+
+/// How far the head's rounded border reaches past its triangle.
+pub fn arrow_head_edge(width: f32, scale: f32) -> f32 { (width / 6.0).max(0.5 * scale) }
+
+/// The head of an arrow of non-zero length.
+pub fn arrow_head_corners(from: Pt, to: Pt, width: f32, scale: f32) -> ArrowHead {
+    let d = to.sub(from)
+    let length = d.length()
+    let (head, half) = arrow_head(width, scale)
+    let head_length = head.min(length * 0.6)
+    let half = half * head_length / head
+    let cos = d.x / length
+    let sin = d.y / length
+    let base = pt(to.x - cos * head_length, to.y - sin * head_length)
+    ArrowHead {
+        length: head_length
+        corners: [to, pt(base.x - sin * half, base.y + cos * half), pt(base.x + sin * half, base.y - cos * half)]
+    }
+}
+
+/// Whether `p` touches the painted arrowhead triangle or its rounded border, within `tolerance`.
+pub fn hit_arrow_head(p: Pt, from: Pt, to: Pt, width: f32, tolerance: f32) -> bool {
+    if to.sub(from).length() == 0.0 { return false }
+    let corners = arrow_head_corners(from, to, width, 1.0).corners
+    let a = corners[0]
+    let b = corners[1]
+    let c = corners[2]
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    let head_box = Rect.spanning(a, b).union(Rect.spanning(a, c))
+    // Degenerate f32 triangles have zero signed area, where in_triangle accepts the whole line.
+    if area != 0.0 && head_box.contains(p, 0.0) && in_triangle(p, corners) { return true }
+    let reach = arrow_head_edge(width, 1.0) + tolerance
+    distance(p, a, b) <= reach || distance(p, b, c) <= reach || distance(p, c, a) <= reach
+}
+
+/// Whether `p` is inside the triangle or on its border, whichever way its corners turn.
+pub fn in_triangle(p: Pt, corners: [Pt; 3]) -> bool {
+    let d1 = side_of(p, corners[0], corners[1])
+    let d2 = side_of(p, corners[1], corners[2])
+    let d3 = side_of(p, corners[2], corners[0])
+    !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
+}
+
+priv fn side_of(p: Pt, u: Pt, v: Pt) -> f32 { (v.x - u.x) * (p.y - u.y) - (v.y - u.y) * (p.x - u.x) }

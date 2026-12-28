@@ -1,5 +1,98 @@
 /// Exports of the `media` package.
 namespace enquadre
 
-@export("enq_media_ready")
-pub fn media_ready() -> bool { media.ready() }
+/// Emits the WAV file of the shutter click (`done` false) or the done chime.
+@export("enq_media_cue")
+pub fn media_cue(
+    done: bool,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) {
+    let wav = media.synthesize(media_cue_of(done))
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, wav) }
+    }
+}
+
+@export("enq_media_wav_duration_us")
+pub fn media_wav_duration_us(wav: [u8]) -> u64 { media.wav_duration_us(wav) }
+
+priv fn media_cue_of(done: bool) -> media.Cue { if done { .Done } else { .Shutter } }
+
+/// The queue may be used from any thread, one call at a time.
+@export("enq_media_queue_new")
+pub fn media_queue_new() -> u64 { std.hot.box_new_shared<media.Queue>(media.Queue.new()) }
+
+@export("enq_media_queue_free")
+pub fn media_queue_free(handle: u64) -> bool { std.hot.try_box_drop<media.Queue>(handle) }
+
+@export("enq_media_queue_push")
+pub fn media_queue_push(handle: u64, done: bool) -> bool {
+    std.hot.try_with_box_mut<media.Queue, ()>(handle, { mut q => q.push(media_cue_of(done)) }) is .Some(_)
+}
+
+/// Takes the next cue: 0 when the queue is empty, 1 for a shutter, 2 for a chime, -1 for a bad
+/// handle. `wait_us` gets how long to wait before playing it.
+@export("enq_media_queue_next")
+pub fn media_queue_next(handle: u64, now_us: u64, mut wait_us: u64) -> i32 {
+    wait_us = 0
+    match std.hot.try_with_box_mut<media.Queue, Option<media.Turn>>(handle, { mut q => q.next(now_us) }) {
+        .None => -1,
+        .Some(.None) => 0,
+        .Some(.Some(turn)) => {
+            wait_us = turn.wait_us
+            if turn.cue == .Done { 2 } else { 1 }
+        },
+    }
+}
+
+/// The player took the cue. `playing_us` counts only when it `plays_on` in the background.
+@export("enq_media_queue_finish")
+pub fn media_queue_finish(handle: u64, done: bool, started_us: u64, now_us: u64, plays_on: bool, playing_us: u64) -> bool {
+    let playing = if plays_on { Option<u64>.Some(playing_us) } else { Option<u64>.None }
+    std.hot.try_with_box_mut<media.Queue, ()>(handle, { mut q => q.finish(media_cue_of(done), started_us, now_us, playing) }) is .Some(_)
+}
+
+@export("enq_media_queue_is_idle")
+pub fn media_queue_is_idle(handle: u64) -> bool {
+    std.hot.try_with_box<media.Queue, bool>(handle, { q => q.is_idle() }) ?? true
+}
+
+@export("enq_media_queue_flush")
+pub fn media_queue_flush(handle: u64, now_us: u64) -> u64 {
+    std.hot.try_with_box_mut<media.Queue, u64>(handle, { mut q => q.flush(now_us) }) ?? 0
+}
+
+/// Tone-maps an FP16 scRGB texture into the image of the whole desktop. `rotation` counts
+/// quarter turns. See [[media.tonemap_scrgb]].
+@export("enq_media_tonemap")
+pub fn media_tonemap(
+    src: [u8],
+    src_row_pitch: u64,
+    tex_w: u32,
+    tex_h: u32,
+    rotation: u32,
+    sdr_scale: f32,
+    desktop_left: i32,
+    desktop_top: i32,
+    desktop_width: u32,
+    desktop_height: u32,
+    monitor_left: i32,
+    monitor_top: i32,
+    monitor_width: u32,
+    monitor_height: u32,
+    bgra: bool,
+    mut dst: [u8],
+) -> bool {
+    let turned: media.Rotation = match rotation {
+        0 => .Identity,
+        1 => .Rotate90,
+        2 => .Rotate180,
+        3 => .Rotate270,
+        _ => return false,
+    }
+    let place = media.TargetRegion {
+        desktop_left, desktop_top, desktop_width, desktop_height, monitor_left, monitor_top, monitor_width, monitor_height
+    }
+    media.tonemap_scrgb(src, src_row_pitch, tex_w, tex_h, turned, sdr_scale, place, if bgra { .Bgra } else { .Rgba }, mut dst)
+}

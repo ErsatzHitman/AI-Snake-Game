@@ -1,0 +1,64 @@
+namespace capture
+
+test "bar layout places and hit tests buttons" {
+    let area = rect(0, 0, 1920, 1080)
+    for (buttons, scale) in [(Buttons.Labeled, 1.0f32), (Buttons.Labeled, 2.0f32), (Buttons.IconOnly, 1.5f32)] {
+        let layout = BarLayout.place(rect(200, 100, 600, 400), area, buttons, scale)
+        // Below the selection when room allows.
+        assert layout.frame.top > 400
+        for (r, action) in [(layout.copy, Action.Copy), (layout.save, .Save), (layout.edit, .Edit)] {
+            assert layout.button_at(at((r.left + r.right) / 2, (r.top + r.bottom) / 2)) == .Some(action)
+            assert r.clip(layout.frame) == r
+        }
+        assert layout.button_at(at(layout.frame.left - 1, layout.frame.top)) == .None
+        assert layout.button_at(at(layout.frame.left, layout.frame.bottom + 1)) == .None
+        assert layout.contains(at(layout.copy.right, layout.copy.top))
+    }
+    // A selection that touches the bottom edge has the bar inside its own bottom edge.
+    let bottom = BarLayout.place(rect(200, 700, 600, 1080), area, .Labeled, 1.0).frame
+    assert bottom.bottom <= 1080 && bottom.top < 1080
+}
+
+test "the bar goes under the selection's right edge and stays inside" {
+    let area = rect(0, 0, 1000, 500)
+    assert place_bar(rect(100, 100, 600, 300), 200, 40, 8, area) == at(400, 308)
+    assert place_bar(rect(0, 0, 50, 300), 200, 40, 8, area) == at(0, 308)
+    assert place_bar(rect(100, 100, 600, 452), 200, 40, 8, area) == at(400, 460)
+    assert place_bar(rect(100, 100, 600, 453), 200, 40, 8, area) == at(400, 405)
+    assert place_bar(rect(900, 0, 1000, 10), 200, 40, 8, area) == at(800, 18)
+    // On the display right of one 1000 px wide, with a menu bar.
+    let second = rect(1000, 30, 1800, 500)
+    assert place_bar(rect(900, 0, 1100, 10), 200, 40, 8, second) == at(1000, 30)
+    // Too small for the bar: its top left corner shows.
+    assert place_bar(rect(0, 0, 60, 20), 200, 40, 8, rect(0, 0, 60, 20)) == at(0, 0)
+}
+
+test "bar metrics" {
+    assert bar_size(.IconOnly) == (120.0, 40.0)
+    let (width, height) = bar_size(.Labeled)
+    // The labels' advances rounded up, between the paddings.
+    assert width == 36.0 + 34.0 + 26.0 + 3.0 * 53.0 + 4.0 + 8.0 && height == 40.0
+    let spans = button_spans(.Labeled)
+    assert spans[0] == Span { x: 4.0, width: 89.0 }
+    assert spans[2].x + spans[2].width + 4.0 == width
+}
+
+test "hex colors" {
+    assert format_hex(model.rgb(0xe07a95)) == "#E07A95"
+    assert format_hex(model.rgb(0x000fff)) == "#000FFF"
+}
+
+test "the marker stands out" {
+    assert marker_on(model.rgb(0xffffff)) == model.rgb(0x000000)
+    assert marker_on(model.rgb(0x202023)) == model.rgb(0xffffff)
+    // 140 is still dark.
+    assert marker_on(model.rgb(0x8c8c8c)) == model.rgb(0xffffff)
+    assert marker_on(model.rgb(0x8d8d8d)) == model.rgb(0x000000)
+}
+
+test "scales no display has" {
+    assert display_scale(1.25) == 1.25
+    assert display_scale(0.0) == 0.5 && display_scale(-3.0) == 0.5
+    assert display_scale(1.0 / 0.0) == 8.0
+    assert display_scale(0.0 / 0.0) == 1.0
+}

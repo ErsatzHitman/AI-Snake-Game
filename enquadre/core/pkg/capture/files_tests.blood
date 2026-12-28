@@ -1,0 +1,15 @@
+namespace capture
+
+test "free name skips taken names" {
+    assert free_name("shot", "png", { _ => false }) == "shot.png"
+    let taken: Vec<str> = ["shot.png", "shot (2).png"]
+    assert free_name("shot", "png", { name => taken.contains(name) }) == "shot (3).png"
+    assert free_name("shot", "jpg", { name => taken.contains(name) }) == "shot.jpg"
+    taken.push("shot.jpg")
+    assert free_name("shot", "jpg", { name => taken.contains(name) }) == "shot (2).jpg"
+}
+
+test "names keep the stem as it is" {
+    assert numbered_name("2026-11-27 13.42.15", "png", 1) == "2026-11-27 13.42.15.png"
+    assert numbered_name("Région (2)", "webp", 12) == "Région (2) (12).webp"
+}

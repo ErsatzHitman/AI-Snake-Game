@@ -1,5 +1,827 @@
 /// Exports of the `config` package.
+///
+/// Each takes its arguments as one JSON value (the settings file's text and a journal's events
+/// aside) and emits its answer as JSON, or as plain text where noted. Bad input gets false and no
+/// output.
 namespace enquadre
 
-@export("enq_config_ready")
-pub fn config_ready() -> bool { config.ready() }
+priv fn config_decode<T: std.Json>(json: [u8]) -> Option<T> {
+    let .Ok(text) = try std.text.from_utf8_slice(json) else { return .None }
+    (try std.json.decode<T>(text)).ok()
+}
+
+/// Emits the settings in the file's text, which need not be JSON or even UTF-8.
+@export("enq_config_parse")
+pub fn config_parse(text: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let settings = config.parse(std.text.from_utf8_lossy(text))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(settings))) } }
+    true
+}
+
+/// Emits text.
+@export("enq_config_format")
+pub fn config_format(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<config.Settings>(json) else { return false }
+    let answer = config.format(a)
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_file_text")
+pub fn config_file_text(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<config.Settings>(json) else { return false }
+    let answer = std.json.encode(config.file_text(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigTrigger {
+    platform: config.Platform
+    settings: config.Settings
+    trigger: config.Trigger
+}
+
+@export("enq_config_quick_actions")
+pub fn config_quick_actions(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigTrigger>(json) else { return false }
+    let answer = std.json.encode(a.settings.quick_actions(a.trigger))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigFolder {
+    platform: config.Platform
+    settings: config.Settings
+    home: str
+}
+
+@export("enq_config_configured_folder")
+pub fn config_configured_folder(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigFolder>(json) else { return false }
+    let answer = std.json.encode(a.settings.configured_folder(a.platform, a.home))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_save_folder")
+pub fn config_save_folder(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigFolder>(json) else { return false }
+    let answer = std.json.encode(a.settings.save_folder(a.platform, a.home))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigSettings {
+    platform: config.Platform
+    settings: config.Settings
+}
+
+@export("enq_config_folder_label")
+pub fn config_folder_label(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigSettings>(json) else { return false }
+    let answer = std.json.encode(a.settings.folder_label(a.platform))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_confirms")
+pub fn config_confirms(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigSettings>(json) else { return false }
+    let answer = std.json.encode(a.settings.confirms(a.platform))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigPath {
+    platform: config.Platform
+    path: str
+    home: str
+}
+
+@export("enq_config_expand_tilde")
+pub fn config_expand_tilde(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigPath>(json) else { return false }
+    let answer = std.json.encode(config.expand_tilde(a.platform, a.path, a.home))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigSaved {
+    platform: config.Platform
+    settings: config.Settings
+    path: str
+}
+
+priv fn config_recorded(a: ConfigSaved) -> config.Settings {
+    let settings = a.settings.clone()
+    settings.record_saved(a.platform, a.path)
+    settings
+}
+
+@export("enq_config_record_saved")
+pub fn config_record_saved(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigSaved>(json) else { return false }
+    let answer = std.json.encode(config_recorded(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigStep {
+    settings: config.Settings
+    quality: bool
+    up: bool
+}
+
+priv fn config_stepped(a: ConfigStep) -> config.Settings {
+    let settings = a.settings.clone()
+    if a.quality { settings.step_quality(a.up) } else { settings.step_delay(a.up) }
+    settings
+}
+
+@export("enq_config_step")
+pub fn config_step(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigStep>(json) else { return false }
+    let answer = std.json.encode(config_stepped(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+priv fn config_counted(s: config.Settings) -> config.Settings {
+    let settings = s.clone()
+    settings.count_export()
+    settings
+}
+
+@export("enq_config_count_export")
+pub fn config_count_export(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<config.Settings>(json) else { return false }
+    let answer = std.json.encode(config_counted(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigDelay {
+    asked: Option<str>
+    saved: u8
+}
+
+@export("enq_config_capture_delay")
+pub fn config_capture_delay(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigDelay>(json) else { return false }
+    let answer = std.json.encode(config.capture_delay(a.asked, a.saved))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigPlaces {
+    platform: config.Platform
+    places: config.Places
+}
+
+@export("enq_config_app_folder")
+pub fn config_app_folder(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigPlaces>(json) else { return false }
+    let answer = std.json.encode(config.app_folder(a.platform, a.places))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_text_editor")
+pub fn config_text_editor(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<config.Platform>(json) else { return false }
+    let answer = std.json.encode(config.text_editor(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_default_hotkey")
+pub fn config_default_hotkey(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<config.Platform>(json) else { return false }
+    let answer = std.json.encode(config.default_hotkey(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigPress {
+    platform: config.Platform
+    press: config.KeyPress
+}
+
+@export("enq_config_accelerator")
+pub fn config_accelerator(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigPress>(json) else { return false }
+    let answer = std.json.encode(config.accelerator(a.platform, a.press))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigKeys {
+    platform: config.Platform
+    keys: str
+}
+
+@export("enq_config_hotkey_label")
+pub fn config_hotkey_label(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigKeys>(json) else { return false }
+    let answer = std.json.encode(config.hotkey_label(a.platform, a.keys))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_main_accelerator")
+pub fn config_main_accelerator(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigSettings>(json) else { return false }
+    let answer = std.json.encode(config.main_accelerator(a.platform, a.settings))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigMainLabel {
+    platform: config.Platform
+    settings: config.Settings
+    key_name: Option<str>
+}
+
+@export("enq_config_main_label")
+pub fn config_main_label(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigMainLabel>(json) else { return false }
+    let answer = std.json.encode(config.main_label(a.platform, a.settings, a.key_name))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigVirtualKey {
+    key: config.VirtualKey
+    key_name: Option<str>
+}
+
+@export("enq_config_virtual_key_label")
+pub fn config_virtual_key_label(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigVirtualKey>(json) else { return false }
+    let answer = std.json.encode(config.virtual_key_label(a.key, a.key_name))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigTwoKeys {
+    platform: config.Platform
+    left: str
+    right: str
+}
+
+@export("enq_config_same_accelerator")
+pub fn config_same_accelerator(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigTwoKeys>(json) else { return false }
+    let answer = std.json.encode(config.same_accelerator(a.platform, a.left, a.right))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_quick_accelerator")
+pub fn config_quick_accelerator(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigTrigger>(json) else { return false }
+    let answer = std.json.encode(config.quick_accelerator(a.platform, a.settings, a.trigger))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_main_shortcut_problem")
+pub fn config_main_shortcut_problem(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigSettings>(json) else { return false }
+    let answer = std.json.encode(config.main_shortcut_problem(a.platform, a.settings))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigQuick {
+    platform: config.Platform
+    settings: config.Settings
+    trigger: config.Trigger
+    keys: str
+}
+
+@export("enq_config_shortcut_conflict")
+pub fn config_shortcut_conflict(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigQuick>(json) else { return false }
+    let answer = std.json.encode(config.shortcut_conflict(a.platform, a.settings, a.trigger, a.keys))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigMain {
+    platform: config.Platform
+    settings: config.Settings
+    keys: str
+}
+
+@export("enq_config_with_main_shortcut")
+pub fn config_with_main_shortcut(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigMain>(json) else { return false }
+    let answer = std.json.encode(config.with_main_shortcut(a.platform, a.settings, a.keys))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigOwn {
+    platform: config.Platform
+    settings: config.Settings
+    trigger: config.Trigger
+    keys: Option<str>
+}
+
+@export("enq_config_with_own_shortcut")
+pub fn config_with_own_shortcut(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigOwn>(json) else { return false }
+    let answer = std.json.encode(config.with_own_shortcut(a.platform, a.settings, a.trigger, a.keys))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_shortcut_taken")
+pub fn config_shortcut_taken(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigKeys>(json) else { return false }
+    let answer = std.json.encode(config.shortcut_taken(a.platform, a.keys))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigTaken {
+    platform: config.Platform
+    main: str
+    standing_in: Option<str>
+}
+
+@export("enq_config_main_taken")
+pub fn config_main_taken(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigTaken>(json) else { return false }
+    let answer = std.json.encode(config.main_taken(a.platform, a.main, a.standing_in))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_main_shortcut_hint")
+pub fn config_main_shortcut_hint(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<config.Settings>(json) else { return false }
+    let answer = std.json.encode(config.main_shortcut_hint(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_to_virtual_key")
+pub fn config_to_virtual_key(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<str>(json) else { return false }
+    let answer = std.json.encode(config.to_virtual_key(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_from_virtual_key")
+pub fn config_from_virtual_key(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<config.VirtualKey>(json) else { return false }
+    let answer = std.json.encode(config.from_virtual_key(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_parse_hotkey")
+pub fn config_parse_hotkey(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigKeys>(json) else { return false }
+    let answer = std.json.encode(config.parse_hotkey(a.platform, a.keys))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_native_key")
+pub fn config_native_key(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigKeys>(json) else { return false }
+    let answer = std.json.encode(config.native_key(a.platform, a.keys))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_command")
+pub fn config_command(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<config.Settings>(json) else { return false }
+    let answer = std.json.encode(a.command())
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_command_setting")
+pub fn config_command_setting(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<str>(json) else { return false }
+    let answer = std.json.encode(config.command_setting(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigShell {
+    platform: config.Platform
+    command: str
+    file: str
+}
+
+@export("enq_config_shell_line")
+pub fn config_shell_line(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigShell>(json) else { return false }
+    let answer = std.json.encode(config.shell_line(a.platform, a.command, a.file))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigOutcome {
+    ok: bool
+    output: str
+    errors: str
+}
+
+@export("enq_config_command_outcome")
+pub fn config_command_outcome(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigOutcome>(json) else { return false }
+    let answer = std.json.encode(config.command_outcome(a.ok, a.output, a.errors))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_command_failed")
+pub fn config_command_failed(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<str>(json) else { return false }
+    let answer = std.json.encode(config.command_failed(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_capture_stem")
+pub fn config_capture_stem(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<Option<config.LocalTime>>(json) else { return false }
+    let answer = std.json.encode(config.capture_stem(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigNumbered {
+    stem: str
+    ext: str
+    n: u32
+}
+
+@export("enq_config_numbered_name")
+pub fn config_numbered_name(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigNumbered>(json) else { return false }
+    let answer = std.json.encode(config.numbered_name(a.stem, a.ext, a.n))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigFile {
+    platform: config.Platform
+    path: str
+}
+
+@export("enq_config_file_name")
+pub fn config_file_name(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigFile>(json) else { return false }
+    let answer = std.json.encode(config.file_name(a.platform, a.path))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigScratch {
+    pid: u32
+    n: u64
+}
+
+@export("enq_config_scratch_folder")
+pub fn config_scratch_folder(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigScratch>(json) else { return false }
+    let answer = std.json.encode(config.scratch_folder(a.pid, a.n))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigSaveFailed {
+    platform: config.Platform
+    folder: str
+    error: str
+}
+
+@export("enq_config_save_failed")
+pub fn config_save_failed(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigSaveFailed>(json) else { return false }
+    let answer = std.json.encode(config.save_failed(a.platform, a.folder, a.error))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigArgs {
+    platform: config.Platform
+    args: Vec<str>
+}
+
+@export("enq_config_launch")
+pub fn config_launch(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigArgs>(json) else { return false }
+    let answer = std.json.encode(config.launch(a.platform, a.args))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigDesktop {
+    installation: config.Installation
+    trigger: config.Trigger
+}
+
+@export("enq_config_desktop_command")
+pub fn config_desktop_command(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigDesktop>(json) else { return false }
+    let answer = std.json.encode(config.desktop_command(a.installation, a.trigger))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigStartup {
+    onboarded: bool
+    shortcut_taken: bool
+}
+
+@export("enq_config_startup")
+pub fn config_startup(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigStartup>(json) else { return false }
+    let answer = std.json.encode(config.startup(a.onboarded, a.shortcut_taken))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigWelcome {
+    platform: config.Platform
+    wayland: bool
+}
+
+@export("enq_config_welcome")
+pub fn config_welcome(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigWelcome>(json) else { return false }
+    let answer = std.json.encode(config.welcome(a.platform, a.wayland))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigLog {
+    platform: config.Platform
+    request: config.LogRequest
+    folder: str
+    cwd: Option<str>
+}
+
+@export("enq_config_log_target")
+pub fn config_log_target(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigLog>(json) else { return false }
+    let answer = std.json.encode(config.log_target(a.platform, a.request, a.folder, a.cwd))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigRotate {
+    target: config.LogTarget
+    alone: bool
+    bytes: u64
+}
+
+@export("enq_config_should_rotate")
+pub fn config_should_rotate(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigRotate>(json) else { return false }
+    let answer = std.json.encode(config.should_rotate(a.target, a.alone, a.bytes))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigSession {
+    version: str
+    os: str
+    arch: str
+    path: str
+}
+
+@export("enq_config_session_detail")
+pub fn config_session_detail(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigSession>(json) else { return false }
+    let answer = std.json.encode(config.session_detail(a.version, a.os, a.arch, a.path))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigEvent {
+    pid: u32
+    role: str
+    event: config.Event
+}
+
+/// Emits text.
+@export("enq_config_event_line")
+pub fn config_event_line(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigEvent>(json) else { return false }
+    let answer = config.event_line(a.pid, a.role, a.event)
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigSpan {
+    duration_us: u64
+    threshold_us: u64
+}
+
+@export("enq_config_span_kind")
+pub fn config_span_kind(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigSpan>(json) else { return false }
+    let answer = std.json.encode(config.span_kind(a.duration_us, a.threshold_us))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigFrame {
+    stats: config.FrameStats
+    duration_us: u64
+}
+
+/// The totals after a frame, and what to log about it.
+@derive(std.Json)
+priv struct ConfigFrameAnswer {
+    stats: config.FrameStats
+    slow: bool
+    summary: Option<config.Summary>
+}
+
+priv fn config_framed(a: ConfigFrame) -> ConfigFrameAnswer {
+    let stats = a.stats
+    let (slow, summary) = stats.add(a.duration_us)
+    ConfigFrameAnswer { stats, slow, summary }
+}
+
+@export("enq_config_frame_add")
+pub fn config_frame_add(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigFrame>(json) else { return false }
+    let answer = std.json.encode(config_framed(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_ocr_size")
+pub fn config_ocr_size(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<config.ImageSize>(json) else { return false }
+    let answer = std.json.encode(config.ocr_size(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigFitted {
+    size: config.ImageSize
+    limit: u32
+}
+
+@export("enq_config_ocr_fitted")
+pub fn config_ocr_fitted(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigFitted>(json) else { return false }
+    let answer = std.json.encode(config.ocr_fitted(a.size, a.limit))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_ocr_text")
+pub fn config_ocr_text(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<Vec<str>>(json) else { return false }
+    let answer = std.json.encode(config.ocr_text(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_ocr_message")
+pub fn config_ocr_message(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<config.OcrProblem>(json) else { return false }
+    let answer = std.json.encode(config.ocr_message(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_paddle")
+pub fn config_paddle(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<config.Machine>(json) else { return false }
+    let answer = std.json.encode(config.paddle(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigPaddle {
+    paddle: config.Paddle
+    installed: bool
+}
+
+@export("enq_config_paddle_label")
+pub fn config_paddle_label(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigPaddle>(json) else { return false }
+    let answer = std.json.encode(a.paddle.label(a.installed))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_download_args")
+pub fn config_download_args(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<config.Download>(json) else { return false }
+    let answer = std.json.encode(a.curl_args())
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@derive(std.Json)
+priv struct ConfigVerify {
+    download: config.Download
+    bytes: u64
+    sha256: str
+}
+
+@export("enq_config_download_verifies")
+pub fn config_download_verifies(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<ConfigVerify>(json) else { return false }
+    let answer = std.json.encode(a.download.verifies(a.bytes, a.sha256))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+@export("enq_config_paddle_text")
+pub fn config_paddle_text(json: [u8], sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let .Some(a) = config_decode<str>(json) else { return false }
+    let answer = std.json.encode(config.paddle_text(a))
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(answer)) } }
+    true
+}
+
+/// Milliseconds until the star reminder may show, or -1 for never.
+@export("enq_config_star_wait")
+pub fn config_star_wait(exports: u32, answered: bool, idle_ms: u64) -> i64 {
+    if config.star_wait(exports, answered, idle_ms) is .Some(wait) { wait.to_i64() } else { -1 }
+}
+
+/// A journal for the process `pid` with the UTF-8 name `role`, or 0. Any thread may use it, one
+/// call at a time.
+@export("enq_config_journal_new")
+pub fn config_journal_new(pid: u32, role: [u8], capacity: u32) -> u64 {
+    std.hot.box_new_shared<config.Journal>(config.Journal.new(pid, std.text.from_utf8_lossy(role), capacity))
+}
+
+@export("enq_config_journal_free")
+pub fn config_journal_free(handle: u64) -> bool { std.hot.try_box_drop<config.Journal>(handle) }
+
+/// Queues an event given as JSON. True when the writer must be woken for it.
+@export("enq_config_journal_record")
+pub fn config_journal_record(handle: u64, json: [u8]) -> bool {
+    let .Some(event) = config_decode<config.Event>(json) else { return false }
+    std.hot.try_with_box_mut<config.Journal, bool>(handle, { mut j => j.record(event) }) ?? false
+}
+
+/// Accepts no more events; with `abandon` it also forgets the queued ones.
+@export("enq_config_journal_close")
+pub fn config_journal_close(handle: u64, abandon: bool) -> bool {
+    std.hot.try_with_box_mut<config.Journal, ()>(handle, { mut j => if abandon { j.abandon() } else { j.close() } }) is .Some(_)
+}
+
+/// Emits what to write at this moment.
+@export("enq_config_journal_write")
+pub fn config_journal_write(handle: u64, ts_us: u64, mono_us: u64, sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>, context: Option<std.ffi.MutPtr<()>>) -> bool {
+    let at = config.Moment { ts_us, mono_us }
+    let .Some(writes) = std.hot.try_with_box_mut<config.Journal, config.Writes>(handle, { mut j => j.write(at) }) else { return false }
+    provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(writes))) } }
+    true
+}

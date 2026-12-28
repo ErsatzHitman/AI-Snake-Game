@@ -1,0 +1,511 @@
+/// Text layout and glyphs: Inter SemiBold from the bundled font, and lines the host shaped with
+/// the system's fonts when Inter lacks one of their characters.
+namespace render
+
+/// Line height as a multiple of the font size.
+pub const LINE_HEIGHT: f32 = 1.25
+/// A glyph box larger than this many pixels is not drawn.
+const MAX_GLYPH_PIXELS: f32 = 67_108_864.0
+/// Host lines kept, by the size of their bitmaps. Resizing text asks for a new set per size.
+const MAX_LINE_BYTES: u64 = 268_435_456
+
+/// The annotation font and the lines the host drew for it.
+///
+/// Sizes are what the original's rasterizer calls the pixel scale: the height of the font's
+/// ascent and descent together, not of its em square.
+pub struct Text {
+    pub font: Font
+    priv lines: Vec<HostLine>
+    priv line_bytes: u64
+}
+
+/// One line of text shaped with the system's fonts.
+pub struct HostLine {
+    pub line: str
+    pub size: f32
+    pub width: f32
+    /// Left to right.
+    pub glyphs: Vec<HostGlyph>
+}
+
+pub struct HostGlyph {
+    /// UTF-8 offset of its first character in the line.
+    pub index: u64
+    /// The pen position, relative to the line's left end and baseline.
+    pub x: f32
+    pub y: f32
+    /// The bitmap's corner, relative to the pen position rounded down.
+    pub left: i32
+    pub top: i32
+    pub width: u32
+    pub height: u32
+    /// Whether `pixels` holds straight RGBA, for an emoji, instead of one coverage byte per pixel.
+    pub color: bool
+    pub pixels: Vec<u8>
+}
+
+/// What the host sends for a [[HostLine]]: the glyphs' bitmaps follow each other in one buffer.
+@derive(std.Json)
+priv struct LineHeader {
+    line: str
+    size: f32
+    width: f32
+    glyphs: Vec<GlyphHeader>
+}
+
+@derive(Copy, std.Json)
+priv struct GlyphHeader {
+    index: u64
+    x: f32
+    y: f32
+    left: i32
+    top: i32
+    width: u32
+    height: u32
+    /// Four bytes per pixel instead of one.
+    color: bool
+}
+
+/// Reads a line from its JSON header and the bitmaps of its glyphs. `None` when they don't match.
+pub fn HostLine.read(json: str, pixels: [u8]) -> Option<HostLine> {
+    let .Ok(header) = try std.json.decode<LineHeader>(json) else { return .None }
+    let out = HostLine { line: header.line.clone(), size: header.size, width: header.width, glyphs: [] }
+    let at: u64 = 0
+    for g in header.glyphs {
+        // Two 32-bit sides can't overflow 64 bits, but their bytes could.
+        let count = g.width.to_u64() * g.height.to_u64()
+        if count > MAX_LINE_BYTES { return .None }
+        let bytes = if g.color { count * 4 } else { count }
+        if bytes > pixels.len() - at { return .None }
+        out.glyphs.push(HostGlyph {
+            index: g.index
+            x: g.x
+            y: g.y
+            left: g.left
+            top: g.top
+            width: g.width
+            height: g.height
+            color: g.color
+            pixels: pixels[at..at + bytes].to_vec()
+        })
+        at += bytes
+    }
+    if at == pixels.len() { .Some(move out) } else { .None }
+}
+
+/// A line the host should shape: `em` is the size of the em square to shape it at.
+@derive(Eq, Show, std.Json)
+pub struct LineRequest {
+    pub line: str
+    pub size: f32
+    pub em: f32
+}
+
+pub fn Text.new(move font: Font) -> Text { Text { font: move font, lines: [], line_bytes: 0 } }
+
+/// Whether Inter has a glyph for every character in `line`.
+pub fn Text.covers(t: Text, line: str) -> bool {
+    for c in line.chars() {
+        if t.font.glyph(c) == 0 { return false }
+    }
+    true
+}
+
+/// The lines of `text` that need the system's fonts and that [[Text.provide]] has not had yet.
+/// Until it has, their unknown characters draw as Inter's box for a missing glyph.
+pub fn Text.missing(t: Text, text: str, font_size: f32) -> Vec<LineRequest> {
+    let out: Vec<LineRequest> = []
+    if !(font_size > 0.0) || !font_size.is_finite() { return out }
+    for line in text.split("\n") {
+        if t.covers(line) || t.host_line(line, font_size) is .Some(_) { continue }
+        if out.view_of().any({ r => r.line == line }) { continue }
+        let em = font_size * t.font.units_per_em / t.font.height()
+        out.push(LineRequest { line: line.clone(), size: font_size, em })
+    }
+    out
+}
+
+/// Keeps a line the host shaped for a [[LineRequest]]. False when its bitmaps don't fit their
+/// sizes. A line without glyphs is fine: it says the system can't draw it either.
+pub fn Text.provide(mut t: Text, move line: HostLine) -> bool {
+    if !(line.size > 0.0) || !(line.width >= 0.0) || !line.width.is_finite() { return false }
+    let bytes: u64 = 0
+    for g in line.glyphs {
+        let n = g.width.to_u64() * g.height.to_u64()
+        let fits = if g.color { g.pixels.len() % 4 == 0 && g.pixels.len() / 4 == n } else { g.pixels.len() == n }
+        if !fits || !g.x.is_finite() || !g.y.is_finite() { return false }
+        bytes += g.pixels.len()
+    }
+    let i: u64 = 0
+    while i < t.lines.len() {
+        let same = t.lines[i].line == line.line && t.lines[i].size == line.size
+        // Drop the line this one replaces, and the oldest ones when there are too many.
+        if same || t.line_bytes + bytes > MAX_LINE_BYTES {
+            for g in t.lines[i].glyphs { t.line_bytes -= g.pixels.len() }
+            let _ = t.lines.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+    t.line_bytes += bytes
+    t.lines.push(move line)
+    true
+}
+
+priv fn Text.host_line(t: Text, line: str, size: f32) -> Option<u64> {
+    for i in 0..t.lines.len() {
+        if t.lines[i].size == size && t.lines[i].line == line { return .Some(i) }
+    }
+    .None
+}
+
+/// The line to draw with the system's fonts. A line without glyphs falls back to Inter.
+priv fn shaped(t: Text, line: str, size: f32) -> Option<u64> {
+    if t.lines.is_empty() || t.covers(line) { return .None }
+    let .Some(i) = t.host_line(line, size) else { return .None }
+    if t.lines[i].glyphs.is_empty() { .None } else { .Some(i) }
+}
+
+/// Walks a line in Inter: `visit` gets each character's offset, its glyph, the pen position
+/// before it and its advance, and stops the walk by returning false. The result is the pen
+/// position after the last character visited.
+priv fn Text.walk(t: Text, line: str, size: f32, visit: (u64, u32, f32, f32) -> bool) -> f32 {
+    let scale = size / t.font.height()
+    let x: f32 = 0.0
+    let previous: Option<u32> = .None
+    let at: u64 = 0
+    while at < line.len() {
+        let c = std.text.decode_char(line, at)
+        let glyph = t.font.glyph(c.c)
+        if previous is .Some(p) { x += scale * t.font.kerning(p, glyph) }
+        let advance = scale * t.font.advance(glyph)
+        if !visit(at, glyph, x, advance) { return x }
+        x += advance
+        previous = .Some(glyph)
+        at += c.len
+    }
+    x
+}
+
+priv fn Text.line_width(t: Text, line: str, size: f32) -> f32 {
+    if shaped(t, line, size) is .Some(i) { return t.lines[i].width }
+    t.walk(line, size, { _, _, _, _ => true })
+}
+
+/// Where the character at `offset` starts.
+priv fn Text.line_x(t: Text, line: str, offset: u64, size: f32) -> f32 {
+    if shaped(t, line, size) is .Some(i) {
+        for g in t.lines[i].glyphs {
+            if g.index >= offset { return g.x }
+        }
+        return t.lines[i].width
+    }
+    t.walk(line, size, { at, _, _, _ => at < offset })
+}
+
+/// The offset of the character boundary closest to `x`.
+priv fn Text.line_index(t: Text, line: str, x: f32, size: f32) -> u64 {
+    if shaped(t, line, size) is .Some(i) {
+        let target = x.max(0.0)
+        let before: u64 = 0
+        let before_x: f32 = 0.0
+        for g in t.lines[i].glyphs {
+            if g.x >= target { return std.num.min(if g.x - target < target - before_x { g.index } else { before }, line.len()) }
+            before = g.index
+            before_x = g.x
+        }
+        return std.num.min(if t.lines[i].width - target < target - before_x { line.len() } else { before }, line.len())
+    }
+    let found = line.len()
+    let _ = t.walk(line, size) { at, _, start, advance =>
+        if x < start + advance / 2.0 {
+            found = at
+            false
+        } else {
+            true
+        }
+    }
+    found
+}
+
+/// Width and height of a text block's line box at `font_size`.
+pub fn Text.size(t: Text, text: str, font_size: f32) -> model.Size {
+    let width: f32 = 0.0
+    let lines: f32 = 0.0
+    for line in text.split("\n") {
+        width = width.max(t.line_width(line, font_size))
+        lines += 1.0
+    }
+    model.Size { w: width, h: lines * font_size * LINE_HEIGHT }
+}
+
+/// The top of the line at UTF-8 `offset` inside `text`, relative to the text shape's origin.
+pub fn Text.offset(t: Text, text: str, offset: u64, font_size: f32) -> model.Pt {
+    let target = boundary(text, offset)
+    let start: u64 = 0
+    let row: f32 = 0.0
+    for line in text.split("\n") {
+        let end = start + line.len()
+        if target <= end {
+            return model.pt(t.line_x(line, target - start, font_size), row * font_size * LINE_HEIGHT)
+        }
+        start = end + 1
+        row += 1.0
+    }
+    model.pt(0.0, 0.0)
+}
+
+/// Rectangles covering UTF-8 `start..end` inside `text`, one per line, relative to the text
+/// shape's origin. An empty range returns one rectangle without width at the caret position.
+pub fn Text.range_rects(t: Text, text: str, start: u64, end: u64, font_size: f32) -> Vec<model.Rect> {
+    let height = font_size * LINE_HEIGHT
+    let first = boundary(text, start)
+    let last = std.num.max(boundary(text, end), first)
+    let rects: Vec<model.Rect> = []
+    let line_start: u64 = 0
+    let row: f32 = 0.0
+    for line in text.split("\n") {
+        let line_end = line_start + line.len()
+        if last > line_start && first <= line_end {
+            let from: u64 = if first > line_start { first - line_start } else { 0 }
+            let to = std.num.min(last, line_end) - line_start
+            if to > from {
+                let x = t.line_x(line, from, font_size)
+                let right = t.line_x(line, to, font_size)
+                rects.push(model.Rect { x, y: row * height, w: (right - x).max(0.0), h: height })
+            }
+        }
+        line_start = line_end + 1
+        row += 1.0
+    }
+    if rects.is_empty() {
+        let at = t.offset(text, first, font_size)
+        rects.push(model.Rect { x: at.x, y: at.y, w: 0.0, h: height })
+    }
+    rects
+}
+
+/// The UTF-8 offset inside `text` closest to `p`, relative to the text shape's origin.
+pub fn Text.index_at(t: Text, text: str, p: model.Pt, font_size: f32) -> u64 {
+    let lines = text.split("\n")
+    let last = (lines.len() - 1).to_f32()
+    let row = (p.y / (font_size * LINE_HEIGHT)).floor().max(0.0).min(last).to_u64()
+    let start: u64 = 0
+    for i in 0..std.num.min(row, lines.len() - 1) { start += lines[i].len() + 1 }
+    start + t.line_index(lines[std.num.min(row, lines.len() - 1)], p.x, font_size)
+}
+
+/// `offset` moved back to the start of a character, and inside `text`.
+priv fn boundary(text: str, offset: u64) -> u64 { text.floor_char_boundary(std.num.min(offset, text.len())) }
+
+/// Draws `text` with its line box's corner at `at`. Emoji have colors of their own and go straight
+/// into the image; the rest adds to `m`, which the caller paints.
+///
+/// The original paints the ink first and the emoji over it, so the emoji come back as a list of
+/// (line, glyph, x, y) for [[paint_emoji]].
+priv fn draw_text(t: Text, mut m: Mask, at: model.Pt, text: str, font_size: f32) -> Vec<Emoji> {
+    let scale = font_size / t.font.height()
+    let height = font_size * LINE_HEIGHT
+    let ascent = scale * t.font.ascent
+    // CSS line boxes center the font's ascent and descent in the line height.
+    let leading = (height - (ascent - scale * t.font.descent)) / 2.0
+    let emoji: Vec<Emoji> = []
+    let row: f32 = 0.0
+    for line in text.split("\n") {
+        // Every line keeps Inter's baseline, so letters stay put when a system glyph joins them.
+        let baseline = at.y + row * height + leading + ascent
+        row += 1.0
+        if shaped(t, line, font_size) is .Some(i) {
+            for g in 0..t.lines[i].glyphs.len() {
+                let glyph = t.lines[i].glyphs[g]
+                if glyph.pixels.is_empty() { continue }
+                let x = whole_i64((at.x + glyph.x).floor()) + glyph.left.to_i64()
+                let y = whole_i64((baseline + glyph.y).floor()) + glyph.top.to_i64()
+                if glyph.color { emoji.push(Emoji { line: i, glyph: g, x, y }) } else { stamp(mut m, glyph, x, y) }
+            }
+            continue
+        }
+        // Add the pen to the origin one advance at a time, in the original's order, so the
+        // rounding is the same.
+        let pen = at.x
+        let previous: Option<u32> = .None
+        for c in line.chars() {
+            let glyph = t.font.glyph(c)
+            if previous is .Some(p) { pen += scale * t.font.kerning(p, glyph) }
+            draw_glyph(t.font, mut m, glyph, model.pt(pen, baseline), scale)
+            pen += scale * t.font.advance(glyph)
+            previous = .Some(glyph)
+        }
+    }
+    emoji
+}
+
+@derive(Copy)
+priv struct Emoji {
+    line: u64
+    glyph: u64
+    x: i64
+    y: i64
+}
+
+priv fn stamp(mut m: Mask, glyph: HostGlyph, x: i64, y: i64) {
+    let at: u64 = 0
+    for gy in 0..glyph.height.to_i64() {
+        for gx in 0..glyph.width.to_i64() {
+            let coverage = glyph.pixels[at].to_f32() / 255.0
+            if coverage > 0.0 { m.add(x + gx, y + gy, coverage) }
+            at += 1
+        }
+    }
+}
+
+/// Blends the emoji that [[draw_text]] found over the ink, inside the mask's box.
+priv fn paint_emoji(t: Text, emoji: [Emoji], m: Mask, mut img: image.Image) {
+    for e in emoji {
+        let glyph = t.lines[e.line].glyphs[e.glyph]
+        let x0 = std.num.max(e.x, m.x0)
+        let x1 = std.num.min(e.x + glyph.width.to_i64(), m.x0 + m.width)
+        for y in std.num.max(e.y, m.y0)..std.num.min(e.y + glyph.height.to_i64(), m.y0 + m.height) {
+            for x in x0..x1 {
+                let ink = std.bytes.load_u32_le(glyph.pixels, ((y - e.y) * glyph.width.to_i64() + x - e.x).to_u64() * 4)
+                if ink >> 24 == 0 { continue }
+                let target = img.pixels.view_of_mut()
+                over(mut target, (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4, ink, 1.0)
+            }
+        }
+    }
+}
+
+/// Exact-area coverage of one glyph, after the `font-rs` accumulation rasterizer (Copyright 2015
+/// Google Inc., Apache-2.0) that the original's `ab_glyph` uses.
+priv fn draw_glyph(font: Font, mut m: Mask, glyph: u32, pen: model.Pt, scale: f32) {
+    let .Some(outline) = font.outline(glyph) else { return }
+    // Split the position so equal fractions always round alike.
+    let tx = pen.x.trunc()
+    let ty = pen.y.trunc()
+    let left = (outline.min.x * scale + (pen.x - tx)).floor() + tx
+    let top = (outline.max.y * -scale + (pen.y - ty)).floor() + ty
+    let right = (outline.max.x * scale + (pen.x - tx)).ceil() + tx
+    let bottom = (outline.min.y * -scale + (pen.y - ty)).ceil() + ty
+    let w = right - left
+    let h = bottom - top
+    if !(w > 0.0 && h > 0.0 && w * h <= MAX_GLYPH_PIXELS) { return }
+    let x0 = whole_i64(left)
+    let y0 = whole_i64(top)
+    let width = w.to_i64()
+    let height = h.to_i64()
+    if x0 >= m.x0 + m.width || y0 >= m.y0 + m.height || x0 + width <= m.x0 || y0 + height <= m.y0 { return }
+
+    let grid = Grid { width, height, cells: Vec.filled<f32>((width * height + 4).to_u64(), 0.0) }
+    let dx = pen.x - left
+    let dy = pen.y - top
+    for c in outline.curves {
+        let a = model.pt(c.a.x * scale + dx, c.a.y * -scale + dy)
+        let b = model.pt(c.b.x * scale + dx, c.b.y * -scale + dy)
+        if c.line {
+            grid.line(a, b)
+        } else {
+            grid.curve(a, model.pt(c.control.x * scale + dx, c.control.y * -scale + dy), b)
+        }
+    }
+    let sum: f32 = 0.0
+    let at: u64 = 0
+    for y in 0..height {
+        for x in 0..width {
+            sum += grid.cells[at]
+            at += 1
+            m.add(x0 + x, y0 + y, sum.abs())
+        }
+    }
+}
+
+/// Signed area each edge adds to its cells. A running sum over the cells is the coverage.
+priv struct Grid {
+    width: i64
+    height: i64
+    cells: Vec<f32>
+}
+
+/// False when the cell lies outside, which ends the row.
+@inline
+priv fn Grid.add(mut g: Grid, at: i64, v: f32) -> bool {
+    if at < 0 || at >= g.cells.len().to_i64() { return false }
+    g.cells[at.to_u64()] += v
+    true
+}
+
+priv fn Grid.line(mut g: Grid, from: model.Pt, to: model.Pt) {
+    if (from.y - to.y).abs() <= std.f32.EPSILON { return }
+    let down = from.y < to.y
+    let sign: f32 = if down { 1.0 } else { -1.0 }
+    let p = if down { from } else { to }
+    let q = if down { to } else { from }
+    let slope = (q.x - p.x) / (q.y - p.y)
+    let x = if p.y < 0.0 { p.x - p.y * slope } else { p.x }
+    for y in p.y.to_u64().to_i64()..std.num.min(g.height, whole_i64(q.y.ceil())) {
+        let row = y * g.width
+        let dy = (y + 1).to_f32().min(q.y) - y.to_f32().max(p.y)
+        let next = x + slope * dy
+        g.row(row, x, next, dy * sign)
+        x = next
+    }
+}
+
+/// One edge's part of one row, from `x` to `next`, covering `d` of the row's height.
+@inline
+priv fn Grid.row(mut g: Grid, row: i64, x: f32, next: f32, d: f32) {
+    let x0 = x.min(next)
+    let x1 = x.max(next)
+    let floor = x0.floor()
+    let ceil = x1.ceil()
+    let first = whole_i64(floor)
+    let end = whole_i64(ceil)
+    let at = row + first
+    if at < 0 { return }
+    if end <= first + 1 {
+        let middle = 0.5 * (x + next) - floor
+        let _ = g.add(at, d - d * middle) && g.add(at + 1, d * middle)
+        return
+    }
+    let s = 1.0 / (x1 - x0)
+    let into = x0 - floor
+    let a0 = 0.5 * s * (1.0 - into) * (1.0 - into)
+    let past = x1 - ceil + 1.0
+    let am = 0.5 * s * past * past
+    if !g.add(at, d * a0) { return }
+    if end == first + 2 {
+        if !g.add(at + 1, d * (1.0 - a0 - am)) { return }
+    } else {
+        let a1 = s * (1.5 - into)
+        if !g.add(at + 1, d * (a1 - a0)) { return }
+        for xi in first + 2..end - 1 {
+            if !g.add(row + xi, d * s) { break }
+        }
+        let a2 = a1 + (end - first - 3).to_f32() * s
+        if !g.add(row + end - 1, d * (1.0 - a2 - am)) { return }
+    }
+    let _ = g.add(row + end, d * am)
+}
+
+priv fn Grid.curve(mut g: Grid, a: model.Pt, control: model.Pt, b: model.Pt) {
+    let dev = model.pt(a.x - 2.0 * control.x + b.x, a.y - 2.0 * control.y + b.y)
+    let squared = dev.x * dev.x + dev.y * dev.y
+    if squared < 0.333 {
+        g.line(a, b)
+        return
+    }
+    let n = 1 + (3.0 * squared).sqrt().sqrt().floor().to_u64()
+    let step = 1.0 / n.to_f32()
+    let t: f32 = 0.0
+    let pen = a
+    for _ in 1..n {
+        t += step
+        let next = toward(t, toward(t, a, control), toward(t, control, b))
+        g.line(pen, next)
+        pen = next
+    }
+    g.line(pen, b)
+}
+
+@inline
+priv fn toward(t: f32, a: model.Pt, b: model.Pt) -> model.Pt { model.pt(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)) }

@@ -1,0 +1,112 @@
+namespace render
+
+test "unoriented undoes every orientation" {
+    let source = blank(3, 2)
+    for y in 0u32..2 {
+        for x in 0u32..3 { fill_span(mut source, y, x, x + 1, BLACK | (y * 3 + x)) }
+    }
+    for turns in 0u8..4 {
+        for flip in [false, true] {
+            let back = unoriented(3, 2, source.pixels, turns, flip)
+            let again = oriented(back.w, back.h, back.pixels, turns, flip)
+            assert again.w == 3 && again.h == 2
+            assert again.pixels == source.pixels
+        }
+    }
+}
+
+test "orientation agrees with the document's points" {
+    let source = picture(70, 41)
+    for turns in 0u8..4 {
+        for flip in [false, true] {
+            let orient = model.Orient { turns, flip, width: 70.0, height: 41.0 }
+            let out = oriented(70, 41, source.pixels, turns, flip)
+            for (x, y) in [(0u32, 0u32), (69, 0), (13, 40), (33, 32), (69, 40)] {
+                let p = orient.fwd(model.pt(x.to_f32() + 0.5, y.to_f32() + 0.5))
+                assert at(out, p.x.to_u32(), p.y.to_u32()) == at(source, x, y)
+            }
+        }
+    }
+}
+
+test "blending over keeps an opaque source and rounds halves up" {
+    let pixel: [u8; 4] = [10, 20, 30, 40]
+    over(mut pixel, 0, 0xff030201, 1.0)
+    assert pixel == [1, 2, 3, 255]
+    let pixel: [u8; 4] = [0, 0, 0, 0]
+    over(mut pixel, 0, 0x00ffffff, 1.0)
+    assert pixel == [0, 0, 0, 0]
+    assert nearest(0.49999997) == 0
+    assert nearest(0.5) == 1
+    assert nearest(254.5) == 255
+    assert nearest(300.0) == 255
+}
+
+test "resizing keeps flat colors and the whole picture" {
+    let out = resize(filled(13, 9, 0x80112233), 5, 21)
+    assert out.w == 5 && out.h == 21
+    assert out.pixels == filled(5, 21, 0x80112233).pixels
+    assert resize(picture(8, 8), 8, 8).pixels == picture(8, 8).pixels
+    // Two pixels up to four: the outer ones keep their color, the inner ones mix 3 to 1.
+    let two = blank(2, 1)
+    fill_span(mut two, 0, 0, 1, rgba(0, 100, 200, 255))
+    fill_span(mut two, 0, 1, 2, rgba(200, 0, 100, 255))
+    let four = resize(two, 4, 1)
+    assert at(four, 0, 0) == rgba(0, 100, 200, 255)
+    assert at(four, 1, 0) == rgba(50, 75, 175, 255)
+    assert at(four, 2, 0) == rgba(150, 25, 125, 255)
+    assert at(four, 3, 0) == rgba(200, 0, 100, 255)
+}
+
+test "scaled layers keep their edge color" {
+    // Opaque red beside transparent black: scaling blends the two into half-transparent edge
+    // pixels, which must stay red rather than darken towards the black.
+    let layer = blank(2, 1)
+    fill_span(mut layer, 0, 0, 1, RED)
+    let scaled = resize_layer(layer, 8, 4)
+    let edges: u32 = 0
+    for y in 0u32..4 {
+        for x in 0u32..8 {
+            let p = at(scaled, x, y)
+            if p >> 24 == 0 || p >> 24 == 255 { continue }
+            edges += 1
+            assert p & 0xffffff == 0xff
+        }
+    }
+    assert edges > 0
+}
+
+test "blur keeps flat pictures and spreads a dot evenly" {
+    let flat = filled(23, 9, 0xff336699)
+    let same = flat.pixels.clone()
+    fast_blur(mut same, 23, 9, 4, 6.0)
+    assert same == flat.pixels
+    let dot: Vec<u8> = Vec.filled<u8>(21 * 21, 0)
+    dot[10 * 21 + 10] = 255
+    fast_blur(mut dot, 21, 21, 1, 1.5)
+    assert dot[10 * 21 + 10] < 40
+    for d in 1u64..5 {
+        assert dot[10 * 21 + 10 - d] == dot[10 * 21 + 10 + d]
+        assert dot[(10 - d) * 21 + 10] == dot[(10 + d) * 21 + 10]
+        assert dot[10 * 21 + 10 + d] == dot[(10 + d) * 21 + 10]
+    }
+}
+
+test "replace leaves out what falls outside" {
+    let img = solid(4, 3)
+    replace(mut img, filled(3, 3, RED), -1, 1)
+    for y in 0u32..3 {
+        for x in 0u32..4 { assert at(img, x, y) == (if x < 2 && y > 0 { RED } else { GRAY }) }
+    }
+    replace(mut img, filled(3, 3, BLACK), 4, 0)
+    replace(mut img, filled(3, 3, BLACK), 0, -3)
+    assert !has_ink(img.pixels, BLACK)
+}
+
+test "image sizes are checked without overflow" {
+    let pixels: Vec<u8> = Vec.filled<u8>(24, 0)
+    assert is_image(3, 2, pixels)
+    assert !is_image(2, 2, pixels)
+    assert !is_image(0, 0, [])
+    assert !is_image(0xffffffff, 0xffffffff, pixels)
+}

@@ -1,0 +1,174 @@
+/// The release manifest: a subset of a GitHub release object plus signed update metadata.
+namespace update
+
+/// One downloadable release artifact advertised in the manifest.
+@derive(Eq, Show, std.Json)
+pub struct ReleaseAsset {
+    pub name: str
+    pub url: str
+    pub size: u64
+}
+
+/// Minisign-signed checksum manifest and asset metadata for in-place updates.
+@derive(Eq, Show, std.Json)
+pub struct SignedManifest {
+    pub sha256sums: str
+    pub sha256sums_sig: str
+    pub assets: Vec<ReleaseAsset>
+}
+
+/// A release newer than the running version.
+@derive(Eq, Show, std.Json)
+pub struct Release {
+    pub version: Version
+    pub url: str
+    pub manifest: Option<SignedManifest>
+}
+
+pub fn SignedManifest.asset(m: SignedManifest, name: str) -> Option<ReleaseAsset> {
+    for a in m.assets { if a.name == name { return .Some(a.clone()) } }
+    .None
+}
+
+priv fn flag(o: std.json.Value, key: str) -> bool {
+    match o.get_view(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn text_at(o: std.json.Value, key: str) -> Option<str> {
+    match o.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+/// Reads a manifest. Drafts and prereleases are `.None`; a malformed one fails with a message.
+pub fn parse_release(c: Config, json: str) -> Option<Release> fails { Error } {
+    let value = parse_json(json) catch { bad => fail refused("invalid release JSON: ${bad.found} at byte ${bad.at}") }
+    if !value.is_object() { fail refused("expected JSON object") }
+    release_of(c, value)?
+}
+
+priv fn release_of(c: Config, o: std.json.Value) -> Option<Release> fails { Error } {
+    if flag(o, "draft") || flag(o, "prerelease") { return .None }
+    let .Some(tag) = text_at(o, "tag_name") else { fail refused("release response has no tag_name") }
+    let .Some(version) = Version.parse(tag) else { fail refused("unrecognized release tag: $tag") }
+    let url = c.safe_release_url(text_at(o, "html_url") ?? "${c.releases() ?? ""}/tag/$tag")
+    .Some(Release { version, url, manifest: signed_manifest(c, o) })
+}
+
+priv fn signed_manifest(c: Config, o: std.json.Value) -> Option<SignedManifest> {
+    let .Some(sha256sums) = text_at(o, "sha256sums") else { return .None }
+    let .Some(sha256sums_sig) = text_at(o, "sha256sums_sig") else { return .None }
+    if sha256sums.len == 0 || sha256sums_sig.len == 0 { return .None }
+    let .Some(listed) = o.get_view("assets") else { return .None }
+    let assets = listed_assets(c, listed)
+    if assets.is_empty() { return .None }
+    .Some(SignedManifest { sha256sums, sha256sums_sig, assets })
+}
+
+/// The usable assets of the manifest's `assets` object by name; the last of equal names counts.
+priv fn listed_assets(c: Config, listed: std.json.Value) -> Vec<ReleaseAsset> {
+    let out: Vec<ReleaseAsset> = []
+    let .Object { keys, values } = listed else { return out }
+    let order: Vec<u64> = []
+    for i in 0..keys.len() { order.push(i) }
+    order.sort_by({ a, b => {
+        let names = std.text.cmp(keys[a], keys[b])
+        if names == .Equal { order_of(a, b) } else { names }
+    } })
+    for n in 0..order.len() {
+        let i = order[n]
+        if n + 1 < order.len() && keys[order[n + 1]] == keys[i] { continue }
+        let .Some(url) = text_at(values[i], "url") else { continue }
+        let .Some(sized) = values[i].get_view("size") else { continue }
+        let .Some(size) = sized.as_u64() else { continue }
+        if c.is_download_url(url) && size > 0 && size <= MAX_ASSET_BYTES {
+            out.push(ReleaseAsset { name: keys[i].clone(), url, size })
+        }
+    }
+    out
+}
+
+/// The release in the manifest when it is newer than `current`.
+pub fn evaluate_release(c: Config, current: Version, json: str) -> Option<Release> fails { Error } {
+    let .Some(release) = parse_release(c, json)? else { return .None }
+    if is_stable_update(current, release.version) { .Some(release) } else { .None }
+}
+
+/// Serializes this release into the manifest's own schema, so Settings can forward it to the live
+/// tray process.
+pub fn Release.to_json(r: Release) -> str { release_value(r).encode() }
+
+priv fn release_value(r: Release) -> std.json.Value {
+    let o = std.json.object()
+    if r.manifest is .Some(m) {
+        let assets = std.json.object()
+        for a in m.assets {
+            let entry = std.json.object()
+            entry.push("size", std.json.Value.from_u64(a.size))
+            entry.push("url", .Str(a.url.clone()))
+            assets.push(a.name, entry.finish())
+        }
+        o.push("assets", assets.finish())
+    }
+    o.push("html_url", .Str(r.url.clone()))
+    if r.manifest is .Some(m) {
+        o.push("sha256sums", .Str(m.sha256sums.clone()))
+        o.push("sha256sums_sig", .Str(m.sha256sums_sig.clone()))
+    }
+    o.push("tag_name", .Str("v${r.version.text()}"))
+    o.finish()
+}
+
+/// Reads [[Release.to_json]] back with the manifest's own validation.
+pub fn Release.from_json(c: Config, json: str) -> Option<Release> { parse_release(c, json) ?? .None }
+
+/// Whether this copy can install `r` in place: it has a signing key, a supported `package`, and a
+/// signed entry of a sane size for it.
+pub fn Release.can_install(r: Release, c: Config, package: Option<Package>) -> bool {
+    if c.key() is .None { return false }
+    let .Some(p) = package else { return false }
+    let .Some(m) = r.manifest else { return false }
+    let .Some(a) = m.asset(p.asset_name(r.version)) else { return false }
+    c.is_download_url(a.url) && a.size > 0 && a.size <= MAX_ASSET_BYTES
+}
+
+/// Verifies `SHA256SUMS.txt` against its minisign Ed25519 signature and trusted comment for
+/// `version`, then returns the lowercase 64-hex SHA-256 digest for `asset_name`.
+pub fn verify_signed_sums(key: str, version: Version, sums: str, signature: str, asset_name: str) -> str fails { Error } {
+    let k = PublicKey.from_base64(trimmed(key)) catch { _ => fail refused("Invalid embedded update public key.") }
+    let s = Signature.decode(signature) catch { _ => fail refused("Release signature could not be parsed.") }
+    k.verify(std.bytes.of_str(sums), s, false) catch { _ => fail refused("Release signature verification failed.") }
+    if trimmed(s.trusted_comment) != "enquadre-release:v${version.text()}" {
+        fail refused("Release signature does not match the advertised version.")
+    }
+    lookup_sha256(sums, asset_name)?
+}
+
+/// Finds the unique SHA-256 digest for `asset_name` in a `sha256sum` manifest.
+pub fn lookup_sha256(sums: str, asset_name: str) -> str fails { Error } {
+    let found = ""
+    let at: u64 = 0
+    loop {
+        let .Some(raw) = next_line(sums, mut at) else { break }
+        let line: view str = trimmed(raw)
+        let gap: u64 = 0
+        while gap < line.len && !std.text.is_ascii_space(line.byte(gap)) { gap += 1 }
+        if gap == line.len { continue }
+        let rest: view str = trim_front(line[gap + 1..])
+        let name: view str = if rest.len > 0 && rest.byte(0) == '*' { rest[1..] } else { rest }
+        if name != asset_name { continue }
+        let bytes: [u8] = line
+        let whole = gap == 64
+        for b in bytes[..gap] { whole = whole && is_hex_digit(b) }
+        if !whole { fail refused("Malformed SHA-256 digest for $asset_name.") }
+        let digest = std.text.ascii_lower_str(line[..gap].clone())
+        if found.len > 0 && found != digest { fail refused("Conflicting checksum entries for $asset_name.") }
+        found = digest
+    }
+    if found.len == 0 { fail refused("Checksum for $asset_name was not found in SHA256SUMS.txt.") }
+    found
+}

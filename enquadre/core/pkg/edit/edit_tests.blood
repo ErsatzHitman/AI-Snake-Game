@@ -1,0 +1,307 @@
+namespace edit
+
+priv fn arrow(a: model.Pt, b: model.Pt, size: f32) -> model.Shape {
+    model.Shape { kind: .Arrow { a, b }, crop_with_source: false, color: model.rgb(0xff0000), size }
+}
+
+priv fn no_text(_text: str, _font: f32) -> model.Size { model.Size { w: 0.0, h: 0.0 } }
+
+priv fn nine(_text: str, _font: f32) -> model.Size { model.Size { w: 9.0, h: 9.0 } }
+
+priv fn wide(_text: str, _font: f32) -> model.Size { model.Size { w: 30.0, h: 10.0 } }
+
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> model.Rect { model.Rect { x, y, w, h } }
+
+priv fn solid(width: u64, height: u64) -> Vec<u8> { Vec.filled(width * height * 4, 255) }
+
+priv fn move_shape(mut e: Editor, index: u64, d: model.Pt) {
+    let moved = e.oriented(index).map({ p => p.add(d) })
+    e.set_oriented(index, moved)
+}
+
+priv fn turn(mut e: Editor) {
+    let size = e.orient().size()
+    e.edit()
+    e.doc.rotate(size)
+    e.commit()
+}
+
+priv fn mirror(mut e: Editor) {
+    let size = e.orient().size()
+    e.edit()
+    e.doc.flip(size)
+    e.commit()
+}
+
+priv fn box_at(e: Editor, index: u64) -> model.Rect { e.oriented(index).rect() ?? rect(0.0, 0.0, 0.0, 0.0) }
+
+test "unsaved edits follow the saved document across undo and new edits" {
+    let e = Editor.new(40, 30)
+    assert !e.has_unsaved_edits()
+    e.edit()
+    e.doc.flip = true
+    e.commit()
+    assert e.has_unsaved_edits()
+    e.undo()
+    assert !e.has_unsaved_edits()
+    e.redo()
+    let saving = e.doc.clone()
+    e.edit()
+    e.doc.frame.enabled = true
+    e.commit()
+    // The save dialog finishes after another edit.
+    e.mark_saved(move saving)
+    assert e.has_unsaved_edits()
+    e.undo()
+    assert !e.has_unsaved_edits()
+    e.undo()
+    assert e.has_unsaved_edits()
+    e.redo()
+    assert !e.has_unsaved_edits()
+    // Replace the saved step with a different edit at the same undo index.
+    e.undo()
+    e.set_crop(rect(1.0, 1.0, 19.0, 19.0))
+    e.commit()
+    assert e.has_unsaved_edits()
+}
+
+test "history records one step per gesture" {
+    let e = Editor.new(10, 10)
+    e.edit()
+    e.doc.shapes.push(arrow(model.pt(1.0, 1.0), model.pt(2.0, 2.0), 4.0))
+    e.edit()
+    e.doc.shapes[0] = arrow(model.pt(1.0, 1.0), model.pt(8.0, 8.0), 4.0)
+    e.commit()
+    assert e.can_undo() && !e.can_redo()
+    e.undo()
+    assert e.doc.shapes.is_empty() && e.can_redo()
+    e.redo()
+    assert e.doc.shapes[0] == arrow(model.pt(1.0, 1.0), model.pt(8.0, 8.0), 4.0)
+    // A gesture that changes nothing adds no step.
+    e.edit()
+    e.commit()
+    e.undo()
+    assert !e.can_undo()
+    // Neither end of the history moves further.
+    e.undo()
+    assert e.doc.shapes.is_empty()
+    e.redo()
+    e.redo()
+    assert e.doc.shapes.len() == 1
+    // Cancel drops the gesture and nothing else.
+    e.edit()
+    e.doc.shapes.clear()
+    e.cancel()
+    e.commit()
+    assert e.doc.shapes.len() == 1 && !e.can_redo()
+}
+
+test "a crop is whole pixels that overlap the canvas" {
+    let e = Editor.new(40, 30)
+    e.set_crop(rect(10.4, 9.6, 5.2, 0.2))
+    assert e.doc.crop == .Some(rect(10.0, 10.0, 6.0, 1.0))
+    // A click on the far edge selects the last pixel.
+    e.set_crop(rect(40.0, 30.0, 0.0, 0.0))
+    assert e.doc.crop == .Some(rect(39.0, 29.0, 1.0, 1.0))
+    // A disjoint drag changes nothing.
+    e.set_crop(rect(41.0, 0.0, 5.0, 5.0))
+    e.set_crop(rect(-9.0, 0.0, 9.0, 5.0))
+    assert e.doc.crop == .Some(rect(39.0, 29.0, 1.0, 1.0))
+    // The whole image is no crop.
+    e.set_crop(rect(0.0, 0.0, 40.0, 30.0))
+    assert e.doc.crop == .None && e.doc.source_clip == .None
+    // A crop may reach outside, up to a size.
+    e.set_crop(rect(-10.0, 0.0, 60.0, 30.0))
+    assert e.doc.crop == .Some(rect(-10.0, 0.0, 60.0, 30.0))
+    e.set_crop(rect(-20000.0, 0.0, 20010.0, 30.0))
+    e.set_crop(rect(-8100.0, -8100.0, 8110.0, 8110.0))
+    assert e.doc.crop == .Some(rect(-10.0, 0.0, 60.0, 30.0))
+}
+
+test "a crop clips text and pictures until they move" {
+    let e = Editor.new(40, 30)
+    e.push_oriented(arrow(model.pt(1.0, 1.0), model.pt(9.0, 9.0), 1.0))
+    let kind: model.Kind = .Text { at: model.pt(2.0, 2.0), text: "a", background: .None }
+    e.push_oriented(model.Shape { kind, crop_with_source: false, color: model.rgb(0), size: 2.0 })
+    e.set_crop(rect(0.0, 0.0, 20.0, 20.0))
+    assert !e.doc.shapes[0].crop_with_source && e.doc.shapes[1].crop_with_source
+    e.set_crop(rect(5.0, 5.0, 20.0, 20.0))
+    // Hidden by the crop at (3, 3), hit where it still shows.
+    assert e.hit(model.pt(3.0, 9.0), 0.0, nine) == .None
+    assert e.hit(model.pt(9.0, 5.5), 0.0, nine) == .Some(1)
+    move_shape(mut e, 1, model.pt(0.0, 0.0))
+    assert !e.doc.shapes[1].crop_with_source
+    assert e.hit(model.pt(3.0, 9.0), 0.0, nine) == .Some(1)
+    e.set_crop(rect(0.0, 0.0, 40.0, 30.0))
+    assert !e.doc.shapes[1].crop_with_source
+}
+
+test "the topmost shape wins, in every orientation" {
+    let e = Editor.new(100, 60)
+    e.push_oriented(arrow(model.pt(10.0, 10.0), model.pt(50.0, 10.0), 4.0))
+    e.push_oriented(arrow(model.pt(20.0, 0.0), model.pt(20.0, 40.0), 4.0))
+    assert e.hit(model.pt(20.0, 10.0), 0.0, no_text) == .Some(1)
+    assert e.hit(model.pt(12.0, 10.0), 0.0, no_text) == .Some(0)
+    assert e.hit(model.pt(90.0, 50.0), 6.0, no_text) == .None
+    turn(mut e)
+    // (12, 10) turned clockwise in a 100 x 60 image.
+    assert e.hit(model.pt(50.0, 12.0), 0.0, no_text) == .Some(0)
+    mirror(mut e)
+    assert e.hit(model.pt(10.0, 12.0), 0.0, no_text) == .Some(0)
+}
+
+test "text stays upright under the pointer when the image turns" {
+    let e = Editor.new(100, 60)
+    let kind: model.Kind = .Text { at: model.pt(10.0, 10.0), text: "wide", background: .None }
+    e.push_oriented(model.Shape { kind, crop_with_source: false, color: model.rgb(0), size: 2.0 })
+    turn(mut e)
+    // The origin is at (50, 10) now, and the text still runs right and down from it.
+    let at = e.orient().fwd(model.pt(10.0, 10.0))
+    assert at == model.pt(50.0, 10.0)
+    assert e.hit(model.pt(75.0, 15.0), 0.0, wide) == .Some(0)
+    assert e.hit(model.pt(45.0, 15.0), 0.0, wide) == .None
+}
+
+test "image placement grows the canvas in one undo step" {
+    let e = Editor.new(20, 10)
+    let index = e.add_layer(30, 4, solid(30, 4), model.pt(10.0, 5.0)) ?? 99
+    assert index == 0
+    assert e.output_size(false) == (30, 10)
+    assert e.layout(false).visible == rect(-5.0, 0.0, 30.0, 10.0)
+    let pasted = e.doc.clone()
+    move_shape(mut e, index, model.pt(-7.0, -6.0))
+    assert e.commit_placement(index) == .Some(0)
+    assert e.output_size(false) == (37, 13)
+    assert e.layout(false).visible == rect(-12.0, -3.0, 37.0, 13.0)
+    e.undo()
+    assert e.doc == pasted
+    e.undo()
+    assert e.doc == model.Document.new(20, 10)
+    e.redo()
+    assert e.doc == pasted
+}
+
+test "expanding a layer does not uncover the cropped source" {
+    let e = Editor.new(40, 30)
+    e.set_crop(rect(10.0, 10.0, 20.0, 10.0))
+    e.commit()
+    let index = e.add_layer(6, 6, solid(6, 6), model.pt(30.0, 20.0)) ?? 99
+    assert e.output_size(false) == (23, 13)
+    e.drag_handle(index, 2, model.pt(27.0, 17.0), model.pt(33.0, 23.0), model.pt(39.0, 29.0))
+    e.commit_placement(index)
+    assert e.output_size(false) == (29, 19)
+    assert e.layout(false).source_clip == .Some(rect(10.0, 10.0, 20.0, 10.0))
+    turn(mut e)
+    assert e.output_size(false) == (19, 29)
+    assert e.layout(false).source_clip == .Some(rect(10.0, 10.0, 10.0, 20.0))
+    e.undo()
+    e.undo()
+    assert e.output_size(false) == (23, 13)
+}
+
+test "expansion respects prior crops and rejects unrepresentable drops" {
+    let e = Editor.new(40, 30)
+    e.add_layer(10, 10, solid(10, 10), model.pt(5.0, 5.0))
+    e.set_crop(rect(10.0, 0.0, 30.0, 30.0))
+    e.commit()
+    // The first layer lies outside the crop, and growing back over it keeps it clipped.
+    e.add_layer(10, 10, solid(10, 10), model.pt(5.0, 25.0))
+    assert e.layout(false).visible == rect(0.0, 0.0, 40.0, 30.0)
+    assert e.doc.crop == .None && e.doc.source_clip == .Some(rect(10.0, 0.0, 30.0, 30.0))
+    assert e.doc.shapes[0].crop_with_source && !e.doc.shapes[1].crop_with_source
+    assert !e.shows_source(e.layout(false))
+    let before = e.layers.len()
+    e.edit()
+    e.doc.shapes.clear()
+    e.commit()
+    assert e.add_layer(10, 10, solid(10, 10), model.pt(20000.0, 0.0)) == .None
+    assert e.doc.shapes.is_empty() && e.layers.len() == before
+}
+
+test "layers with the wrong number of pixels are refused" {
+    let e = Editor.new(40, 30)
+    assert e.add_layer(0, 5, [], model.pt(0.0, 0.0)) == .None
+    assert e.add_layer(2, 2, solid(1, 2), model.pt(0.0, 0.0)) == .None
+    assert e.add_layer(4294967295, 4294967295, solid(1, 1), model.pt(0.0, 0.0)) == .None
+    assert e.doc.shapes.is_empty() && !e.can_undo()
+}
+
+test "layers are stored upright for the turns so far and freed with their undo steps" {
+    let e = Editor.new(40, 20)
+    turn(mut e)
+    // A 2 x 1 picture, red then blue, added after the turn.
+    let index = e.add_layer(2, 1, [255, 0, 0, 255, 0, 0, 255, 255], model.pt(10.0, 20.0)) ?? 99
+    assert box_at(e, index) == rect(9.0, 20.0, 2.0, 1.0)
+    let .Some(l) = e.layer(1) else { assert false; return }
+    assert (l.width, l.height) == (1, 2)
+    // Turned back: blue above red, so a clockwise turn puts red on the left again.
+    assert l.pixels == [0, 0, 255, 255, 255, 0, 0, 255]
+    e.undo()
+    assert e.doc.shapes.is_empty() && e.layer_size(1) == (1, 2)
+    e.redo()
+    assert e.doc.shapes.len() == 1
+    e.undo()
+    // A new edit forgets the redo step, and with it the picture.
+    mirror(mut e)
+    assert e.layer(1).is_none() && e.layer_size(1) == (0, 0)
+    // Ids are not reused.
+    e.add_layer(1, 1, [0, 0, 0, 0], model.pt(1.0, 1.0))
+    assert e.layer(1).is_none() && e.layer(2).is_some()
+}
+
+test "half pixel layer moves and resizes stay whole through flips and turns" {
+    let e = Editor.new(200, 120)
+    let index = e.add_layer(24, 20, solid(24, 20), model.pt(70.0, 60.0)) ?? 99
+    move_shape(mut e, index, model.pt(0.5, 0.5))
+    e.commit_placement(index)
+    let r = box_at(e, index)
+    assert r == rect(59.0, 51.0, 24.0, 20.0)
+    mirror(mut e)
+    assert box_at(e, index) == rect(200.0 - 59.0 - 24.0, 51.0, 24.0, 20.0)
+    turn(mut e)
+    assert box_at(e, index) == rect(120.0 - 51.0 - 20.0, 117.0, 20.0, 24.0)
+    // Fractional resize commits to whole pixels without drifting on later resizes.
+    let r = box_at(e, index)
+    let fixed = r.origin()
+    let from = model.pt(r.right(), r.bottom())
+    e.drag_handle(index, 2, fixed, from, model.pt(fixed.x + 5.0, fixed.y + 6.5))
+    e.commit_placement(index)
+    let r = box_at(e, index)
+    assert r.w == r.w.round() && r.h == r.h.round()
+    let from = model.pt(r.right(), r.bottom())
+    e.drag_handle(index, 2, fixed, from, model.pt(fixed.x + 40.0, fixed.y + 10.0))
+    let r = box_at(e, index)
+    assert (r.w - 40.0).abs() < 1e-4 && (r.h - 48.0).abs() < 1e-4
+}
+
+test "a strip resized below one pixel keeps one" {
+    let e = Editor.new(1000, 1000)
+    let strip = e.add_layer(1000, 1, solid(1000, 1), model.pt(500.0, 500.0)) ?? 99
+    let r = box_at(e, strip)
+    e.drag_handle(strip, 2, r.origin(), model.pt(r.right(), r.bottom()), model.pt(r.x + 100.0, r.y))
+    e.commit_placement(strip)
+    let r = box_at(e, strip)
+    assert (r.w, r.h) == (100.0, 1.0)
+}
+
+test "the scene says when the source needs no composing" {
+    let e = Editor.new(30, 20)
+    assert e.scene(false).source_only && e.scene(true).source_only
+    e.edit()
+    e.doc.frame.enabled = true
+    e.doc.frame.padding = 7.6
+    let s = e.scene(false)
+    assert s.framed && !s.source_only && s.layout.padding == 8.0
+    assert e.output_size(false) == (46, 36) && e.output_size(true) == (30, 20)
+    assert e.scene(true).source_only && !e.scene(true).framed
+    turn(mut e)
+    assert !e.scene(true).source_only && e.output_size(false) == (36, 46)
+}
+
+test "the crop tool shows the canvas from before the drag" {
+    let e = Editor.new(40, 30)
+    e.set_crop(rect(-10.0, 0.0, 30.0, 30.0))
+    assert e.layout(true).visible == rect(0.0, 0.0, 40.0, 30.0)
+    e.commit()
+    assert e.layout(true).visible == rect(-10.0, 0.0, 50.0, 30.0)
+}

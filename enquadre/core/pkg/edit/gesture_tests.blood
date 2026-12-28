@@ -1,0 +1,48 @@
+namespace edit
+
+test "crop targets match their cursors and fixed edges" {
+    let crop = model.Rect.spanning(model.pt(10.0, 20.0), model.pt(110.0, 80.0))
+    let corners = crop.corners()
+    for i in 0..4 {
+        let drag = crop_drag(crop, corners[i], 9.0)
+        assert drag.cursor() == .Some(diagonal(i))
+        assert drag == .CropCorner { fixed: corners[(i + 2) % 4], offset: model.pt(0.0, 0.0), cursor: diagonal(i) }
+    }
+    let edges: Vec<(model.Pt, model.Pt, model.Rect)> = [
+        (model.pt(10.0, 50.0), model.pt(-20.0, 60.0), model.Rect.spanning(model.pt(-20.0, 20.0), model.pt(110.0, 80.0)))
+        (model.pt(110.0, 50.0), model.pt(140.0, 70.0), model.Rect.spanning(model.pt(10.0, 20.0), model.pt(140.0, 80.0)))
+        (model.pt(60.0, 20.0), model.pt(70.0, 30.0), model.Rect.spanning(model.pt(10.0, 30.0), model.pt(110.0, 80.0)))
+        (model.pt(60.0, 80.0), model.pt(90.0, 100.0), model.Rect.spanning(model.pt(10.0, 20.0), model.pt(110.0, 100.0)))
+    ]
+    for (p, end, expected) in edges {
+        let drag = crop_drag(crop, p, 9.0)
+        let .CropEdge(edge) = drag else { assert false; return }
+        assert edge.resize(end, .None) == expected
+        let cursor: Cursor = if p.x == 60.0 { .ResizeUpDown } else { .ResizeLeftRight }
+        assert drag.cursor() == .Some(cursor)
+    }
+    assert crop_drag(crop, model.pt(60.0, 50.0), 9.0) == .CropMove(model.pt(50.0, 30.0))
+    assert crop_drag(crop, model.pt(200.0, 50.0), 9.0).cursor() == .Some(.Crosshair)
+}
+
+test "locked edges keep the opposite midpoint fixed" {
+    let crop = model.Rect.spanning(model.pt(0.0, 0.0), model.pt(100.0, 100.0))
+    let .CropEdge(right) = crop_drag(crop, model.pt(94.0, 50.0), 9.0) else { assert false; return }
+    assert right.resize(model.pt(94.0, 75.0), .None) == crop
+    assert right.resize(model.pt(154.0, 34.0), .Some(2.0)) == model.Rect.spanning(model.pt(0.0, 10.0), model.pt(160.0, 90.0))
+    let .CropEdge(top) = crop_drag(crop, model.pt(50.0, 0.0), 9.0) else { assert false; return }
+    assert top.resize(model.pt(12.0, -20.0), .Some(1.0)) == model.Rect.spanning(model.pt(-10.0, -20.0), model.pt(110.0, 100.0))
+}
+
+test "a tiny crop still has a middle to move" {
+    let crop = model.Rect { x: 0.0, y: 0.0, w: 3.0, h: 3.0 }
+    assert crop_drag(crop, model.pt(1.5, 1.5), 20.0) is .CropMove(_)
+    assert crop_drag(crop, model.pt(0.5, 1.5), 20.0) is .CropEdge(_)
+}
+
+test "a constrained corner stays inside the pointer's box" {
+    let o = model.pt(10.0, 10.0)
+    assert constrain(o, model.pt(110.0, 60.0), .Some(1.0)) == model.pt(60.0, 60.0)
+    assert constrain(o, model.pt(-10.0, 110.0), .Some(2.0)) == model.pt(-10.0, 20.0)
+    assert constrain(o, model.pt(13.0, 99.0), .None) == model.pt(13.0, 99.0)
+}

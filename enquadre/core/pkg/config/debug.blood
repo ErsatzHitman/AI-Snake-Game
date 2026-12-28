@@ -1,0 +1,280 @@
+/// Opt-in performance log (`--debug`, `--debug=<path>`, or `ENQUADRE_DEBUG_LOG`): one JSON object
+/// per line, in a file the tray and its child processes share.
+///
+/// The caller owns the clocks, the file and the writer thread. It hands every event to a
+/// [[Journal]] and writes the chunks the journal gives back, each with one call, so lines of
+/// several processes don't tear.
+namespace config
+
+/// Turns the log on when set. The process that got `--debug` sets it to the log's path, so the
+/// processes it starts append to the same file.
+pub const DEBUG_VARIABLE: str = "ENQUADRE_DEBUG_LOG"
+
+/// Frame-time threshold (8 ms, roughly one 120 Hz frame) for emitting an immediate `slow` event.
+pub const SLOW_FRAME_US: u64 = 8_000
+/// Settings/disk I/O threshold (2 ms) for surfacing unexpected filesystem stalls without noise.
+pub const SLOW_IO_US: u64 = 2_000
+/// The default log moves aside on a fresh `--debug` launch once it reaches 16 MiB, so long-term
+/// daily use stays bounded.
+pub const ROTATE_BYTES: u64 = 16_777_216
+/// Bounded queue depth between the threads that log and the writer.
+pub const QUEUE_CAPACITY: u32 = 2048
+/// Maximum time buffered lines sit in memory during sparse activity.
+priv const FLUSH_US: u64 = 250_000
+/// Target upper bound per write. Lines within one 4 KiB page don't tear when several processes
+/// append at once.
+priv const CHUNK_BYTES: u64 = 4096
+/// Frames between two summaries.
+priv const SUMMARY_FRAMES: u64 = 500
+
+/// How `--debug` or the environment asks for a log.
+@derive(Eq, Show, std.Json)
+pub enum LogRequest {
+    /// `--debug`
+    Default
+    /// `--debug=<path>`
+    Flag { path: str }
+    /// `ENQUADRE_DEBUG_LOG`, inherited or set by hand.
+    Inherited { path: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LogTarget {
+    pub path: str
+    /// Where a rotated log goes.
+    pub previous: str
+    /// Held shared while the log is open, so nobody rotates it meanwhile. Only the default log
+    /// has one.
+    pub lock: Option<str>
+    /// This launch may rotate the log ([[should_rotate]]).
+    pub rotates: bool
+    /// Export the path as [[DEBUG_VARIABLE]] and print it.
+    pub announce: bool
+}
+
+/// Which file to log to, or none for no log. `folder` is the app folder, `cwd` the working one.
+pub fn log_target(platform: Platform, request: LogRequest, folder: str, cwd: Option<str>) -> Option<LogTarget> {
+    let default_path = join(platform, folder, "debug.jsonl")
+    let is_default = request is .Default
+    let path: str = match request {
+        .Default => default_path.clone()
+        .Flag(path) => absolute(platform, path, cwd)
+        .Inherited(path) => {
+            if path.is_empty() { return .None }
+            absolute(platform, path, cwd)
+        }
+    }
+    let shared = is_default || same_path(platform, path, default_path)
+    .Some(LogTarget {
+        previous: join(platform, parent_of(platform, path) ?? "", "debug.prev.jsonl")
+        lock: if shared { Option<str>.Some(join(platform, folder, "debug.lock")) } else { .None }
+        rotates: is_default
+        announce: !(request is .Inherited(_))
+        path
+    })
+}
+
+priv fn absolute(platform: Platform, path: str, cwd: Option<str>) -> str {
+    if cwd is .Some(cwd) { join(platform, cwd, path) } else { path.clone() }
+}
+
+/// Whether to move the log aside first. `alone` tells that no other process has it open.
+pub fn should_rotate(target: LogTarget, alone: bool, bytes: u64) -> bool {
+    target.rotates && alone && bytes >= ROTATE_BYTES
+}
+
+/// The detail of a log's first event.
+pub fn session_detail(version: str, os: str, arch: str, path: str) -> str { "v=$version os=$os arch=$arch log=$path" }
+
+/// What a finished span logs: nothing below its threshold, `slow` from it on, and `span` when it
+/// has none.
+pub fn span_kind(duration_us: u64, threshold_us: u64) -> Option<str> {
+    if threshold_us == 0 { return .Some("span") }
+    if duration_us >= threshold_us { .Some("slow") } else { .None }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Summary {
+    pub count: u64
+    pub slow_count: u64
+    pub total_us: u64
+    pub max_us: u64
+}
+
+/// Aggregates high-frequency paint timings, so 1000 Hz pointer drags never spam the disk. Slow
+/// frames log at once; the totals log every [[SUMMARY_FRAMES]] frames and at the end.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FrameStats {
+    pub threshold_us: u64 = SLOW_FRAME_US
+    pub count: u64 = 0
+    pub slow_count: u64 = 0
+    pub total_us: u64 = 0
+    pub max_us: u64 = 0
+}
+
+/// Counts one frame. True when it was slow; the summary comes when it is time for one.
+pub fn FrameStats.add(mut s: FrameStats, duration_us: u64) -> (bool, Option<Summary>) {
+    s.count = s.count.saturating_add(1)
+    s.total_us = s.total_us.saturating_add(duration_us)
+    s.max_us = std.num.max(s.max_us, duration_us)
+    let slow = duration_us >= s.threshold_us
+    if slow { s.slow_count = s.slow_count.saturating_add(1) }
+    if s.count < SUMMARY_FRAMES { (slow, .None) } else { (slow, s.take()) }
+}
+
+/// The totals so far, if there are any, and starts again.
+pub fn FrameStats.take(mut s: FrameStats) -> Option<Summary> {
+    if s.count == 0 { return .None }
+    let summary = Summary { count: s.count, slow_count: s.slow_count, total_us: s.total_us, max_us: s.max_us }
+    s = FrameStats { threshold_us: s.threshold_us }
+    .Some(summary)
+}
+
+/// When something happens: microseconds since 1970, and since the log was opened.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Moment {
+    pub ts_us: u64
+    pub mono_us: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Event {
+    pub at: Moment
+    /// `session`, `mark`, `span`, `slow`, `summary` or `dropped`.
+    pub kind: str
+    pub name: str
+    pub dur_us: Option<u64> = .None
+    pub summary: Option<Summary> = .None
+    pub count: Option<u64> = .None
+    pub detail: Option<str> = .None
+}
+
+/// `event` as a line of the log.
+pub fn event_line(pid: u32, role: str, event: Event) -> str {
+    let out = "{\"ts_us\":${event.at.ts_us},\"mono_us\":${event.at.mono_us},\"pid\":$pid,\"role\":"
+    push_json_text(mut out, role)
+    out.push(",\"kind\":")
+    push_json_text(mut out, event.kind)
+    out.push(",\"name\":")
+    push_json_text(mut out, event.name)
+    if event.dur_us is .Some(duration) { out.push(",\"dur_us\":$duration") }
+    if event.count is .Some(count) { out.push(",\"count\":$count") }
+    if event.summary is .Some(s) {
+        out.push(",\"count\":${s.count},\"slow_count\":${s.slow_count},\"total_us\":${s.total_us},\"max_us\":${s.max_us}")
+    }
+    if event.detail is .Some(detail) {
+        out.push(",\"detail\":")
+        push_json_text(mut out, detail)
+    }
+    out.push("}\n")
+    out
+}
+
+priv fn push_json_text(mut out: str, text: str) {
+    out.push("\"")
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 0x20 && c != '"' && c != '\\' { continue }
+        out.push(text[from..i])
+        from = i + 1
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            _ => {
+                let hex = "0123456789abcdef"
+                out.push("\\u00")
+                out.push(hex[(c / 16).to_u64()..(c / 16).to_u64() + 1])
+                out.push(hex[(c % 16).to_u64()..(c % 16).to_u64() + 1])
+            }
+        }
+    }
+    out.push(text[from..])
+    out.push("\"")
+}
+
+/// Lines waiting for the writer. A full journal drops events and counts them, so a slow disk
+/// never stalls the window.
+@derive(Eq, Show)
+pub struct Journal {
+    pid: u32
+    role: str
+    capacity: u64
+    lines: Vec<str> = []
+    dropped: u64 = 0
+    closed: bool = false
+    /// Lines the writer took but hasn't been told to write yet, and when it must.
+    chunk: str = ""
+    flush_at: Option<u64> = .None
+}
+
+/// What the writer does next.
+@derive(Eq, Show, std.Json)
+pub struct Writes {
+    /// Each is one write, in this order.
+    pub chunks: Vec<str>
+    /// How long to wait for more events, or none to wait until one comes.
+    pub wait_us: Option<u64>
+    /// The log is complete: nothing comes after these chunks.
+    pub done: bool
+}
+
+pub fn Journal.new(pid: u32, role: str, capacity: u32) -> Journal {
+    Journal { pid, role: role.clone(), capacity: capacity.to_u64() }
+}
+
+/// Queues an event. True when the writer must be woken for it.
+pub fn Journal.record(mut j: Journal, event: Event) -> bool {
+    if j.closed { return false }
+    if j.lines.len() >= j.capacity {
+        j.dropped = j.dropped.saturating_add(1)
+        return false
+    }
+    j.lines.push(event_line(j.pid, j.role, event))
+    j.lines.len() == 1
+}
+
+/// Accepts no more events. The next [[Journal.write]] ends the log.
+pub fn Journal.close(mut j: Journal) { j.closed = true }
+
+/// The file can't be written: accepts no more events, and forgets the queued ones.
+pub fn Journal.abandon(mut j: Journal) {
+    j.closed = true
+    j.lines = []
+    j.dropped = 0
+}
+
+/// What to write `at` this moment.
+pub fn Journal.write(mut j: Journal, at: Moment) -> Writes {
+    let chunks: Vec<str> = []
+    if j.dropped > 0 {
+        let event = Event { at, kind: "dropped", name: "channel_full", count: .Some(j.dropped) }
+        j.append(event_line(j.pid, j.role, event), at, mut chunks)
+        j.dropped = 0
+    }
+    for line in std.mem.take(mut j.lines) { j.append(line, at, mut chunks) }
+    if j.flush_at is .Some(due) { if at.mono_us >= due { j.flush(mut chunks) } }
+    if j.closed {
+        let event = Event { at, kind: "session", name: "end", dur_us: .Some(at.mono_us) }
+        j.append(event_line(j.pid, j.role, event), at, mut chunks)
+        j.flush(mut chunks)
+    }
+    let wait_us: Option<u64> = if j.flush_at is .Some(due) { .Some(due.saturating_sub(at.mono_us)) } else { .None }
+    Writes { chunks, wait_us, done: j.closed }
+}
+
+priv fn Journal.append(mut j: Journal, line: str, at: Moment, mut chunks: Vec<str>) {
+    if !j.chunk.is_empty() && j.chunk.len() + line.len() > CHUNK_BYTES { j.flush(mut chunks) }
+    if j.chunk.is_empty() { j.flush_at = .Some(at.mono_us.saturating_add(FLUSH_US)) }
+    j.chunk.push(line)
+    if j.chunk.len() >= CHUNK_BYTES { j.flush(mut chunks) }
+}
+
+priv fn Journal.flush(mut j: Journal, mut chunks: Vec<str>) {
+    if !j.chunk.is_empty() { chunks.push(j.chunk.clone()) }
+    j.chunk = ""
+    j.flush_at = .None
+}

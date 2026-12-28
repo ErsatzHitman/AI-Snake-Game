@@ -1,0 +1,365 @@
+/// Whole images: orientation, scaling and blurring, with the arithmetic of the Rust `image` crate
+/// so the output matches the original's byte for byte. Pixels are straight RGBA8.
+namespace render
+
+/// A transparent image.
+priv fn blank(w: u32, h: u32) -> image.Image {
+    image.Image { w, h, pixels: Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0) }
+}
+
+/// Whether `pixels` is exactly one `w` x `h` image, neither side empty.
+pub fn is_image(w: u32, h: u32, pixels: [u8]) -> bool {
+    w > 0 && h > 0 && pixels.len() % 4 == 0 && pixels.len() / 4 == w.to_u64() * h.to_u64()
+}
+
+/// Source-over with straight alpha onto the pixel at byte `at`; `coverage` scales the ink's alpha.
+/// `ink` is a pixel as [[rgba]] packs it.
+@inline
+priv fn over(mut dst: [u8], at: u64, ink: u32, coverage: f32) {
+    let sa = (ink >> 24).to_f32() / 255.0 * coverage
+    if sa == 1.0 {
+        std.bytes.store_u32_le_slice(mut dst, at, ink)
+        return
+    }
+    let under = std.bytes.load_u32_le(dst, at)
+    let da = (under >> 24).to_f32() / 255.0
+    let out = sa + da * (1.0 - sa)
+    if out <= 0.0 {
+        std.bytes.store_u32_le_slice(mut dst, at, 0)
+        return
+    }
+    let r = mixed(ink & 255, under & 255, sa, da, out)
+    let g = mixed((ink >> 8) & 255, (under >> 8) & 255, sa, da, out)
+    let b = mixed((ink >> 16) & 255, (under >> 16) & 255, sa, da, out)
+    std.bytes.store_u32_le_slice(mut dst, at, rgba(r, g, b, nearest(out * 255.0)))
+}
+
+@inline
+priv fn mixed(s: u32, d: u32, sa: f32, da: f32, out: f32) -> u8 {
+    nearest((s.to_f32() * sa + d.to_f32() * da * (1.0 - sa)) / out)
+}
+
+/// `v >= 0` rounded to a byte. The addend is the float below a half, so that value alone doesn't
+/// round up to 1.
+@inline
+priv fn nearest(v: f32) -> u8 { (v + 0.49999997).to_u8() }
+
+/// A pixel as the little-endian word that [[std.bytes.store_u32_le_slice]] writes as RGBA.
+@inline
+priv fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (a.to_u32() << 24)
+}
+
+@inline
+priv fn opaque(c: model.Rgb) -> u32 { rgba(c.r, c.g, c.b, 255) }
+
+/// How many parts of `size` cover `n`.
+priv fn share(n: u32, size: u32) -> u32 { n / size + (if n % size > 0 { 1 } else { 0 }) }
+
+/// Fills columns `x0..x1` of row `y`.
+priv fn fill_span(mut img: image.Image, y: u32, x0: u32, x1: u32, ink: u32) {
+    if x0 >= x1 { return }
+    let from = (y.to_u64() * img.w.to_u64() + x0.to_u64()) * 4
+    let row = img.pixels.slice_mut(from, from + (x1 - x0).to_u64() * 4)
+    let at: u64 = 0
+    while at < row.len() {
+        std.bytes.store_u32_le_slice(mut row, at, ink)
+        at += 4
+    }
+}
+
+/// The part inside `area`, which must lie within it, of an image `stride` pixels wide.
+priv fn cropped(src: [u8], stride: u32, area: model.PixelRect) -> image.Image {
+    let w = area.x1 - area.x0
+    let h = area.y1 - area.y0
+    let out = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
+    let from = area.x0.to_u64() * 4
+    for y in area.y0..area.y1 {
+        let row = y.to_u64() * stride.to_u64() * 4 + from
+        out.push_bytes(src[row..row + w.to_u64() * 4])
+    }
+    image.Image { w, h, pixels: move out }
+}
+
+/// Copies `src` into `dst` with its corner at `(x, y)`, leaving out what falls outside.
+priv fn replace(mut dst: image.Image, src: view image.Image, x: i64, y: i64) {
+    let left = std.num.max(x, 0)
+    let right = std.num.min(x + src.w.to_i64(), dst.w.to_i64())
+    if left >= right { return }
+    let bytes = ((right - left) * 4).to_u64()
+    for row in std.num.max(y, 0)..std.num.min(y + src.h.to_i64(), dst.h.to_i64()) {
+        let from = (((row - y) * src.w.to_i64() + left - x) * 4).to_u64()
+        let to = ((row * dst.w.to_i64() + left) * 4).to_u64()
+        let target = dst.pixels.slice_mut(to, to + bytes)
+        std.slice.copy_bytes(mut target, src.pixels.view_of()[from..from + bytes])
+    }
+}
+
+/// The source flipped then turned clockwise, matching [[model.Orient.fwd]].
+pub fn oriented(w: u32, h: u32, pixels: [u8], turns: u8, flip: bool) -> image.Image {
+    placed(w, h, pixels, turns % 4, flip)
+}
+
+/// Undoes [[oriented]]: the image that becomes `source` once flipped then turned.
+pub fn unoriented(w: u32, h: u32, pixels: [u8], turns: u8, flip: bool) -> image.Image {
+    let back: u8 = (4 - turns % 4) % 4
+    // Flipping after the turn back is flipping first and turning the other way.
+    placed(w, h, pixels, if flip { turns % 4 } else { back }, flip)
+}
+
+const TILE: u32 = 32
+
+priv fn placed(width: u32, height: u32, src: [u8], turns: u8, flip: bool) -> image.Image {
+    let w = width.to_i64()
+    let h = height.to_i64()
+    let (ow, oh): (i64, i64) = if turns % 2 == 1 { (h, w) } else { (w, h) }
+    // The source pixel index of output (0, 0), and its steps along an output row and column.
+    let (start, right, down): (i64, i64, i64) = match turns {
+        0 => (0, 1, w)
+        1 => ((h - 1) * w, -w, 1)
+        2 => (h * w - 1, -1, -w)
+        _ => (w - 1, w, -1)
+    }
+    if flip {
+        // The flip mirrors source columns: column c is read from w - 1 - c.
+        match turns {
+            0 => { start = w - 1; right = -1 }
+            1 => { start = h * w - 1; down = -1 }
+            2 => { start = (h - 1) * w; right = 1 }
+            _ => { start = 0; down = 1 }
+        }
+    }
+    let out = blank(ow.to_u32(), oh.to_u32())
+    let dst = out.pixels.view_of_mut()
+    // Tiles keep both sides of a quarter turn in the cache.
+    let ty: i64 = 0
+    while ty < oh {
+        let bottom = std.num.min(ty + TILE.to_i64(), oh)
+        let tx: i64 = 0
+        while tx < ow {
+            let side = std.num.min(tx + TILE.to_i64(), ow)
+            for y in ty..bottom {
+                let from = start + y * down + tx * right
+                let to = (y * ow + tx) * 4
+                for _ in tx..side {
+                    std.bytes.store_u32_le_slice(mut dst, to.to_u64(), std.bytes.load_u32_le(src, from.to_u64() * 4))
+                    from += right
+                    to += 4
+                }
+            }
+            tx = side
+        }
+        ty = bottom
+    }
+    out
+}
+
+/// The triangle filter's input pixels and weights for each output pixel along one axis.
+priv struct Taps {
+    /// First input pixel and first weight of each output pixel, and one past the last weight.
+    spans: Vec<Span>
+    weights: Vec<f32>
+}
+
+@derive(Copy)
+priv struct Span {
+    left: u64
+    from: u64
+    to: u64
+}
+
+priv fn triangle_taps(input: u32, output: u32) -> Taps {
+    let ratio = input.to_f32() / output.to_f32()
+    let reach = ratio.max(1.0)
+    let last = input.to_i64()
+    let taps = Taps { spans: Vec.with_capacity<Span>(output.to_u64()), weights: [] }
+    for o in 0..output {
+        let center = (o.to_f32() + 0.5) * ratio
+        let left = std.num.clamp((center - reach).floor().to_i64(), 0, last - 1)
+        let right = std.num.clamp((center + reach).ceil().to_i64(), left + 1, last)
+        let center = center - 0.5
+        let from = taps.weights.len()
+        let sum: f32 = 0.0
+        for i in left..right {
+            let x = ((i.to_f32() - center) / reach).abs()
+            let weight: f32 = if x < 1.0 { 1.0 - x } else { 0.0 }
+            taps.weights.push(weight)
+            sum += weight
+        }
+        let to = taps.weights.len()
+        for i in from..to { taps.weights[i] /= sum }
+        taps.spans.push(Span { left: left.to_u64(), from, to })
+    }
+    taps
+}
+
+@inline
+priv fn channels(p: u32) -> simd<f32, 4> {
+    let lanes = std.simd.u32x4.splat(p) >> std.simd.u32x4.from_array([0, 8, 16, 24])
+    std.simd.u32x4.to_f32(lanes & std.simd.u32x4.splat(255))
+}
+
+/// `source` resampled to `w` x `h` with a triangle filter, columns first. Channels are filtered on
+/// their own, so premultiply an image with transparency.
+priv fn resize(source: view image.Image, w: u32, h: u32) -> image.Image {
+    if source.w == w && source.h == h { return image.Image { w, h, pixels: source.pixels.clone() } }
+    let out = blank(w, h)
+    if source.w == 0 || source.h == 0 { return out }
+    let across = triangle_taps(source.w, w)
+    let columns = triangle_taps(source.h, h)
+    let src = source.pixels.view_of()
+    let dst = out.pixels.view_of_mut()
+    let count = source.w.to_u64()
+    let mixed: Vec<f32> = Vec.filled<f32>(count * 4, 0.0)
+    for y in 0..h.to_u64() {
+        let span = columns.spans[y]
+        std.slice.fill<f32>(mut mixed, 0.0)
+        let line = mixed.view_of_mut()
+        for tap in span.from..span.to {
+            let from = (span.left + tap - span.from) * count * 4
+            add_scaled(mut line, src[from..from + count * 4], columns.weights[tap])
+        }
+        let row = y * w.to_u64() * 4
+        for x in 0..w.to_u64() {
+            let span = across.spans[x]
+            let sum = std.simd.f32x4.splat(0.0)
+            let at = span.left * 4
+            for tap in span.from..span.to {
+                sum += std.simd.f32x4.load_slice(line, at) * std.simd.f32x4.splat(across.weights[tap])
+                at += 4
+            }
+            let c = sum.to_array()
+            std.bytes.store_u32_le_slice(mut dst, row + x * 4, rgba(nearest(c[0]), nearest(c[1]), nearest(c[2]), nearest(c[3])))
+        }
+    }
+    out
+}
+
+/// Adds `src * weight` to `line`, byte for float.
+priv fn add_scaled(mut line: [f32], src: [u8], weight: f32) {
+    let factor = std.simd.f32x4.splat(weight)
+    let at: u64 = 0
+    while at + 4 <= src.len() {
+        let sum = std.simd.f32x4.load_slice(line, at) + channels(std.bytes.load_u32_le(src, at)) * factor
+        std.simd.f32x4.store_slice(sum, mut line, at)
+        at += 4
+    }
+}
+
+/// The radii of the three box blurs that together look like a Gaussian blur of `sigma`.
+priv fn box_radii(sigma: f32) -> [u64; 3] {
+    let ideal = (12.0 * (sigma * sigma) / 3.0 + 1.0).sqrt()
+    let low = ideal.floor()
+    if low % 2.0 == 0.0 { low -= 1.0 }
+    let small = (0.25 * 3.0 * (low + 3.0) - 3.0 * (sigma * sigma) * (1.0 / (low + 1.0))).round().to_u64()
+    let near = box_radius(low)
+    let far = box_radius(low + 2.0)
+    [if small > 0 { near } else { far }, if small > 1 { near } else { far }, if small > 2 { near } else { far }]
+}
+
+/// Half of a box `size` wide, made odd.
+priv fn box_radius(size: f32) -> u64 {
+    let half = (size - 1.0).to_u64() / 2
+    if half % 2 == 0 { half + 1 } else { half }
+}
+
+/// Almost a Gaussian blur of `data`, which holds `w` x `h` samples of `n` channels (1 or 4) each.
+/// Edge pixels repeat outward.
+priv fn fast_blur(mut data: Vec<u8>, w: u64, h: u64, n: u64, sigma: f32) {
+    if w == 0 || h == 0 { return }
+    let scratch: Vec<u8> = Vec.filled<u8>(data.len(), 0)
+    for radius in box_radii(sigma) {
+        let rows = scratch.view_of_mut()
+        for y in 0..h {
+            let from = y * w * n
+            let to = from + w * n
+            if n == 1 {
+                blur_line_gray(data.view_of()[from..to], mut rows[from..to], w, radius)
+            } else {
+                blur_line(data.view_of()[from..to], mut rows[from..to], w, radius)
+            }
+        }
+        blur_columns(scratch, mut data, w * n, h, radius)
+    }
+}
+
+// Sums are whole numbers under 2^24 for every radius a blur here can have, so integers and the
+// original's floats agree.
+
+priv fn blur_line(line: [u8], mut out: [u8], w: u64, radius: u64) {
+    let weight = std.simd.f32x4.splat(1.0 / (radius * 2 + 1).to_f32())
+    let half = std.simd.f32x4.splat(0.49999997)
+    let sum = channels(std.bytes.load_u32_le(line, 0)) * std.simd.f32x4.splat((radius + 1).to_f32())
+    for x in 1..=radius { sum += channels(std.bytes.load_u32_le(line, std.num.min(x, w - 1) * 4)) }
+    for x in 0..w {
+        let c = std.simd.f32x4.to_u32(sum * weight + half).to_array()
+        std.bytes.store_u32_le_slice(mut out, x * 4, c[0] | (c[1] << 8) | (c[2] << 16) | (c[3] << 24))
+        let next = std.num.min(x + radius + 1, w - 1) * 4
+        let previous: u64 = if x > radius { (x - radius) * 4 } else { 0 }
+        sum = sum + channels(std.bytes.load_u32_le(line, next)) - channels(std.bytes.load_u32_le(line, previous))
+    }
+}
+
+priv fn blur_line_gray(line: [u8], mut out: [u8], w: u64, radius: u64) {
+    let weight = 1.0 / (radius * 2 + 1).to_f32()
+    let sum = line[0].to_u32() * (radius + 1).to_u32()
+    for x in 1..=radius { sum += line[std.num.min(x, w - 1)].to_u32() }
+    for x in 0..w {
+        out[x] = nearest(sum.to_f32() * weight)
+        let previous: u64 = if x > radius { x - radius } else { 0 }
+        sum = sum + line[std.num.min(x + radius + 1, w - 1)].to_u32() - line[previous].to_u32()
+    }
+}
+
+/// `row` is a row's length in bytes; every byte column is blurred on its own.
+priv fn blur_columns(src: [u8], mut dst: [u8], row: u64, h: u64, radius: u64) {
+    let weight = 1.0 / (radius * 2 + 1).to_f32()
+    let sums: Vec<u32> = [v.to_u32() * (radius + 1).to_u32() for v in src[0..row]]
+    for y in 1..=radius {
+        let from = std.num.min(y, h - 1) * row
+        let line = src[from..from + row]
+        for x in 0..row { sums[x] += line[x].to_u32() }
+    }
+    for y in 0..h {
+        let next = std.num.min(y + radius + 1, h - 1) * row
+        let previous: u64 = if y > radius { (y - radius) * row } else { 0 }
+        blur_row(mut sums, src[next..next + row], src[previous..previous + row], mut dst[y * row..(y + 1) * row], weight)
+    }
+}
+
+/// Writes one row of averages, then moves the sums down a row.
+@overflow(wrap)
+priv fn blur_row(mut sums: [u32], next: [u8], previous: [u8], mut dst: [u8], weight: f32) {
+    let factor = std.simd.f32x8.splat(weight)
+    let half = std.simd.f32x8.splat(0.49999997)
+    let n = dst.len()
+    let at: u64 = 0
+    while at + 8 <= n {
+        let sum = std.simd.u32x8.load_slice(sums, at)
+        let mean = std.simd.f32x8.to_u32(std.simd.u32x8.to_f32(sum) * factor + half)
+        store_bytes8(mean, mut dst, at)
+        std.simd.u32x8.store_slice(sum + load_bytes8(next, at) - load_bytes8(previous, at), mut sums, at)
+        at += 8
+    }
+    while at < n {
+        dst[at] = nearest(sums[at].to_f32() * weight)
+        sums[at] = sums[at] + next[at].to_u32() - previous[at].to_u32()
+        at += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn load_bytes8(src: [u8], at: u64) -> simd<u32, 8> {
+    let a = std.bytes.load_u32_le(src, at)
+    let b = std.bytes.load_u32_le(src, at + 4)
+    let shifts = std.simd.u32x8.from_array([0, 8, 16, 24, 0, 8, 16, 24])
+    (std.simd.u32x8.from_array([a, a, a, a, b, b, b, b]) >> shifts) & std.simd.u32x8.splat(255)
+}
+
+@inline
+priv fn store_bytes8(v: simd<u32, 8>, mut dst: [u8], at: u64) {
+    let c = v.to_array()
+    std.bytes.store_u32_le_slice(mut dst, at, c[0] | (c[1] << 8) | (c[2] << 16) | (c[3] << 24))
+    std.bytes.store_u32_le_slice(mut dst, at + 4, c[4] | (c[5] << 8) | (c[6] << 16) | (c[7] << 24))
+}
