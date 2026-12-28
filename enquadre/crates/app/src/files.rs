@@ -69,10 +69,25 @@ pub fn run(command: &str, file: &Path) -> Result<Option<String>, String> {
         shell.arg(&line.flag).raw_arg(&line.line).creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(not(windows))]
-    shell.arg(&line.flag).arg(&line.line);
+    match file.to_str() {
+        Some(_) => shell.arg(&line.flag).arg(&line.line),
+        None => shell.arg(&line.flag).arg(raw_line(command, file)?),
+    };
     let out = shell.output().map_err(|error| error.to_string())?;
     span.finish_with(|| format!("ok={}", out.status.success()));
     config::command_outcome(out.status.success(), &out.stdout, &out.stderr).map_err(|trap| trap.to_string())?
+}
+
+/// The shell line for a path that isn't text, which the core can't hold: it quotes another name, and
+/// the path then takes its place.
+#[cfg(not(windows))]
+fn raw_line(command: &str, file: &Path) -> Result<std::ffi::OsString, String> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    const STAND_IN: &str = "\u{f8ff}file\u{f8ff}";
+    let line = config::shell_line(Platform::HOST, command, Path::new(STAND_IN)).map_err(|trap| trap.to_string())?.line;
+    let path = file.as_os_str().as_bytes().split(|byte| *byte == b'\'').collect::<Vec<_>>().join(&br"'\''"[..]);
+    let parts: Vec<_> = line.split(STAND_IN).map(str::as_bytes).collect();
+    Ok(std::ffi::OsString::from_vec(parts.join(&path[..])))
 }
 
 /// Runs the after-capture command on a copied image, as a file that is gone afterwards.
@@ -115,6 +130,7 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
 
     fn image(seed: u8) -> Image {
         Image { width: 2, height: 1, pixels: vec![seed, 2, 3, 255, 4, 5, 6, 255] }
@@ -160,5 +176,83 @@ mod tests {
         assert!(run_on_image("ls -ld \"$(dirname {file})\" | grep -q '^drwx------'", &image(1)).unwrap().is_none());
         assert_eq!(run("echo no >&2; false;", Path::new("/x")).unwrap_err(), "no");
         assert_eq!(run("true", Path::new("/x")).unwrap(), None);
+    }
+
+    /// A path that is hard on a shell.
+    #[cfg(unix)]
+    fn odd_path() -> Gen<PathBuf> {
+        let odd = [&b"a"[..], b" ", b"'", b"\"", b"$HOME", b"`id`", b"$(id)", b"\\", b"\n", b"\r", b";", b"&", b"|", b"*", b"{file}", b"%", b"-", b"#", b"~", b"!", "é漢👩‍👩‍👧e\u{301}".as_bytes(), b"\xff", b"\xc3"];
+        gens::vec(gens::constant_from(odd), 1..=6).map(|bits| {
+            use std::os::unix::ffi::OsStringExt;
+            Path::new("/tmp").join(std::ffi::OsString::from_vec(bits.concat()))
+        })
+    }
+
+    /// The after-capture command gets the path as one word, whatever is in it.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn the_command_gets_the_very_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let folder = tempfile::tempdir().unwrap();
+        let out = folder.path().join("out");
+        property(gens::tuple((odd_path(), bool::arbitrary())), |cx, (path, is_placed)| {
+            cx.collect(if path.to_str().is_some() { "text" } else { "not text" });
+            let out = out.display();
+            let command = if is_placed { format!("printf %s {{file}} > {out}; echo") } else { format!("exec > {out}; printf %s") };
+            prop_assert_eq!(run(&command, &path), Ok(None));
+            prop_assert_eq!(fs::read(folder.path().join("out")).unwrap(), path.as_os_str().as_bytes().to_vec());
+        })
+        .cover("not text", 5.)
+        .runs(100)
+        .check();
+    }
+
+    /// Whatever has the names already, and with several saves at once, each gets a file of its own.
+    #[tear_pbt::test]
+    fn saves_keep_out_of_the_way() {
+        let taken = gens::vec(gens::tuple((gens::u8_range(1..=6), gens::u8_range(0..=2))), 0..=5);
+        property(gens::tuple((taken, gens::usize_range(1..=4))), |_cx, (taken, count)| {
+            let folder = tempfile::tempdir().unwrap();
+            let folder = folder.path();
+            for (n, kind) in taken {
+                let path = folder.join(if n == 1 { "shot.png".to_owned() } else { format!("shot ({n}).png") });
+                if fs::symlink_metadata(&path).is_ok() {
+                    continue;
+                }
+                match kind {
+                    0 => fs::write(path, "mine").unwrap(),
+                    1 => fs::create_dir(path).unwrap(),
+                    // A link to nothing.
+                    #[cfg(unix)]
+                    _ => std::os::unix::fs::symlink("nowhere", path).unwrap(),
+                    #[cfg(windows)]
+                    _ => fs::write(path, "mine").unwrap(),
+                }
+            }
+            let list = || fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+            let before = list();
+            let save = |seed| save_new(&image(seed), folder, "shot", Format::Png, 92).unwrap();
+            let paths: Vec<_> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..count as u8).map(|seed| scope.spawn(move || save(seed))).collect();
+                threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+            });
+            for (seed, path) in paths.iter().enumerate() {
+                prop_assert_eq!(open(path).unwrap(), image(seed as u8));
+                prop_assert!(!before.contains(path.file_name().unwrap()));
+            }
+            prop_assert_eq!(list().len(), before.len() + count);
+        })
+        .runs(60)
+        .check();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_text_reaches_the_command() {
+        use std::os::unix::ffi::OsStrExt;
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join(std::ffi::OsStr::from_bytes(b"it's \xff.png"));
+        fs::write(&file, "https://example.com/a").unwrap();
+        assert_eq!(run("cat", &file), Ok(Some("https://example.com/a".into())));
     }
 }

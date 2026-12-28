@@ -1,0 +1,407 @@
+//! The parts around the capture screen: snap targets, output frames, sprites, names, and what no
+//! platform should ever send.
+
+use enquadre_core::capture::*;
+use tear_pbt::prelude::*;
+
+fn wild() -> Gen<i32> {
+    gens::frequency([(3, gens::i32_range(-50..=500)), (1, gens::i32_range(i32::MIN..=i32::MAX)), (1, gens::constant_from([
+        i32::MIN, i32::MIN + 1, -1, 0, 1, 65535, 65536, 0x0fff_ffff, 0x1000_0000, i32::MAX,
+    ]))])
+}
+
+fn wild_rect() -> Gen<Rect> {
+    let wild = gens::tuple((wild(), wild(), wild(), wild())).map(|(a, b, c, d)| Rect::new(a, b, c, d));
+    gens::one_of([rect_in(-60, 400), wild])
+}
+
+fn rect_in(low: i32, high: i32) -> Gen<Rect> {
+    let side = || gens::tuple((gens::i32_range(low..=high), gens::i32_range(low..=high)));
+    gens::tuple((side(), side())).map(|((a, b), (c, d))| Rect::new(a.min(b), c.min(d), a.max(b), c.max(d)))
+}
+
+fn wild_scale() -> Gen<f32> {
+    let odd = gens::constant_from([0., -1., 0.1, 8., 9., 1e30, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+    gens::frequency([(3, gens::constant_from([1., 1.25, 1.5, 2., 3.])), (2, odd), (1, gens::f32_range(-10.0..=10.))])
+}
+
+fn meet(a: Rect, b: Rect) -> Rect {
+    Rect::new(a.left.max(b.left), a.top.max(b.top), a.right.min(b.right), a.bottom.min(b.bottom))
+}
+
+fn has(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn holds(outer: Rect, r: Rect) -> bool {
+    meet(outer, r) == r && r.left < r.right && r.top < r.bottom
+}
+
+fn press(key: &str) -> KeyPress {
+    KeyPress { key: key.to_owned(), ..Default::default() }
+}
+
+fn screen(options: Options, output: &Output) -> Session {
+    let mut session = Session::new(options).unwrap();
+    assert!(session.add(output, &vec![90; (output.width * output.height * 4) as usize]).unwrap());
+    session
+}
+
+// ---- Targets
+
+#[tear_pbt::test]
+fn a_displays_targets_are_its_windows_scaled() {
+    let scale = gens::constant_from([1., 1.25, 1.5, 2., 3.]);
+    let display = rect_in(-600, 900).filter(|r| r.width() > 0 && r.height() > 0);
+    property((gens::vec(rect_in(-700, 1000), 0..=6), display, scale), |cx, (windows, display, scale)| {
+        let targets = display_targets(&windows, display, scale).unwrap();
+        let px = |v: i32| (v as f32 * scale) as i32;
+        let mut expected = vec![];
+        for w in windows {
+            let r = meet(w, display);
+            if r.left < r.right && r.top < r.bottom && r.width() > 8 && r.height() > 8 {
+                let (x, y) = (display.left, display.top);
+                expected.push(Rect::new(px(r.left - x), px(r.top - y), px(r.right - x), px(r.bottom - y)));
+            }
+        }
+        cx.collect_in("windows", expected.len().min(3).to_string());
+        expected.push(Rect::new(0, 0, px(display.width()), px(display.height())));
+        prop_assert_eq!(targets, expected);
+    })
+    .check();
+}
+
+#[tear_pbt::test]
+fn no_window_list_breaks_the_targets() {
+    let tree = gens::tuple((wild_rect(), gens::frequency([(4, gens::u32_range(0..=4)), (1, gens::u32_range(0..=u32::MAX))])));
+    let given = (gens::vec(tree, 0..=8), gens::vec(wild_rect(), 0..=3), wild_rect(), wild_scale());
+    property(given, |cx, (tree, displays, whole, scale)| {
+        let windows: Vec<Rect> = tree.iter().map(|(area, _)| *area).collect();
+        let targets = display_targets(&windows, whole, scale).unwrap();
+        if !targets.is_empty() {
+            cx.collect("a display");
+        }
+        if let Some(all) = targets.last() {
+            prop_assert!(targets.iter().all(|r| meet(*all, *r) == *r && r.left <= r.right && r.top <= r.bottom), "{targets:?}");
+        }
+        let tree: Vec<TreeWindow> = tree.into_iter().map(|(area, depth)| TreeWindow { area, depth }).collect();
+        let targets = desktop_targets(&tree, &displays, whole).unwrap();
+        if !targets.is_empty() {
+            cx.collect("a desktop");
+        }
+        if !targets.is_empty() {
+            let all = Rect::new(0, 0, whole.width(), whole.height());
+            prop_assert!(targets.iter().all(|r| holds(all, *r)), "{targets:?} in {all:?}");
+        }
+    })
+    .cover("a display", 5.)
+    .cover("a desktop", 5.)
+    .check();
+}
+
+#[derive(Clone, Debug)]
+struct Window {
+    area: Rect,
+    children: Vec<Window>,
+}
+
+fn window(depth: u32) -> Gen<Window> {
+    let children = if depth == 0 { gens::constant(vec![]) } else { gens::vec(window(depth - 1), 0..=3) };
+    gens::tuple((rect_in(-100, 500), children)).map(|(area, children)| Window { area, children })
+}
+
+fn list(windows: &[Window], depth: u32, out: &mut Vec<TreeWindow>) {
+    for w in windows {
+        out.push(TreeWindow { area: w.area, depth });
+        list(&w.children, depth + 1, out);
+    }
+}
+
+/// Children before their parent, without the small ones and all inside them.
+fn innermost_first(windows: &[Window], parent: Option<Rect>, out: &mut Vec<Rect>) {
+    for w in windows {
+        let area = parent.map_or(w.area, |p| meet(w.area, p));
+        let keep = match parent {
+            None => area.width() > 0 && area.height() > 0,
+            Some(p) => area.width() >= 48 && area.height() >= 48 && area != p,
+        };
+        if keep {
+            innermost_first(&w.children, Some(area), out);
+            out.push(area);
+        }
+    }
+}
+
+#[tear_pbt::test]
+fn the_innermost_window_comes_first() {
+    let desktop = rect_in(-50, 450).filter(|r| r.width() > 0 && r.height() > 0);
+    property((gens::vec(window(3), 0..=3), gens::vec(rect_in(-50, 450), 0..=2), desktop), |cx, (windows, displays, desktop)| {
+        let (mut tree, mut expected) = (vec![], vec![]);
+        list(&windows, 0, &mut tree);
+        innermost_first(&windows, None, &mut expected);
+        cx.collect_in("found", (expected.len().min(9) / 3 * 3).to_string());
+        expected.extend(&displays);
+        let expected: Vec<Rect> = expected.into_iter().map(|r| meet(r, desktop)).filter(|r| holds(desktop, *r)).collect();
+        let targets = desktop_targets(&tree, &displays, desktop).unwrap();
+        let (x, y) = (desktop.left, desktop.top);
+        let back: Vec<Rect> = targets.iter().map(|r| Rect::new(r.left + x, r.top + y, r.right + x, r.bottom + y)).collect();
+        prop_assert_eq!(back, expected);
+    })
+    .check();
+}
+
+// ---- Outputs
+
+#[tear_pbt::test]
+fn a_desktop_screenshot_splits_into_its_outputs() {
+    let output = gens::tuple((gens::i32_range(200..=2000), gens::i32_range(200..=1500), gens::constant_from([1., 1.25, 1.5, 1.75, 2.]), gens::i32_range(-300..=300)));
+    property((gens::vec(output, 1..=4), gens::i32_range(-900..=900)), |cx, (outputs, left)| {
+        let most = outputs.iter().map(|o| o.2).fold(1., f64::max);
+        let mut x = left;
+        let layout: Vec<OutputLayout> = outputs
+            .iter()
+            .map(|&(w, h, scale, y)| {
+                let logical = Rect::new(x, y, x + w, y + h);
+                x += w;
+                let px = |v: i32| (f64::from(v) * scale).round() as i32;
+                OutputLayout { logical, native_width: px(w), native_height: px(h) }
+            })
+            .collect();
+        let top = layout.iter().map(|o| o.logical.top).min().unwrap();
+        let bottom = layout.iter().map(|o| o.logical.bottom).max().unwrap();
+        let px = |v: i32| (f64::from(v) * most).round() as i32;
+        let (width, height) = (px(x - left), px(bottom - top));
+        cx.collect_in("outputs", layout.len().to_string());
+        let crops = portal_crops(&layout, width, height).unwrap();
+        prop_assert!(crops.is_some(), "no crops of {width} x {height} for {layout:?}");
+        for ((crop, o), &(_, _, scale, _)) in crops.unwrap().iter().zip(&layout).zip(&outputs) {
+            prop_assert!(holds(Rect::new(0, 0, width, height), *crop), "{crop:?}");
+            if scale == most {
+                prop_assert!((crop.width() - o.native_width).abs() <= 1 && (crop.height() - o.native_height).abs() <= 1, "{crop:?} for {o:?}");
+            }
+        }
+    })
+    .check();
+}
+
+#[tear_pbt::test]
+fn no_layout_breaks_the_crops() {
+    let output = gens::tuple((wild_rect(), wild(), wild()))
+        .map(|(logical, native_width, native_height)| OutputLayout { logical, native_width, native_height });
+    property((gens::vec(output, 0..=4), wild(), wild()), |_, (outputs, width, height)| {
+        if let Some(crops) = portal_crops(&outputs, width, height).unwrap() {
+            prop_assert_eq!(crops.len(), outputs.len());
+            prop_assert!(crops.iter().all(|r| meet(Rect::new(0, 0, width, height), *r) == *r), "{crops:?}");
+        }
+    })
+    .check();
+}
+
+/// Where the pixel at (x, y) of a `w` x `h` frame shows, by the meaning of `wl_output.transform`.
+fn shown(transform: u32, (w, h): (i32, i32), (x, y): (i32, i32)) -> (i32, i32) {
+    // The compositor flips, then turns; this undoes the turn first.
+    let mut at = (x, y);
+    let mut size = (w, h);
+    for _ in 0..transform % 4 {
+        at = (size.1 - 1 - at.1, at.0);
+        size = (size.1, size.0);
+    }
+    if transform >= 4 { (size.0 - 1 - at.0, at.1) } else { at }
+}
+
+#[tear_pbt::test]
+fn a_turned_frame_has_every_pixel_where_it_shows() {
+    property((gens::i32_range(1..=9), gens::i32_range(1..=9), gens::u32_range(0..=7)), |_, (w, h, transform)| {
+        let pixels: Vec<u8> = (0..w * h).flat_map(|i| (i as u32 * 77).to_le_bytes()).collect();
+        let swaps = transform % 2 == 1;
+        // A logical size of the turned aspect, so that the frame still needs its turn.
+        let logical = if swaps { (h, w) } else { (w, h) };
+        let logical = if w == h { (5, 5) } else { logical };
+        let (tw, th, turned) = orient_frame(&pixels, (w, h), transform, logical).unwrap().unwrap();
+        prop_assert_eq!((tw, th), if swaps { (h, w) } else { (w, h) });
+        for y in 0..h {
+            for x in 0..w {
+                let (tx, ty) = shown(transform, (w, h), (x, y));
+                let (from, to) = (((y * w + x) * 4) as usize, ((ty * tw + tx) * 4) as usize);
+                prop_assert_eq!(&pixels[from..from + 4], &turned[to..to + 4], "{transform}: ({x}, {y}) to ({tx}, {ty})");
+            }
+        }
+    })
+    .check();
+}
+
+#[tear_pbt::test]
+fn no_frame_breaks_the_turn() {
+    let given = (gens::u32_range(0..=9), wild(), wild(), wild(), wild(), gens::usize_range(0..=70));
+    property(given, |_, (transform, w, h, lw, lh, len)| {
+        let turned = orient_frame(&vec![7; len], (w, h), transform, (lw, lh)).unwrap();
+        let fits = transform < 8 && w > 0 && h > 0 && i128::from(w) * i128::from(h) * 4 == len as i128;
+        prop_assert_eq!(turned.is_some(), fits);
+    })
+    .check();
+}
+
+// ---- The session
+
+#[tear_pbt::test]
+fn a_screenshot_is_taken_only_when_its_size_fits() {
+    let side = || gens::frequency([(3, gens::i32_range(-2..=12)), (1, wild())]);
+    let len = gens::frequency([(3, gens::constant(0_isize)), (1, gens::isize_range(-5..=5))]);
+    let near = gens::tuple((wild_rect(), wild_rect(), wild_scale())).map(|(area, work, scale)| Monitor { area, work, scale });
+    let rest = gens::tuple((gens::vec(near, 0..=2), gens::vec(wild_rect(), 0..=3), gens::option(wild_rect())));
+    property((side(), side(), len, rest), |cx, (width, height, off, (monitors, targets, last))| {
+        let whole = i128::from(width.max(0)) * i128::from(height.max(0)) * 4;
+        let len = if whole <= 4096 { (whole as isize + off).max(0) as usize } else { 4 };
+        let mut session = Session::new(Options::default()).unwrap();
+        let added = session.add(&Output { width, height, monitors, targets, last }, &vec![1; len]).unwrap();
+        prop_assert_eq!(added, whole > 0 && whole == len as i128);
+        if added {
+            cx.collect("taken");
+        }
+        for y in [i32::MIN, 0, 3, i32::MAX] {
+            for event in [Pointer::Move, Pointer::Down, Pointer::Move, Pointer::Up] {
+                session.pointer(0, event, y, 2).unwrap();
+            }
+            session.key(&press("r")).unwrap();
+            session.key(&press("Right")).unwrap();
+            let mut frame = vec![0; len];
+            prop_assert_eq!(session.render(0, false, &mut frame).unwrap().is_some(), added);
+        }
+    })
+    .cover("taken", 20.)
+    .check();
+}
+
+#[tear_pbt::test]
+fn only_an_area_inside_has_pixels() {
+    let near = rect_in(-1, 17);
+    property((gens::one_of([near, wild_rect()]), gens::bool_with_prob(0.1).map(u32::from)), |cx, (area, output)| {
+        let (width, height) = (20, 14);
+        let pixels: Vec<u8> = (0..width * height * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let mut session = Session::new(Options::default()).unwrap();
+        session.add(&Output::display(width, height, 1.), &pixels).unwrap();
+        let crop = session.crop(output, area).unwrap();
+        let inside = output == 0 && holds(Rect::new(0, 0, width, height), area);
+        if inside {
+            cx.collect("inside");
+        }
+        let expected = inside.then(|| {
+            let rows = (area.top..area.bottom).flat_map(|y| (area.left..area.right).map(move |x| ((y * width + x) * 4) as usize));
+            rows.flat_map(|i| [pixels[i], pixels[i + 1], pixels[i + 2], 255]).collect::<Vec<u8>>()
+        });
+        prop_assert_eq!(crop, expected);
+    })
+    .example((Rect::new(0, 0, 65535, 65535), 0))
+    .cover("inside", 5.)
+    .check();
+}
+
+/// Without a drag, the only area shown is the target under the pointer.
+#[tear_pbt::test]
+fn a_highlight_is_under_the_pointer() {
+    let point = || gens::tuple((gens::i32_range(0..=119), gens::i32_range(0..=79)));
+    let step = gens::frequency([(4, gens::constant("move")), (3, gens::constant("down")), (2, gens::constant("lost")), (1, gens::constant("w"))]);
+    let steps = gens::vec(gens::tuple((step, point())), 1..=8);
+    property((gens::vec(rect_in(0, 80), 1..=3), steps), |cx, (targets, steps)| {
+        let mut session = screen(Options::default(), &Output { targets, ..Output::display(120, 80, 1.) });
+        for (step, (x, y)) in steps {
+            match step {
+                "move" => session.pointer(0, Pointer::Move, x, y),
+                "down" => session.pointer(0, Pointer::Down, x, y),
+                "lost" => session.lost_pointer(),
+                key => session.key(&press(key)),
+            }
+            .unwrap();
+            let state = session.state().unwrap();
+            if let (false, false, Some(live)) = (state.dragging, state.selected, state.live) {
+                cx.collect("highlight");
+                prop_assert!(has(live, state.cursor.x, state.cursor.y), "{live:?} after {step}, pointer at {:?}", state.cursor);
+            }
+        }
+    })
+    .cover("highlight", 10.)
+    .check();
+}
+
+#[tear_pbt::test]
+fn a_drag_selects_the_same_area_from_any_corner() {
+    property((rect_in(0, 110), gens::bool()), |cx, (area, snap)| {
+        assume!(area.width() > 8 && area.height() > 8);
+        let options = Options { toggles: Toggles { snap, ..Default::default() }, last_pixel_is_edge: false, ..Default::default() };
+        cx.collect(if snap { "snap" } else { "free" });
+        let corners = [(area.left, area.top), (area.right, area.top), (area.right, area.bottom), (area.left, area.bottom)];
+        for i in 0..4 {
+            let (from, to) = (corners[i], corners[(i + 2) % 4]);
+            let mut session = screen(options, &Output { targets: vec![], ..Output::display(120, 120, 1.) });
+            session.pointer(0, Pointer::Down, from.0, from.1).unwrap();
+            session.pointer(0, Pointer::Move, 60, 60).unwrap();
+            session.pointer(0, Pointer::Up, to.0, to.1).unwrap();
+            prop_assert_eq!(session.state().unwrap().live, Some(area));
+        }
+    })
+    .check();
+}
+
+#[tear_pbt::test]
+fn nudging_there_and_back_changes_nothing() {
+    let area = rect_in(20, 100).filter(|r| r.width() > 25 && r.height() > 25);
+    let key = gens::constant_from([("Left", "Right"), ("Right", "Left"), ("Up", "Down"), ("Down", "Up")]);
+    property((area, key, gens::bool(), gens::bool(), gens::usize_range(1..=2)), |_, (area, (there, back), shift, ctrl, times)| {
+        let mut session = screen(Options::default(), &Output { last: Some(area), ..Output::display(130, 130, 1.) });
+        session.key(&press("r")).unwrap();
+        prop_assert_eq!(session.state().unwrap().live, Some(area));
+        let held = |key: &str| KeyPress { shift, ctrl, ..press(key) };
+        (0..times).for_each(|_| drop(session.key(&held(there)).unwrap()));
+        let moved = session.state().unwrap().live.unwrap();
+        prop_assert!(moved != area);
+        prop_assert_eq!((moved.width(), moved.height()) == (area.width(), area.height()), !shift);
+        (0..times).for_each(|_| drop(session.key(&held(back)).unwrap()));
+        prop_assert_eq!(session.state().unwrap().live, Some(area));
+    })
+    .check();
+}
+
+// ---- Sprites, countdown, names
+
+#[tear_pbt::test]
+fn every_sprite_has_its_pixels() {
+    property((wild_scale(), gens::u8_range(0..=255), gens::u32_range(0..=1100), gens::u32_range(0..=u32::MAX)), |_, (scale, seconds, px, color)| {
+        let panel = countdown_sprite(scale, seconds).unwrap();
+        prop_assert!(panel.width > 0 && panel.height > 0);
+        prop_assert_eq!(panel.rgba.len(), panel.width as usize * panel.height as usize * 4);
+        let mark = logo(px, color).unwrap();
+        prop_assert_eq!(mark.rgba.len(), mark.width as usize * mark.height as usize * 4);
+        prop_assert_eq!(mark.width, px.clamp(1, 1024));
+        let solid = mark.rgba.chunks(4).find(|p| p[3] == 255);
+        prop_assert!(px < 24 || solid.is_some_and(|p| p[..3] == color.to_be_bytes()[1..]), "{solid:?}");
+    })
+    .runs(20)
+    .check();
+}
+
+#[tear_pbt::test]
+fn the_countdown_counts_every_second() {
+    property((gens::u8_range(0..=255), wild(), wild(), wild_scale()), |_, (seconds, x, y, scale)| {
+        let mut step = countdown_start(seconds).unwrap();
+        for left in (1..=seconds).rev() {
+            prop_assert_eq!(step, CountdownStep::Show { seconds: left });
+            step = countdown_tick(left).unwrap();
+        }
+        prop_assert_eq!(step, CountdownStep::Capture { after_ms: if seconds == 0 { 0 } else { 80 } });
+        let at = countdown_place(Point { x, y }, scale).unwrap();
+        prop_assert!(at.x > x || x == i32::MAX);
+        prop_assert!(at.y > y || y == i32::MAX);
+    })
+    .check();
+}
+
+#[tear_pbt::test]
+fn names_count_up() {
+    let number = gens::frequency([(1, gens::u64_range(0..=3)), (1, gens::u64_range(0..=u64::MAX))]);
+    property((gens::string().max_len(12), gens::string().max_len(4), number, gens::u32_range(0..=u32::MAX)), |_, (stem, ext, n, color)| {
+        let name = numbered_name(&stem, &ext, n).unwrap();
+        prop_assert_eq!(name, if n <= 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") });
+        prop_assert_eq!(format_hex(color).unwrap(), format!("#{:06X}", color & 0xff_ffff));
+    })
+    .check();
+}

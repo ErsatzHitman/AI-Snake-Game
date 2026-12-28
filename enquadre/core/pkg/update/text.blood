@@ -38,12 +38,13 @@ priv fn next_line(text: str, mut at: u64) -> Option<view str> from { text } {
     .Some(if end > start && text.byte(end - 1) == '\r' { text[start..end - 1] } else { text[start..end] })
 }
 
-/// The first line of a tool's error output, or `fallback` when it printed nothing.
+/// The first line with words in a tool's error output, or `fallback` when there is none.
 pub fn first_line(output: str, fallback: str) -> str {
     let at: u64 = 0
-    match next_line(output, mut at) {
-        .Some(line) => trimmed(line).to_owned(),
-        .None => trimmed(fallback).to_owned(),
+    loop {
+        let .Some(line) = next_line(output, mut at) else { return trimmed(fallback).to_owned() }
+        let text = trimmed(line).to_owned()
+        if text.len > 0 { return text }
     }
 }
 

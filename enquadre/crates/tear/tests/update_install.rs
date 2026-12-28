@@ -1,0 +1,366 @@
+//! Installs signed releases on a pretend computer that fails at any step.
+
+#[path = "../src/update/disk.rs"]
+mod disk;
+
+use disk::*;
+use enquadre_core::update::*;
+use std::collections::BTreeMap;
+use tear_pbt::prelude::*;
+
+type Faults = BTreeMap<usize, Fault>;
+
+/// More actions than any update takes.
+const MANY: usize = 60;
+
+fn thing() -> Gen<Thing> {
+    gens::frequency([(6, gens::constant(Thing::Whole)), (1, gens::constant_from([Thing::Missing, Thing::Empty, Thing::Folder]))])
+}
+
+fn scene() -> Gen<Scene> {
+    let kind = gens::frequency([(4, gens::constant(Kind::Portable)), (3, gens::constant(Kind::App)), (2, gens::constant_from(Kind::ALL))]);
+    let installed = gens::tuple((bool::arbitrary(), bool::arbitrary(), bool::arbitrary(), gens::u8_range(0..=7)));
+    let package = gens::tuple((thing(), thing(), thing(), thing(), bool::arbitrary()));
+    gens::tuple((kind, installed, package, bool::arbitrary())).map(|(kind, installed, package, needs_admin)| {
+        let (has_core, has_runtime, has_license, stale) = installed;
+        let (exe, core, runtime, license, is_loose) = package;
+        Scene { kind, has_core, has_runtime, has_license, stale, exe, core, runtime, license, is_loose, needs_admin }
+    })
+}
+
+fn good_scene() -> Gen<Scene> {
+    scene().map(|scene| {
+        let or_missing = |thing| if thing == Thing::Whole { thing } else { Thing::Missing };
+        Scene { exe: Thing::Whole, core: or_missing(scene.core), runtime: or_missing(scene.runtime), ..scene }
+    })
+}
+
+/// One failure; `scripts` are the failing commands of the administrator's script.
+fn fault(scripts: Gen<u8>) -> Gen<Fault> {
+    let plain = gens::constant_from([Fault::Fails, Fault::Denied, Fault::Halfway, Fault::Refuses, Fault::Corrupt]);
+    gens::frequency([(3, plain), (1, scripts.map(Fault::Script))])
+}
+
+/// The actions an update of `scene` takes when nothing fails.
+fn actions(scene: &Scene) -> Vec<&'static str> {
+    let mut machine = Machine::new(scene.clone());
+    install(&mut machine, &Faults::new());
+    machine.log
+}
+
+/// The step, out of any number, that `fault` can happen at.
+fn step_for(actions: &[&str], step: usize, fault: Fault) -> usize {
+    let script = actions.iter().position(|name| *name == "osascript");
+    script.filter(|_| matches!(fault, Fault::Script(_))).unwrap_or(step % actions.len())
+}
+
+/// The machine after an update, and how that ended.
+fn install(machine: &mut Machine, faults: &Faults) -> Action {
+    let mut installer = machine.installer();
+    let mut action = installer.start().unwrap();
+    for step in 0..MANY {
+        if is_final(&action) {
+            assert_eq!(installer.next(&Reply::Done).unwrap(), action, "the last action stays");
+            return action;
+        }
+        // Only the matching steps know these two.
+        let fault = faults.get(&step).copied().filter(|fault| match (fault, &action) {
+            (Fault::Corrupt, action) => matches!(action, Action::Download { .. }),
+            (Fault::Script(_), Action::Run { program, .. }) => program.ends_with("osascript"),
+            (Fault::Script(_), _) => false,
+            _ => true,
+        });
+        let reply = machine.run(&action, fault);
+        action = installer.next(&reply).unwrap();
+    }
+    panic!("the update never ends: {:?}", machine.log);
+}
+
+#[tear_pbt::test]
+fn an_undisturbed_update_installs_the_whole_release() {
+    property(good_scene(), |cx, scene| {
+        cx.collect(format!("{:?}", scene.kind));
+        let mut machine = Machine::new(scene.clone());
+        let end = install(&mut machine, &Faults::new());
+        let Action::Finish { launch } = &end else { panic!("{end:?}") };
+        if scene.kind == Kind::Setup {
+            prop_assert_eq!(machine.files.get(&launch.program).map(String::as_str), Some("the package"));
+            prop_assert!(machine.is_old());
+        } else {
+            prop_assert!(machine.is_new(), "{:?}", machine.files);
+            let license = machine.files.iter().find(|(path, _)| path.contains("LICENSE")).map(|(_, text)| text.as_str());
+            if scene.kind != Kind::Image && scene.kind != Kind::App && scene.has_license && scene.license == Thing::Whole {
+                prop_assert_eq!(license, Some("new license"));
+            }
+        }
+        prop_assert_eq!(machine.leftovers(), Vec::<&String>::new());
+        prop_assert_eq!(machine.trampled(), None);
+    })
+    .cover("App", 5.)
+    .cover("Portable", 5.)
+    .cover("Image", 1.)
+    .cover("Tar", 1.)
+    .cover("Setup", 1.)
+    .runs(200)
+    .check();
+}
+
+/// The promise to the user: after one failure anywhere the old version or the new one is whole, the
+/// error says which, and nothing else is left on the disk.
+#[tear_pbt::test]
+fn after_one_failure_a_whole_version_is_installed() {
+    property(gens::tuple((scene(), gens::usize_range(0..=999), fault(gens::constant_from([1, 2, 4])))), |cx, (scene, step, fault)| {
+        let step = step_for(&actions(&scene), step, fault);
+        let mut machine = Machine::new(scene.clone());
+        let end = install(&mut machine, &Faults::from([(step, fault)]));
+        cx.collect(machine.log[step]);
+        let is_finished = matches!(end, Action::Finish { .. });
+        cx.collect(if is_finished { "finishes" } else { "fails" });
+        if is_finished && scene.kind != Kind::Setup {
+            prop_assert!(machine.is_new(), "finished with {:?}", machine.files);
+        } else {
+            prop_assert!(machine.is_old(), "{end:?} with {:?}", machine.files);
+        }
+        if let Action::Fail { error } = &end {
+            prop_assert!(!error.is_empty());
+        }
+        if !machine.is_cleanup_broken {
+            prop_assert_eq!(machine.leftovers(), Vec::<&String>::new());
+        }
+        prop_assert_eq!(machine.trampled(), None);
+    })
+    .cover("rename", 3.)
+    .cover("osascript", 1.)
+    .cover("finishes", 10.)
+    .cover("fails", 10.)
+    .runs(500)
+    .check();
+}
+
+/// Even when the undo fails too, the old version is still somewhere. Failures come in runs, since the
+/// steps after the first one are the undo.
+#[tear_pbt::test]
+fn no_number_of_failures_loses_the_old_version() {
+    let faults = gens::vec(gens::tuple((gens::usize_range(0..=999), gens::usize_range(1..=3), fault(gens::u8_range(1..=15)))), 0..=4);
+    property(gens::tuple((scene(), faults)), |cx, (scene, faults)| {
+        let mut machine = Machine::new(scene.clone());
+        let actions = actions(&scene);
+        let faults = faults.into_iter().flat_map(|(step, run, fault)| {
+            let first = step_for(&actions, step, fault);
+            (first..first + run).map(move |step| (step, fault))
+        });
+        let end = install(&mut machine, &faults.collect());
+        let is_whole = machine.is_old() || machine.is_new();
+        cx.collect(if is_whole { "whole" } else { "broken" });
+        if matches!(end, Action::Finish { .. }) {
+            prop_assert!(scene.kind == Kind::Setup || machine.is_new(), "finished with {:?}", machine.files);
+        } else if !machine.is_new() {
+            prop_assert_eq!(machine.lost(), Vec::<String>::new(), "{end:?} with {:?}", machine.files);
+        }
+        prop_assert_eq!(machine.trampled(), None);
+    })
+    .runs(500)
+    .check();
+}
+
+#[tear_pbt::test]
+fn a_killed_update_leaves_a_whole_version_and_the_next_one_works() {
+    property(gens::tuple((good_scene(), gens::usize_range(0..=999))), |cx, (scene, steps)| {
+        let steps = steps % (actions(&scene).len() + 1);
+        let mut machine = Machine::new(scene.clone());
+        let mut installer = machine.installer();
+        let mut action = installer.start().unwrap();
+        for _ in 0..steps {
+            if is_final(&action) {
+                break;
+            }
+            let reply = machine.run(&action, None);
+            action = installer.next(&reply).unwrap();
+        }
+        cx.collect(if is_final(&action) { "over" } else { "killed" });
+        if scene.kind == Kind::Portable {
+            // Windows has no way to swap three files in one step.
+            prop_assert!(machine.is_new() || machine.lost().is_empty(), "{:?}", machine.files);
+        } else {
+            prop_assert!(machine.is_old() || machine.is_new(), "{:?}", machine.files);
+        }
+        // The system unmounts what the dead process left.
+        machine.mounted = None;
+        if machine.files.contains_key(&machine.site.exe) || scene.kind == Kind::Image {
+            let end = install(&mut machine, &Faults::new());
+            prop_assert!(matches!(end, Action::Finish { .. }), "{end:?}");
+            prop_assert!(scene.kind == Kind::Setup || machine.is_new(), "{:?}", machine.files);
+        }
+    })
+    .cover("killed", 20.)
+    .runs(200)
+    .check();
+}
+
+fn reply() -> Gen<Reply> {
+    let kind = gens::constant_from([FileKind::Missing, FileKind::File, FileKind::Folder, FileKind::Other]);
+    let bytes = gens::one_of(vec![gens::constant_from([0, 1, 11, u64::MAX]), u64::arbitrary()]);
+    let path = gens::one_of(vec![gens::string(), gens::constant_from(["", "/", "C:\\", "/t\u{0}", "'\"\\"].map(String::from))]);
+    let sha256 = gens::one_of(vec![gens::string(), gens::constant(digest(b"the package"))]);
+    gens::frequency([
+        (3, gens::constant(Reply::Done)),
+        (3, path.map(|path| Reply::Path { path })),
+        (3, gens::tuple((bytes.clone(), sha256)).map(|(bytes, sha256)| Reply::Downloaded { bytes, sha256 })),
+        (3, gens::tuple((bool::arbitrary(), gens::string())).map(|(ok, output)| Reply::Exited { ok, output })),
+        (3, gens::tuple((kind, bytes)).map(|(kind, bytes)| Reply::Found { kind, bytes })),
+        (1, gens::string().map(|error| Reply::Denied { error })),
+        (1, gens::string().map(|error| Reply::Failed { error })),
+    ])
+}
+
+/// A reply that keeps the update going, so nonsense also reaches the later steps.
+fn hopeful(action: &Action) -> Reply {
+    match action {
+        Action::MakeTempDir { .. } | Action::MakeTempFile { .. } => Reply::Path { path: "/x".into() },
+        Action::Download { .. } => Reply::Downloaded { bytes: 11, sha256: digest(b"the package") },
+        Action::Inspect { path, .. } if path.ends_with(".app") => Reply::Found { kind: FileKind::Folder, bytes: 0 },
+        Action::Inspect { .. } => Reply::Found { kind: FileKind::File, bytes: 1 },
+        Action::Run { args, .. } if args[0] == "-dv" => Reply::Exited { ok: true, output: "Identifier=dev.example.enquadre\nTeamIdentifier=A".into() },
+        Action::Run { .. } => Reply::Exited { ok: true, output: String::new() },
+        _ => Reply::Done,
+    }
+}
+
+#[tear_pbt::test]
+fn no_reply_traps_an_installer() {
+    let replies = gens::vec(gens::tuple((reply(), gens::u8_range(0..=19))), 0..=70);
+    let odd = gens::constant_from(["", "/", "\\", "a", "/a", "C:", "C:\\", "\\\\?\\C:\\x\\y.exe", "/A.app/Contents/MacOS/A", "..", "/ü/\u{0}/漢\u{301}"].map(String::from));
+    let site = gens::tuple((gens::option(gens::one_of(vec![odd, gens::string()])), gens::string(), bool::arbitrary()));
+    property(gens::tuple((scene(), site, replies)), |cx, (scene, (exe, text, is_bare), replies)| {
+        let mut machine = Machine::new(scene);
+        if let Some(exe) = exe {
+            machine.site.appimage.clone_from(&exe);
+            machine.site.exe = exe;
+        }
+        if is_bare {
+            machine.site.home = text.clone();
+            machine.site.system_root = text.clone();
+            machine.site.updates_dir = text.clone();
+            machine.site.agent = text;
+        }
+        let mut installer = machine.installer();
+        let mut action = installer.start().unwrap();
+        let mut steps = 0;
+        for (reply, sense) in replies {
+            if is_final(&action) {
+                break;
+            }
+            let reply = if sense > 0 { hopeful(&action) } else { reply };
+            action = installer.next(&reply).unwrap();
+            steps += 1;
+        }
+        cx.collect(match steps { 0..=3 => "short", 4..=12 => "medium", _ => "long" });
+        cx.collect(if is_final(&action) { "over" } else { "going" });
+        while !is_final(&action) {
+            action = installer.next(&Reply::Failed { error: String::new() }).unwrap();
+            steps += 1;
+            prop_assert!(steps < 200, "the update never ends");
+        }
+        prop_assert_eq!(installer.next(&Reply::Done).unwrap(), action);
+    })
+    .cover("medium", 5.)
+    .cover("long", 0.5)
+    .runs(300)
+    .check();
+}
+
+/// Whatever the host calls out of turn, an update runs once and in order.
+#[tear_pbt::test]
+fn calls_out_of_turn_change_nothing() {
+    let calls = gens::vec(gens::u8_range(0..=3), 0..=40);
+    property(gens::tuple((good_scene(), bool::arbitrary(), calls)), |cx, (scene, skips_start, calls)| {
+        let mut machine = Machine::new(scene.clone());
+        let mut installer = machine.installer();
+        // An answer to a question nobody asked can only be the start.
+        let mut action = if skips_start { installer.next(&Reply::Done).unwrap() } else { installer.start().unwrap() };
+        prop_assert_eq!(&action, &Action::Lock);
+        let mut again = 0;
+        let mut calls = calls.into_iter();
+        for _ in 0..MANY {
+            if calls.next() == Some(0) {
+                again += 1;
+                prop_assert_eq!(installer.start().unwrap(), action.clone(), "start in the middle repeats the action");
+            }
+            if is_final(&action) {
+                break;
+            }
+            let reply = machine.run(&action, None);
+            action = installer.next(&reply).unwrap();
+        }
+        cx.collect(if again > 0 { "started again" } else { "in turn" });
+        prop_assert!(matches!(action, Action::Finish { .. }), "{action:?}");
+        prop_assert!(scene.kind == Kind::Setup || machine.is_new());
+        prop_assert_eq!(installer.start().unwrap(), action, "start after the end");
+    })
+    .cover("started again", 20.)
+    .runs(150)
+    .check();
+}
+
+// ---- what these found ---------------------------------------------------------------------------
+
+#[test]
+fn a_damaged_library_stops_the_update() {
+    for thing in [Thing::Empty, Thing::Folder] {
+        let mut machine = Machine::new(Scene { runtime: thing, has_core: false, has_runtime: false, ..Scene::plain(Kind::Portable) });
+        let end = install(&mut machine, &Faults::new());
+        assert_eq!(end, Action::Fail { error: "Update archive did not contain a valid vcruntime140.dll.".into() });
+        assert!(machine.is_old());
+    }
+}
+
+/// Wherever it fails: also after a library that wasn't there before was put in place.
+#[test]
+fn an_undone_update_takes_its_new_library_away() {
+    let scene = Scene { has_core: false, ..Scene::plain(Kind::Portable) };
+    for step in 0..actions(&scene).len() {
+        let mut machine = Machine::new(scene.clone());
+        let end = install(&mut machine, &Faults::from([(step, Fault::Fails)]));
+        assert!(if matches!(end, Action::Finish { .. }) { machine.is_new() } else { machine.is_old() }, "step {step}: {:?}", machine.files);
+    }
+}
+
+fn admin(commands: u8) -> (Machine, Action) {
+    let scene = Scene { needs_admin: true, ..Scene::plain(Kind::App) };
+    let step = actions(&scene).iter().position(|name| *name == "osascript").unwrap();
+    let mut machine = Machine::new(scene);
+    let end = install(&mut machine, &Faults::from([(step, Fault::Script(commands))]));
+    (machine, end)
+}
+
+#[test]
+fn a_backup_that_stays_is_no_failed_update() {
+    let (machine, end) = admin(4);
+    assert!(matches!(end, Action::Finish { .. }) && machine.is_new(), "{end:?}");
+}
+
+#[test]
+fn the_only_copy_of_the_app_is_kept() {
+    let (machine, end) = admin(14);
+    let Action::Fail { error } = end else { panic!("{end:?}") };
+    assert!(error.contains("The old version is at "), "{error}");
+    assert_eq!(machine.lost(), Vec::<String>::new());
+}
+
+#[test]
+fn a_tarball_without_a_folder_brings_its_license() {
+    let mut machine = Machine::new(Scene { is_loose: true, ..Scene::plain(Kind::Tar) });
+    install(&mut machine, &Faults::new());
+    assert!(machine.is_new() && machine.files.values().any(|text| text == "new license"), "{:?}", machine.files);
+}
+
+#[test]
+fn start_only_starts_once() {
+    let mut machine = Machine::new(Scene::plain(Kind::Portable));
+    let mut installer = machine.installer();
+    let first = installer.start().unwrap();
+    let reply = machine.run(&first, None);
+    let second = installer.next(&reply).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(installer.start().unwrap(), second);
+}

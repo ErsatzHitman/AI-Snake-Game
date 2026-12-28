@@ -24,7 +24,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{Mutex, mpsc},
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const DELAY: &str = "ENQUADRE_CAPTURE_DELAY";
@@ -211,6 +211,21 @@ pub fn start_capture(trigger: Trigger, delay: Option<u8>, done: impl FnOnce() + 
 /// The selecting part of a `--capture` process.
 pub struct Selection(Option<CaptureGuard>);
 
+/// Waits for `child` to end, and says how long that took. Stops it when it takes longer than `limit`:
+/// a window can't close while its graphics are still being set up, which can take many seconds.
+fn ends_within(child: &mut Child, limit: Duration) -> Option<Duration> {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return Some(start.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
 impl Selection {
     /// `None` when another process is already capturing: then exit.
     pub fn begin() -> Option<Selection> {
@@ -229,7 +244,10 @@ impl Selection {
         }
         let countdown = if platform::is_wayland() { None } else { spawn_plain(&["--countdown", &seconds.to_string()]) };
         let Some(mut child) = countdown else { return std::thread::sleep(Duration::from_secs(seconds.into())) };
-        let _ = child.wait();
+        let delay = Duration::from_secs(seconds.into());
+        let left = ends_within(&mut child, delay + Duration::from_secs(1)).map_or(Duration::ZERO, |took| delay.saturating_sub(took));
+        // It ended too soon if it could not open.
+        std::thread::sleep(left);
         // About five frames for the compositor to take the countdown off the screen.
         std::thread::sleep(Duration::from_millis(80));
     }
@@ -382,6 +400,17 @@ pub fn read_image(path: &Path) -> Option<Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_does_not_end_is_stopped() {
+        let start = |seconds: &str| Command::new("sleep").arg(seconds).spawn().unwrap();
+        let mut stuck = start("60");
+        assert_eq!(ends_within(&mut stuck, Duration::from_millis(100)), None);
+        assert!(!stuck.wait().unwrap().success());
+        assert!(ends_within(&mut start("0.1"), Duration::from_secs(20)).is_some_and(|took| took >= Duration::from_millis(100)));
+    }
 
     #[test]
     fn only_one_process_captures_at_a_time() {
@@ -401,10 +430,80 @@ mod tests {
     fn a_child_reports_over_its_own_pipe() {
         let (mut reader, writer) = io::pipe().unwrap();
         let mut command = Command::new("sh");
-        command.args(["-c", "printf F >&$ENQUADRE_REPORT_FD; echo noise"]).stdout(Stdio::null());
+        command.args(["-c", "printf F > /dev/fd/$ENQUADRE_REPORT_FD; echo noise"]).stdout(Stdio::null());
         let mut child = spawn_with_pipe(&mut command, &File::from(owned(writer))).unwrap();
         assert_eq!(Report::read(&mut reader), Some(Report::SelectionFinished));
         assert_eq!(Report::read(&mut reader), None);
         assert!(child.wait().unwrap().success());
+    }
+
+    /// Children that start and report at the same time: each reader gets its own child's reports, all
+    /// of them, and the end as soon as that child is gone, whatever the others do.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn children_report_only_to_their_own_reader() {
+        let child = gens::tuple((gens::vec(crate::report::tests::any_report(), 0..=5), gens::option(gens::usize_range(0..=400))));
+        property(gens::vec(child, 1..=5), |cx, children| {
+            let folder = tempfile::tempdir().unwrap();
+            // This one was there before and stays: it must not hold the others' pipes open.
+            let (_, writer) = io::pipe().unwrap();
+            let mut long = spawn_with_pipe(Command::new("sleep").arg("30"), &File::from(owned(writer))).unwrap();
+            std::thread::scope(|scope| {
+                for (n, (reports, cut)) in children.iter().enumerate() {
+                    let file = folder.path().join(n.to_string());
+                    cx.collect(if cut.is_some() { "cut" } else { "whole" });
+                    scope.spawn(move || {
+                        let mut bytes = Vec::new();
+                        let mut whole = 0;
+                        for report in reports {
+                            report.write(&mut bytes).unwrap();
+                            whole += usize::from(cut.is_none_or(|cut| bytes.len() <= cut));
+                        }
+                        bytes.truncate(cut.unwrap_or(usize::MAX));
+                        std::fs::write(&file, bytes).unwrap();
+                        let (mut reader, writer) = io::pipe().unwrap();
+                        let mut command = Command::new("sh");
+                        command.args(["-c", "cat \"$1\" > /dev/fd/$ENQUADRE_REPORT_FD", "sh"]).arg(&file);
+                        let mut child = spawn_with_pipe(&mut command, &File::from(owned(writer))).unwrap();
+                        for report in &reports[..whole] {
+                            assert_eq!(Report::read(&mut reader).as_ref(), Some(report));
+                        }
+                        assert_eq!(Report::read(&mut reader), None);
+                        assert!(child.wait().unwrap().success());
+                    });
+                }
+            });
+            assert!(long.try_wait().unwrap().is_none(), "the readers waited for another child");
+            long.kill().unwrap();
+            long.wait().unwrap();
+        })
+        .cover("whole", 20.)
+        .cover("cut", 20.)
+        .runs(40)
+        .check();
+    }
+
+    /// Captures begin and end in any order, asked for by several processes: one at a time.
+    #[tear_pbt::test]
+    fn captures_take_turns() {
+        property(gens::vec(gens::tuple((bool::arbitrary(), gens::usize_range(0..=2))), 1..=30), |cx, steps| {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("capture.lock");
+            let mut held: [Option<CaptureGuard>; 3] = [None, None, None];
+            for (begins, who) in steps {
+                if !begins {
+                    held[who] = None;
+                    continue;
+                }
+                let is_free = held.iter().all(Option::is_none);
+                let guard = begin_capture_at(&path);
+                prop_assert_eq!(guard.is_some(), is_free);
+                cx.collect(if is_free { "began" } else { "refused" });
+                held[who] = guard.or(held[who].take());
+            }
+        })
+        .cover("began", 20.)
+        .cover("refused", 20.)
+        .check();
     }
 }

@@ -95,6 +95,33 @@ priv fn replace(mut dst: image.Image, src: view image.Image, x: i64, y: i64) {
     }
 }
 
+/// Straight RGBA with each color weighted by its alpha. In straight RGBA the color of a transparent
+/// pixel (often black) would bleed into the visible pixels it is mixed with and darken them.
+priv fn weighted(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let at: u64 = 0
+    while at + 4 <= src.len() {
+        let a = src[at + 3].to_u32()
+        for c in src[at..at + 3] { out.push(((c.to_u32() * a + 127) / 255).to_u8()) }
+        out.push(src[at + 3])
+        at += 4
+    }
+    out
+}
+
+/// Back from [[weighted]] to straight RGBA.
+priv fn unweighted(mut pixels: Vec<u8>) {
+    let dst = pixels.view_of_mut()
+    let at: u64 = 0
+    while at + 4 <= dst.len() {
+        let a = dst[at + 3].to_u32()
+        if a > 0 {
+            for i in at..at + 3 { dst[i] = std.num.min((dst[i].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+        }
+        at += 4
+    }
+}
+
 /// The source flipped then turned clockwise, matching [[model.Orient.fwd]].
 pub fn oriented(w: u32, h: u32, pixels: [u8], turns: u8, flip: bool) -> image.Image {
     placed(w, h, pixels, turns % 4, flip)

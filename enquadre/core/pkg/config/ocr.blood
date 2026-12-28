@@ -16,12 +16,16 @@ pub fn ocr_size(size: ImageSize) -> ImageSize {
     ImageSize { width: size.width * 2, height: size.height * 2 }
 }
 
-/// `size` shrunk to an engine that takes no side longer than `limit`.
+/// `size` shrunk to an engine that takes no side longer than `limit`. A thin capture keeps a pixel.
 pub fn ocr_fitted(size: ImageSize, limit: u32) -> ImageSize {
     let longest = std.num.max(size.width, size.height)
     if longest <= limit { return size }
-    let k = limit.to_f32() / longest.to_f32()
-    ImageSize { width: (size.width.to_f32() * k).to_u32(), height: (size.height.to_f32() * k).to_u32() }
+    ImageSize { width: fitted_side(size.width, limit, longest), height: fitted_side(size.height, limit, longest) }
+}
+
+priv fn fitted_side(side: u32, limit: u32, longest: u32) -> u32 {
+    let fitted = (side.to_u64() * limit.to_u64() / longest.to_u64()).to_u32()
+    std.num.max(fitted, std.num.min(std.num.min(side, limit), 1))
 }
 
 /// The recognized lines as the text to copy.

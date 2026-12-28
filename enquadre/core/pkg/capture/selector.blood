@@ -411,6 +411,8 @@ priv fn nudge(mut s: Selector, key: Key, mods: Mods) {
 
 /// The platform took the pointer away mid-press: drop the drag or button press without acting on it.
 pub fn Selector.lost_capture(mut s: Selector) {
+    // The target from before the drag: the pointer may be far from it now.
+    if s.dragging { s.hover = .None }
     s.dragging = false
     s.moving = false
     s.pressed = .None

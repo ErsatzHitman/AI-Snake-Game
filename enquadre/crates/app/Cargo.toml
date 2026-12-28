@@ -55,5 +55,8 @@ objc2-core-graphics = { version = "0.3", features = ["CGColor", "CGColorSpace", 
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSString", "NSURL", "NSValue"] }
 objc2-vision = { version = "0.3", features = ["VNRequest", "VNRequestHandler", "VNRecognizeTextRequest", "VNObservation", "VNTypes", "objc2-core-foundation"] }
 
+[dev-dependencies]
+tear-pbt = { workspace = true }
+
 [build-dependencies]
 winresource = "0.1"

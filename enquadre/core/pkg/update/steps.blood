@@ -108,6 +108,7 @@ pub enum Reply {
 /// The action whose reply is due.
 @derive(Copy, Eq, Show)
 priv enum Step {
+    Begin
     Lock
     SetupDir
     SetupFile
@@ -140,6 +141,7 @@ priv enum Step {
     AppSwap
     AppClear
     AppAdmin
+    AppLook
     AppTouch
     ImageFile
     ImageDownload
@@ -172,6 +174,8 @@ pub struct Installer {
     release: Release
     site: Site
     step: Step
+    /// The last action handed out.
+    action: Action
     arch: str
     asset: ReleaseAsset
     digest: str
@@ -187,6 +191,8 @@ pub struct Installer {
     /// The unpacked files that a portable Windows copy swaps, in order, and how many are set aside.
     parts: Vec<str>
     set_aside: u64
+    /// For each of those, whether there was an old file to set aside.
+    replaced: Vec<bool>
     /// How many of `CORE_LIBRARIES` were looked for in the archive.
     looked: u64
     /// The signing team of the installed app.
@@ -202,7 +208,8 @@ pub fn Installer.new(config: Config, current: Version, release: Release, site: S
         current: current.clone()
         release: release.clone()
         site: site.clone()
-        step: .Lock
+        step: .Begin
+        action: .Lock
         arch: ""
         asset: ReleaseAsset { name: "", url: "", size: 0 }
         digest: ""
@@ -213,6 +220,7 @@ pub fn Installer.new(config: Config, current: Version, release: Release, site: S
         fresh: ""
         parts: []
         set_aside: 0
+        replaced: []
         looked: 0
         team: ""
         license: ""
@@ -221,10 +229,12 @@ pub fn Installer.new(config: Config, current: Version, release: Release, site: S
     }
 }
 
-/// The first action.
+/// The first action, or the current one once the update is under way.
 pub fn Installer.start(mut i: Installer) -> Action {
-    if !i.config.is_enabled() { return stop(mut i, "Updates are not set up in this build.") }
-    expect(mut i, .Lock, .Lock)
+    if i.step == .Begin {
+        i.action = if i.config.is_enabled() { expect(mut i, .Lock, .Lock) } else { stop(mut i, "Updates are not set up in this build.") }
+    }
+    i.action.clone()
 }
 
 priv fn expect(mut i: Installer, step: Step, move action: Action) -> Action {
@@ -378,8 +388,15 @@ priv fn download_problem(i: Installer, reply: Reply) -> Option<str> {
     }
 }
 
-/// Answers the last action's reply with the next action. After `Finish` or `Fail` it repeats that.
+/// Answers the last action's reply with the next action. After `Finish` or `Fail` it repeats that,
+/// and before the start it is [[Installer.start]].
 pub fn Installer.next(mut i: Installer, reply: Reply) -> Action {
+    if i.step == .Begin { return i.start() }
+    i.action = advance(mut i, reply)
+    i.action.clone()
+}
+
+priv fn advance(mut i: Installer, reply: Reply) -> Action {
     match i.step {
         .Lock => {
             if reply is .Denied { .. } { return stop(mut i, "An update is already in progress.") }
@@ -389,7 +406,7 @@ pub fn Installer.next(mut i: Installer, reply: Reply) -> Action {
         .SetupDir | .SetupFile | .SetupDownload | .SetupClear | .SetupPlace => next_setup(mut i, reply),
         .ZipStage | .ZipDownload | .ZipFolder | .ZipUnpack | .ZipCheck | .ZipLibrary | .ZipClear | .ZipLook | .ZipSetAside | .ZipPlace | .ZipRestore => next_zip(mut i, reply),
         .AppTeam | .AppTarget | .AppCaches | .AppStage | .AppDownload | .AppMountFolder | .AppMount | .AppCheck | .AppVerify | .AppIdentity => next_app_check(mut i, reply),
-        .AppCopy | .AppTrust | .AppSwap | .AppClear | .AppAdmin | .AppTouch => next_app_swap(mut i, reply),
+        .AppCopy | .AppTrust | .AppSwap | .AppClear | .AppAdmin | .AppLook | .AppTouch => next_app_swap(mut i, reply),
         .ImageFile | .ImageDownload | .ImageMode | .ImagePlace => next_image(mut i, reply),
         .TarStage | .TarDownload | .TarFolder | .TarTool | .TarFallbackTool | .TarUnpack | .TarBinary | .TarLooseBinary | .TarMode | .TarPlace => next_tar(mut i, reply),
         .LicenseNew | .LicenseOld | .LicenseCopy => next_license(mut i, reply),
@@ -401,7 +418,7 @@ pub fn Installer.next(mut i: Installer, reply: Reply) -> Action {
             after_detach(mut i)
         },
         .ForceDetach => after_detach(mut i),
-        .Clean | .Over => clean_up(mut i),
+        .Begin | .Clean | .Over => clean_up(mut i),
     }
 }
 
@@ -497,19 +514,21 @@ priv fn swap_part(mut i: Installer) -> Action {
     expect(mut i, .ZipClear, .Remove { path })
 }
 
-priv fn place_part(mut i: Installer) -> Action {
+priv fn place_part(mut i: Installer, is_replaced: bool) -> Action {
     let from = i.parts[i.set_aside].clone()
     i.set_aside += 1
+    i.replaced.push(is_replaced)
     let to = installed_part(i, from)
     expect(mut i, .ZipPlace, .Rename { from, to })
 }
 
-/// Fails after putting back every file that was set aside, so the executable never runs with a
-/// library of another version.
+/// Fails after putting back every file that was set aside and removing those that are new, so the
+/// executable never runs with a library of another version.
 priv fn undo_parts(mut i: Installer) -> Action {
     if i.set_aside == 0 { return clean_up(mut i) }
     i.set_aside -= 1
     let to = installed_part(i, i.parts[i.set_aside])
+    if !i.replaced[i.set_aside] { return expect(mut i, .ZipRestore, .Remove { path: to }) }
     expect(mut i, .ZipRestore, .Rename { from: portable_backup_path(to), to })
 }
 
@@ -548,7 +567,12 @@ priv fn next_zip(mut i: Installer, reply: Reply) -> Action {
             look_for_library(mut i)
         },
         .ZipLibrary => {
-            if reply.is_full_file() { i.parts.push(join(i, extract, CORE_LIBRARIES[i.looked])) }
+            let library = CORE_LIBRARIES[i.looked]
+            if reply.is_full_file() {
+                i.parts.push(join(i, extract, library))
+            } else if !reply.is_kind(.Missing) {
+                return stop(mut i, "Update archive did not contain a valid $library.")
+            }
             i.looked += 1
             look_for_library(mut i)
         },
@@ -558,7 +582,7 @@ priv fn next_zip(mut i: Installer, reply: Reply) -> Action {
         },
         .ZipLook => {
             // A copy whose runtime came with the system has nothing to set aside.
-            if reply.is_kind(.Missing) { return place_part(mut i) }
+            if reply.is_kind(.Missing) { return place_part(mut i, false) }
             let from = installed_part(i, i.parts[i.set_aside])
             expect(mut i, .ZipSetAside, .Rename { from, to: portable_backup_path(from) })
         },
@@ -567,7 +591,7 @@ priv fn next_zip(mut i: Installer, reply: Reply) -> Action {
                 i.problem = "Could not move current executable out of the way: ${reply.trouble()}"
                 return undo_parts(mut i)
             }
-            place_part(mut i)
+            place_part(mut i, true)
         },
         .ZipPlace => {
             if !reply.is_ok() {
@@ -576,7 +600,13 @@ priv fn next_zip(mut i: Installer, reply: Reply) -> Action {
             }
             swap_part(mut i)
         },
-        _ => undo_parts(mut i),
+        _ => {
+            if !reply.is_ok() && i.replaced[i.set_aside] {
+                let file = installed_part(i, i.parts[i.set_aside])
+                i.problem = "${i.problem}. Rename ${portable_backup_path(file)} to $file to get the old version back."
+            }
+            undo_parts(mut i)
+        },
     }
 }
 
@@ -611,12 +641,12 @@ priv fn sh_quote(path: str) -> str { "'${std.text.replace(path, "'", r"'\''")}'"
 pub fn applescript_escape(script: str) -> str { std.text.replace(std.text.replace(script, "\\", r"\\"), "\"", "\\\"") }
 
 /// A shell command that replaces `target` with `staged` using `backup` on the same volume and
-/// restores `backup` if moving `staged` into place fails.
+/// restores `backup` if moving `staged` into place fails. A backup that can't be deleted is no failure.
 pub fn privileged_macos_swap_shell(staged: str, target: str, backup: str) -> str {
     let s = sh_quote(staged)
     let t = sh_quote(target)
     let b = sh_quote(backup)
-    "mv -f $t $b && { mv -f $s $t || { mv -f $b $t; exit 1; }; } && rm -rf $b"
+    "mv -f $t $b && { mv -f $s $t || { mv -f $b $t; exit 1; }; } && { rm -rf $b || :; }"
 }
 
 priv fn begin_app(mut i: Installer) -> Action {
@@ -724,6 +754,7 @@ priv fn after_detach(mut i: Installer) -> Action {
 priv fn next_app_swap(mut i: Installer, reply: Reply) -> Action {
     let staged = i.fresh.clone()
     let target = i.target.clone()
+    let backup = join(i, i.stage, "Enquadre.old.app")
     match i.step {
         .AppCopy => {
             if reply.is_unstarted() { return stop_with(mut i, "Could not copy updated Enquadre.app", reply) }
@@ -733,7 +764,7 @@ priv fn next_app_swap(mut i: Installer, reply: Reply) -> Action {
         .AppTrust => expect(mut i, .AppSwap, .SwapFolders { a: staged, b: target }),
         .AppSwap => {
             if reply is .Denied { .. } {
-                let shell = privileged_macos_swap_shell(staged, target, join(i, i.stage, "Enquadre.old.app"))
+                let shell = privileged_macos_swap_shell(staged, target, backup)
                 let script = "do shell script \"${applescript_escape(shell)}\" with administrator privileges"
                 return expect(mut i, .AppAdmin, run("/usr/bin/osascript", ["-e", script]))
             }
@@ -743,8 +774,15 @@ priv fn next_app_swap(mut i: Installer, reply: Reply) -> Action {
         },
         .AppAdmin => {
             if reply.is_unstarted() { return stop_with(mut i, "Could not request administrator permission to update", reply) }
-            if !reply.is_ok() { return stop(mut i, "Administrator permission is required to replace Enquadre.app.") }
+            if !reply.is_ok() { return expect(mut i, .AppLook, .Inspect { path: target, follow: true }) }
             touch_app(mut i)
+        },
+        .AppLook => {
+            let problem = "Administrator permission is required to replace Enquadre.app."
+            if reply.is_kind(.Folder) { return stop(mut i, problem) }
+            // The script could not put the old app back, so its backup must outlive the staging folder.
+            i.stage = ""
+            stop(mut i, "$problem The old version is at $backup.")
         },
         .AppClear => touch_app(mut i),
         _ => relaunch(mut i),
@@ -834,6 +872,7 @@ priv fn next_tar(mut i: Installer, reply: Reply) -> Action {
             if reply.is_unstarted() { return stop_with(mut i, "Could not extract update archive", reply) }
             if !reply.is_ok() { return stop(mut i, "Could not extract update archive.") }
             i.fresh = join(i, unpacked, "Enquadre")
+            i.license = join(i, unpacked, "LICENSE")
             let path = i.fresh.clone()
             expect(mut i, .TarBinary, .Inspect { path, follow: false })
         },
@@ -845,6 +884,7 @@ priv fn next_tar(mut i: Installer, reply: Reply) -> Action {
             }
             if i.step == .TarLooseBinary { return stop(mut i, "Update archive did not contain the Enquadre binary.") }
             i.fresh = join(i, extract, "Enquadre")
+            i.license = join(i, extract, "LICENSE")
             let path = i.fresh.clone()
             expect(mut i, .TarLooseBinary, .Inspect { path, follow: false })
         },
@@ -856,7 +896,6 @@ priv fn next_tar(mut i: Installer, reply: Reply) -> Action {
         },
         _ => {
             if !reply.is_ok() { return stop_with(mut i, "Could not replace Enquadre binary", reply) }
-            i.license = join(i, unpacked, "LICENSE")
             check_license(mut i)
         },
     }

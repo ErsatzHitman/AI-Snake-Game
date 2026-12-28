@@ -39,11 +39,13 @@ priv fn stocked() -> Renderer fails { std.NotFound } {
     r
 }
 
+// The original as fixed here: a clear layer leaves an opaque pixel opaque, and clear pixels don't
+// darken cells and blurs. That changes the image specimen and the pictures with all of them.
 test "every kind of shape draws what the original draws" {
     let expected: [u64] = [
         0x426afa641bfdfd6c, 0x3eb84fb610a09401, 0x27b86cf5951953dd, 0xec17940123acc46e, 0xc7b755f6cb9eb779
         0x96900ba6ea883782, 0x260ff857bffbe3af, 0x71c8b3f8b0cf7372, 0x0cb8c32bf78afe15, 0x8c538cbfd66820a5
-        0x9c6e499fc49ad5b2, 0xb0228049a4f022ed, 0x92e349557d522a21, 0x94804f8147063631, 0x605ac940109ffb8a
+        0x9c6e499fc49ad5b2, 0xb0228049a4f022ed, 0x92e349557d522a21, 0x94804f8147063631, 0xcdb44171c878a24a
     ]
     let r = stocked()?
     let all = specimens()
@@ -53,7 +55,7 @@ test "every kind of shape draws what the original draws" {
         std.test.assert_eq("specimen $i", hash(out.pixels), expected[i])
     }
     let out = output(mut r, picture(64, 48), document(all, no_frame()))?
-    assert hash(out.pixels) == 0x7dd61856b9edb640
+    assert hash(out.pixels) == 0xd0fb7c274e540b28
 }
 
 test "a turned, flipped and clipped document draws what the original draws" {
@@ -65,7 +67,7 @@ test "a turned, flipped and clipped document draws what the original draws" {
     doc.source_clip = .Some(box(4.0, 8.0, 30.0, 40.0))
     let out = output(mut r, picture(64, 48), doc)?
     assert out.w == 40 && out.h == 50
-    assert hash(out.pixels) == 0x21398888fa1096d4
+    assert hash(out.pixels) == 0x4ebb840bd7188f43
 }
 
 test "rectangle fill leaves the stroke alone" {

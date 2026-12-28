@@ -1,7 +1,7 @@
 /// "After capture": an optional command run after every copy or save, with the image as a file.
 ///
 /// Set it in the settings file as `after <command>`. `{file}` in the command becomes the image's
-/// path (quoted); without it, the path is added at the end. It runs through the system shell
+/// path as one word, also inside quotes; without it, the path is added at the end. It runs through the system shell
 /// (`cmd /C` on Windows, `sh -c` elsewhere), so pipes and quoting work as usual. When the command
 /// prints a link (the first http:// or https:// address in its output, JSON included), that link
 /// is put on the clipboard instead of the image, which turns one `curl` line into an uploader for
@@ -33,11 +33,71 @@ pub struct ShellLine {
     pub line: str
 }
 
-/// `command` for the image saved as `file`.
+/// `command` for the image saved as `file`, whatever its name: nothing in it runs, and it stays one
+/// word, also between quotes of the command's own.
 pub fn shell_line(platform: Platform, command: str, file: str) -> ShellLine {
-    let quoted = if platform is .Windows { "\"$file\"" } else { quote(file) }
-    let line = if command.contains("{file}") { command.replace("{file}", quoted) } else { "$command $quoted" }
-    if platform is .Windows { ShellLine { program: "cmd", flag: "/C", line } } else { ShellLine { program: "sh", flag: "-c", line } }
+    let whole = if command.contains(PLACEHOLDER) { command.clone() } else { "$command $PLACEHOLDER" }
+    if platform is .Windows { return ShellLine { program: "cmd", flag: "/C", line: for_cmd(whole, file) } }
+    ShellLine { program: "sh", flag: "-c", line: for_sh(whole, file) }
+}
+
+priv const PLACEHOLDER: str = "{file}"
+
+/// A Windows path holds no quotes, so between the command's own it needs none.
+priv fn for_cmd(command: str, file: str) -> str {
+    let parts = command.split(PLACEHOLDER)
+    let line = parts[0].clone()
+    let quoted = false
+    for i in 1..parts.len() {
+        if parts[i - 1].split("\"").len() % 2 == 0 { quoted = !quoted }
+        if quoted { line.push(file) } else { line.push("\"$file\"") }
+        line.push(parts[i])
+    }
+    line
+}
+
+/// A command with quotes gets the path in a variable: the shell never reads its value as code, even
+/// if this misjudges what is around a placeholder.
+priv fn for_sh(command: str, file: str) -> str {
+    let plain = true
+    for i in 0..command.len() {
+        if command.byte(i) is '\'' | '"' | '\\' | '`' | '$' | '#' { plain = false }
+    }
+    if plain { return command.replace(PLACEHOLDER, quote(file)) }
+    let line = "enquadre_file=${quote(file)}; "
+    // The open quotes, and the parentheses of `$(`, innermost last.
+    let open: Vec<u8> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < command.len() {
+        let c = command.byte(i)
+        let inner = if open.is_empty() { 0u8 } else { open[open.len() - 1] }
+        // Only an ASCII byte is sure to start a character, where text can be cut.
+        if c == '{' && command[i..].starts_with(PLACEHOLDER) {
+            line.push(command[from..i])
+            line.push(match inner {
+                '\'' => r#"'"${enquadre_file}"'"#
+                '"' => r"${enquadre_file}"
+                _ => r#""${enquadre_file}""#
+            })
+            i += PLACEHOLDER.len()
+            from = i
+            continue
+        }
+        if inner != 0 && c == inner {
+            open.truncate(open.len() - 1)
+        } else if inner == '\'' {
+        } else if c == '\\' {
+            i += 1
+        } else if c == '"' || (c == '\'' && inner != '"') {
+            open.push(c)
+        } else if c == '(' && (inner == ')' || (i > 0 && command.byte(i - 1) == '$')) {
+            open.push(')')
+        }
+        i += 1
+    }
+    line.push(command[from..])
+    line
 }
 
 /// `text` in single quotes for a POSIX shell.

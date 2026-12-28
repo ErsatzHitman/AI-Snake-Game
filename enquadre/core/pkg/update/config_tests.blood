@@ -24,6 +24,7 @@ test "an empty configuration turns updates off" {
     assert !Config { releases_url: " ", ..site() }.is_enabled()
     assert !Config { manifest_url: "http://enquadre.example/latest.json", ..site() }.is_enabled()
     assert !Config { releases_url: "ftp://github.com/x", ..site() }.is_enabled()
+    assert !Config { manifest_url: "https://enquadre.example%/latest.json", ..site() }.is_enabled()
 }
 
 test "https addresses split into host and path" {

@@ -9,7 +9,7 @@
 
 use crate::{
     model::{Background, Document, Frame, Layout, Orient, Pt, Rect, RedactStyle, Size},
-    raw::{Sink, Trap, call, collected},
+    raw::{OneAtATime, Sink, Trap, call, collected},
     render::Job,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -632,7 +632,7 @@ pub trait Host {
 }
 
 /// An editor window's state. Every `now` is a time since any fixed moment.
-pub struct Editor(u64);
+pub struct Editor(u64, OneAtATime);
 
 fn parse<T: DeserializeOwned>(json: &[u8]) -> T {
     serde_json::from_slice(json).expect("the core emits valid JSON")
@@ -653,7 +653,7 @@ impl Editor {
         if handle == 0 {
             return Ok(None);
         }
-        let mut editor = Self(handle);
+        let mut editor = Self(handle, OneAtATime::default());
         if !cfg!(windows) {
             // Until the header is painted: without Windows's window buttons it sits further right.
             editor.send(now, &Command::OcrButton { inset: 380. })?;

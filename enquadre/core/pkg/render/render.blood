@@ -127,29 +127,10 @@ priv fn to_front(mut cache: Vec<ScaledLayer>, i: u64) {
     }
 }
 
-/// Scales straight RGBA. The filter mixes neighbouring pixels: in straight RGBA the color of a
-/// transparent pixel (often black) would bleed into the visible pixels beside it and darken the
-/// picture's edges. Weighting each color by its alpha first keeps that color out.
+/// Scales straight RGBA. The filter mixes neighbouring pixels, so it needs [[weighted]] colors.
 priv fn resize_layer(source: view image.Image, w: u32, h: u32) -> image.Image {
-    let weighted: Vec<u8> = Vec.with_capacity<u8>(source.pixels.len())
-    let src = source.pixels.view_of()
-    let at: u64 = 0
-    while at + 4 <= src.len() {
-        let a = src[at + 3].to_u32()
-        for c in src[at..at + 3] { weighted.push(((c.to_u32() * a + 127) / 255).to_u8()) }
-        weighted.push(src[at + 3])
-        at += 4
-    }
-    let out = resize(image.Image { w: source.w, h: source.h, pixels: move weighted }, w, h)
-    let dst = out.pixels.view_of_mut()
-    at = 0
-    while at + 4 <= dst.len() {
-        let a = dst[at + 3].to_u32()
-        if a > 0 {
-            for i in at..at + 3 { dst[i] = std.num.min((dst[i].to_u32() * 255 + a / 2) / a, 255).to_u8() }
-        }
-        at += 4
-    }
+    let out = resize(image.Image { w: source.w, h: source.h, pixels: weighted(source.pixels) }, w, h)
+    unweighted(mut out.pixels)
     out
 }
 
@@ -193,7 +174,9 @@ pub fn Renderer.compose(
         }
         out
     }
-    .Some(compose_canvas(mut r, move canvas, doc, orient, layout, with_frame, 1.0))
+    // Only a frame has padding.
+    let padding: f32 = if with_frame { layout.padding } else { 0.0 }
+    .Some(compose_canvas(mut r, move canvas, doc, orient, model.Layout { padding, ..layout }, with_frame, 1.0))
 }
 
 /// Composes a small version for a drag: at most [[PREVIEW_EDGE]] pixels on its longer side, with

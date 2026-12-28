@@ -31,8 +31,14 @@ test "odd version tags" {
 test "prerelease identifiers follow SemVer precedence" {
     let ordered = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0"]
     for i in 1..ordered.len() { assert ver(ordered[i - 1]).order(ver(ordered[i])) == .Less }
-    // A number too large for 64 bits compares as text.
-    assert ver("1.0.0-99999999999999999999").order(ver("1.0.0-1")) == .Greater
+}
+
+test "prerelease numbers may exceed 64 bits" {
+    let ordered = ["1.0.0-1", "1.0.0-18446744073709551615", "1.0.0-99999999999999999999", "1.0.0-100000000000000000000", "1.0.0--", "1.0.0-1a"]
+    for i in 1..ordered.len() {
+        assert ver(ordered[i - 1]).order(ver(ordered[i])) == .Less
+        assert ver(ordered[i]).order(ver(ordered[i - 1])) == .Greater
+    }
 }
 
 test "stable updates ignore older, equal and prerelease versions" {

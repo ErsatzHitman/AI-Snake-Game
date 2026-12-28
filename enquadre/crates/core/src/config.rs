@@ -186,6 +186,8 @@ pub struct Settings {
     pub star_answered: bool,
     pub check_updates: bool,
     pub ocr_engine: Option<OcrEngine>,
+    /// Lines of the file with an unknown name, such as a newer version's.
+    pub other: Vec<String>,
 }
 
 impl Default for Settings {
@@ -219,6 +221,7 @@ impl Default for Settings {
             star_answered: false,
             check_updates: true,
             ocr_engine: None,
+            other: vec![],
         }
     }
 }
@@ -1062,6 +1065,7 @@ mod tests {
             star_answered: true,
             check_updates: false,
             ocr_engine: Some(OcrEngine::Paddle),
+            other: vec!["future 1".into()],
         }
     }
 
@@ -1079,7 +1083,7 @@ mod tests {
         let merged = merge(text, |s| s.cursor = true).unwrap().unwrap();
         let s = parse(&merged).unwrap();
         assert!(s.sound && s.cursor && s.quality == 80 && s.region.is_none());
-        assert!(!merged.contains("unknown"));
+        assert!(merged.ends_with("\nunknown thing\n"));
 
         let named = |s: &mut Settings| s.region = Some(Region { name: "a\nafter x".into(), left: 0, top: 0, right: 1, bottom: 1 });
         assert_eq!(merge(text, named).unwrap(), Err("monitor name contains a line break".into()));
@@ -1322,7 +1326,7 @@ mod tests {
     fn config_text_recognition() {
         assert_eq!(ocr_size(1199, 7).unwrap(), (2398, 14));
         assert_eq!(ocr_fitted(4000, 1000, 2000).unwrap(), (2000, 500));
-        assert_eq!(ocr_fitted(u32::MAX, u32::MAX - 1, u32::MAX - 1).unwrap().0, u32::MAX);
+        assert_eq!(ocr_fitted(u32::MAX, u32::MAX - 1, u32::MAX - 1).unwrap().0, u32::MAX - 1);
         assert_eq!(ocr_text(&[" a".into(), "b ".into()]).unwrap(), "a\nb");
         assert!(ocr_message(OcrProblem::NoTesseract).unwrap().contains("install the tesseract-ocr package"));
         let machine = Machine { platform: Platform::Linux, arch: "x86_64".into(), gnu: true, flatpak: false };

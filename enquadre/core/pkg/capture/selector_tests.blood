@@ -331,6 +331,15 @@ test "lost capture clears right press" {
     assert s.right_up() == .Ignored
 }
 
+test "a lost drag leaves no highlight behind" {
+    let s = Selector.new(200, 100, [rect(0, 0, 50, 50)], .None, 3, Toggles { snap: true, loupe: false, guides: false })
+    s.pointer_move(at(10, 10), .None)
+    s.pointer_down(at(10, 10), .None)
+    s.pointer_move(at(150, 80), .None)
+    s.lost_capture()
+    assert s.live() is .None
+}
+
 test "pick color samples hovered pixel only before selection" {
     let s = selector()
     // Before any pointer move, cursor is off-screen so C is ignored.

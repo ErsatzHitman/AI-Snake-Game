@@ -282,8 +282,9 @@ fi
 xdotool mousemove $((X + WIDTH - 23)) $((Y + 26)) click 1
 closed() { [ -z "$(editor)" ]; }
 check 'the editor closes' closed
-has_size 250x150 >/dev/null
-copied_image && ok 'its copy outlives the window' || bad 'its copy outlives the window'
+# Another part of the program takes the copy over once the window is gone.
+sleep 0.5
+check 'its copy outlives the window' copied_image
 echo -n other | xclip -selection clipboard
 
 # ---- Tray and settings

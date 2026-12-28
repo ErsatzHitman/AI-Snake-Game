@@ -49,11 +49,12 @@ pub fn after_close() {
         if !rune::clipboard::clipboard_available_formats().is_empty() {
             return;
         }
-        let clip = match content {
-            Content::Png(file) => enquadre_core::render::decode(&file).ok().flatten().map(Clip::Image),
-            Content::Text(text) => String::from_utf8(text).ok().map(Clip::Text),
+        // Nothing is on the clipboard until this is done, so the file goes back as it was.
+        let is_back = match content {
+            Content::Png(file) => platform::copy_png(file).is_ok(),
+            Content::Text(text) => String::from_utf8(text).is_ok_and(|text| platform::copy(&Clip::Text(text)).is_ok()),
         };
-        if !clip.is_some_and(|clip| platform::copy(&clip).is_ok()) {
+        if !is_back {
             return;
         }
     }

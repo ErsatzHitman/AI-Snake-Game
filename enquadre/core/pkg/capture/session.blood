@@ -150,14 +150,16 @@ pub fn Session.pointer(mut s: Session, index: u64, event: Pointer, p: Point) -> 
     out
 }
 
-/// A key press. R brings the last region back on the output it was on, which may not be this one.
+/// A key press. R brings the last region back on the output it was on, which may not be this one. One
+/// that no longer fits its output leaves everything as it is.
 pub fn Session.key(mut s: Session, key: Key, mods: Mods) -> Reply {
     if s.outputs.len() == 0 { return reply(s, if key == .Escape { .Cancel } else { .Ignored }, false) }
     let before = s.sel.toggles
     let switch = false
-    if key == .Repeat && !s.sel.selected && !s.sel.dragging && s.outputs[s.active].last.is_none() {
+    let idle = !s.sel.selected && !s.sel.dragging && !s.sel.right_pressed
+    if key == .Repeat && idle && !s.outputs[s.active].remembers() {
         for i in 0..s.outputs.len() {
-            if s.outputs[i].last.is_some() {
+            if s.outputs[i].remembers() {
                 activate(mut s, i)
                 switch = true
                 break

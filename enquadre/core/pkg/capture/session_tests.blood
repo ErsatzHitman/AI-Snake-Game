@@ -71,6 +71,20 @@ test "repeat goes to the output of the last region" {
     assert r.response == .Quick && r.selection == .Some(rect(10, 10, 60, 50))
 }
 
+test "repeat stays put for a region that no longer fits or under the right button" {
+    let s = Session.new(options())
+    s.add(solid(100, 80, 0x112233, .None))
+    s.add(solid(120, 90, 0x112233, .Some(rect(10, 10, 121, 50))))
+    let r = s.key(.Repeat, Mods.default())
+    assert r.response == .Ignored && r.output == 0 && !r.redraw
+    // One that fits on another output still counts.
+    s.add(solid(200, 90, 0x112233, .Some(rect(10, 10, 121, 50))))
+    s.pointer(0, .RightDown, at(1, 1))
+    assert s.key(.Repeat, Mods.default()).output == 0
+    s.lost_capture()
+    assert s.key(.Repeat, Mods.default()).output == 2
+}
+
 test "replies carry what the app acts on" {
     let s = two(options())
     s.pointer(1, .Move, at(3, 4))

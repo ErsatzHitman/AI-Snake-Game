@@ -107,6 +107,7 @@ fn write(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
 
     #[test]
     fn changes_from_many_writers_all_survive() {
@@ -170,5 +171,147 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         assert!(write(&path, |text| Ok(text.into())).is_err());
+    }
+
+    /// Not a test by itself: `writers_in_other_processes` runs it as another process of the app.
+    #[test]
+    fn a_writer() {
+        let (Some(path), Ok(count)) = (std::env::var_os("TEST_WRITER"), std::env::var("TEST_COUNT")) else { return };
+        for _ in 0..count.parse().unwrap() {
+            write(Path::new(&path), |text| config::merge(text, |settings| settings.exports += 1).map_err(|trap| trap.to_string())?).unwrap();
+            println!("\nwrote");
+        }
+    }
+
+    /// Several processes change the file, and any of them may be killed: no change that was made is
+    /// lost, and a reader never sees half a file.
+    #[tear_pbt::test]
+    fn writers_in_other_processes() {
+        use std::process::{Command, Stdio};
+        let writers = gens::vec(gens::tuple((gens::u32_range(1..=20), gens::option(gens::u64_range(5..=60)))), 1..=4);
+        property(writers, |cx, writers| {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("settings.txt");
+            fs::write(&path, "newer yes\nexports 7\n").unwrap();
+            let start = |count: u32| {
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["store::tests::a_writer", "--exact", "--nocapture"])
+                    .env("TEST_WRITER", &path)
+                    .env("TEST_COUNT", count.to_string())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            };
+            let children: Vec<_> = writers.iter().map(|(count, kill)| (start(*count), *kill)).collect();
+            let killers: Vec<_> = children
+                .into_iter()
+                .map(|(mut child, kill)| {
+                    std::thread::spawn(move || {
+                        if let Some(after) = kill {
+                            std::thread::sleep(std::time::Duration::from_millis(after));
+                            let _ = child.kill();
+                        }
+                        let out = child.wait_with_output().unwrap();
+                        (String::from_utf8_lossy(&out.stdout).matches("wrote").count() as u32, kill.is_some())
+                    })
+                })
+                .collect();
+            let mut last = 7;
+            while !killers.iter().all(|killer| killer.is_finished()) {
+                let seen = config::parse(&read(&path).unwrap()).unwrap();
+                assert!(seen.exports >= last && seen.other == ["newer yes"], "{seen:?} after {last}");
+                last = seen.exports;
+            }
+            let ends: Vec<_> = killers.into_iter().map(|killer| killer.join().unwrap()).collect();
+            let told: u32 = ends.iter().map(|(count, _)| count).sum();
+            let killed = ends.iter().filter(|(_, killed)| *killed).count() as u32;
+            cx.collect(if ends.iter().zip(&writers).any(|((told, _), (count, _))| told < count) { "cut short" } else { "whole" });
+            for ((told, killed), (count, _)) in ends.iter().zip(&writers) {
+                assert!(*killed || told == count);
+            }
+            // One that was killed may have written without getting to say so.
+            let exports = config::parse(&read(&path).unwrap()).unwrap().exports;
+            prop_assert!((7 + told..=7 + told + killed).contains(&exports), "{exports} after {ends:?}");
+            // And nothing keeps the next one from writing.
+            write(&path, |text| config::merge(text, |settings| settings.exports = 1).unwrap()).unwrap();
+        })
+        .cover("whole", 5.)
+        .runs(15)
+        .check();
+    }
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Change(u8, String),
+        Refuse,
+        Damage(Vec<u8>),
+        Delete,
+        /// The file can't be read: a folder is in its place.
+        Block,
+    }
+
+    /// The file against plain values in memory.
+    #[tear_pbt::test]
+    fn the_file_holds_what_was_changed() {
+        let text = gens::one_of(vec![gens::string(), gens::constant_from(["/tmp/a b", "", " x ", "é漢👩‍👩‍👧", "a\nsound off", "a\rb", "#"].map(String::from))]);
+        let step = gens::frequency([
+            (8, gens::tuple((gens::u8_range(0..=5), text)).map(|(kind, text)| Step::Change(kind, text))),
+            (1, gens::constant(Step::Refuse)),
+            (1, gens::bytes().map(Step::Damage)),
+            (1, gens::constant(Step::Delete)),
+            (1, gens::constant(Step::Block)),
+        ]);
+        property(gens::vec(step, 1..=10), |_cx, steps| {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("deep/settings.txt");
+            let load = || config::parse(&read(&path).unwrap()).unwrap();
+            for step in steps {
+                let before = read(&path).unwrap();
+                match step {
+                    Step::Change(kind, text) => {
+                        let change = |settings: &mut Settings| match kind {
+                            0 => settings.folder = Some(text.clone()),
+                            1 => settings.after = Some(text.clone()),
+                            2 => settings.sound = !settings.sound,
+                            3 => settings.exports = settings.exports.wrapping_add(text.len() as u32),
+                            4 => settings.quality = text.len() as u8 % 101,
+                            _ => settings.last_save = Some(text.clone()),
+                        };
+                        let mut want = load();
+                        change(&mut want);
+                        write(&path, |text| config::merge(text, change).unwrap()).unwrap();
+                        let got = load();
+                        // How a value with line breaks or spaces is kept is the core's to test.
+                        if !text.contains(char::is_control) && text.trim() == text && !text.is_empty() {
+                            prop_assert_eq!(&got, &config::parse(&config::file_text(&want).unwrap().unwrap()).unwrap());
+                        }
+                        // The same again changes nothing.
+                        write(&path, |text| config::merge(text, |_| ()).unwrap()).unwrap();
+                        prop_assert_eq!(load(), got);
+                    }
+                    Step::Refuse => {
+                        prop_assert!(write(&path, |_| Err("no".into())).is_err());
+                        prop_assert_eq!(read(&path).unwrap(), before);
+                    }
+                    Step::Damage(bytes) => {
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        fs::write(&path, bytes).unwrap();
+                    }
+                    Step::Delete => drop(fs::remove_file(&path)),
+                    Step::Block => {
+                        let _ = fs::remove_file(&path);
+                        fs::create_dir_all(&path).unwrap();
+                        prop_assert!(read(&path).is_err());
+                        prop_assert!(write(&path, |text| Ok(format!("{text}x"))).is_err());
+                        fs::remove_dir(&path).unwrap();
+                    }
+                }
+            }
+            let names = fs::read_dir(path.parent().unwrap()).map_or(0, |entries| entries.filter(|entry| !["settings.txt", "settings.lock"].contains(&entry.as_ref().unwrap().file_name().to_str().unwrap())).count());
+            prop_assert_eq!(names, 0);
+        })
+        .runs(80)
+        .check();
     }
 }

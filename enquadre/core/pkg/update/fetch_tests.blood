@@ -35,5 +35,6 @@ test "checks a WinHTTP response" {
 test "shows the first line of a tool's error" {
     assert first_line("  curl: (6) no host \r\nmore", "fallback") == "curl: (6) no host"
     assert first_line("", "Could not reach the update server.") == "Could not reach the update server."
-    assert first_line("\nmore", "fallback") == ""
+    assert first_line("\n \r\nmore", "fallback") == "more"
+    assert first_line(" \n\n", " fallback ") == "fallback"
 }

@@ -73,7 +73,8 @@ pub fn Session.crop_rect(s: Session) -> model.Rect { s.editor.doc.crop ?? model.
 
 priv fn wheel(mut s: Session, dx: f32, dy: f32, ctrl: bool) {
     if ctrl {
-        apply(mut s, .Zoom(if dy > 0.0 { 1 } else { -1 }))
+        // A sideways wheel doesn't zoom.
+        if dy != 0.0 { apply(mut s, .Zoom(if dy > 0.0 { 1 } else { -1 })) }
     } else if s.zoom.is_some() {
         s.pan = near(s.pan.add(near(model.pt(dx, dy))))
     }
@@ -121,20 +122,26 @@ priv fn copy_hex(mut s: Session, color: u32) {
 // ---- pointer ---------------------------------------------------------------------------------
 
 /// The resize that pressing at `p` starts, if a handle of the selected shape is within `reach`.
+/// The nearest one counts: on a small shape several are.
 priv fn handle_drag(s: Session, p: model.Pt, reach: f32) -> Option<Drag> {
     let .Some(index) = s.selection() else { return .None }
     let shape = s.editor.oriented(index)
     if shape.rect().is_none() && !(shape.kind is .Arrow { .. } | .Line { .. }) { return .None }
     let handles = shape.handles()
     let count = handles.len()
+    let nearest: Option<u64> = .None
+    let best = reach
     for i in 0..count {
-        let h = handles[i]
-        if (h.x - p.x).abs() <= reach && (h.y - p.y).abs() <= reach {
-            let cursor: Cursor = if count == 2 { .Crosshair } else { diagonal(i) }
-            return .Some(.Handle { index, handle: i, fixed: handles[(i + count / 2) % count], from: h, cursor })
+        let away = (handles[i].x - p.x).abs().max((handles[i].y - p.y).abs())
+        if away < best || nearest.is_none() && away <= reach {
+            nearest = .Some(i)
+            best = away
         }
     }
-    .None
+    let .Some(i) = nearest else { return .None }
+    let h = handles[i]
+    let cursor: Cursor = if count == 2 { .Crosshair } else { diagonal(i) }
+    .Some(.Handle { index, handle: i, fixed: handles[(i + count / 2) % count], from: h, offset: p.sub(h), cursor })
 }
 
 /// The cursor for the last pointer position.
@@ -161,6 +168,7 @@ pub fn Session.cursor(s: Session) -> Cursor {
 
 priv fn press(mut s: Session, at: model.Pt, clicks: u32) {
     input(mut s)
+    s.pressed = at
     focus_editor(mut s)
     s.format_menu = false
     s.picker = .None
@@ -271,6 +279,8 @@ priv fn next_step(d: model.Document) -> u32 {
 
 priv fn drag_to(mut s: Session, at: model.Pt, shift: bool) {
     input(mut s)
+    // A click that holds still moves nothing, so it isn't an edit.
+    if at == s.pressed && !s.editor.live && s.drag.adjusts() { return }
     let p = s.to_work(at)
     let ratio = aspect_ratio(s.aspect)
     match s.drag {
@@ -296,8 +306,8 @@ priv fn drag_to(mut s: Session, at: model.Pt, shift: bool) {
             }
             changed(mut s)
         }
-        .Handle { index, handle, fixed, from, .. } => {
-            if index < s.editor.doc.shapes.len() { s.editor.drag_handle(index, handle, fixed, from, p) }
+        .Handle { index, handle, fixed, from, offset, .. } => {
+            if index < s.editor.doc.shapes.len() { s.editor.drag_handle(index, handle, fixed, from, p.sub(offset)) }
             changed(mut s)
         }
         // Only the overlay changes until a crop is committed.
@@ -365,9 +375,10 @@ priv fn release(mut s: Session, at: Option<model.Pt>) {
         }
         .Slider(slider) => {
             if at is .Some(end) { slide(mut s, slider, end) }
+            let edits = s.editor.live
             if s.typing.is_none() { s.editor.commit() } else { focus_editor(mut s) }
             store_prefs(mut s)
-            if s.selected.is_none() && !(s.tool is .Frame) { return }
+            if !edits { return }
         }
         .Sample => {
             let .Some(sample) = s.hover_sample else { return }
@@ -393,6 +404,11 @@ priv fn release(mut s: Session, at: Option<model.Pt>) {
         .CropCorner { .. } | .CropEdge(_) | .CropMove(_) => s.editor.commit()
     }
     changed(mut s)
+}
+
+/// Finishes a gesture that something else interrupts. A color being sampled isn't picked.
+priv fn end_gesture(mut s: Session) {
+    if s.drag is .Sample { s.drag = .None } else { release(mut s, .None) }
 }
 
 // ---- sliders ---------------------------------------------------------------------------------
@@ -501,7 +517,8 @@ priv fn slider_values(s: Session) -> SliderValues {
 
 /// Shows a slider's effect without composing at full size.
 priv fn preview_slider(mut s: Session) {
-    if s.selected.is_none() && !(s.tool is .Frame) { return }
+    // Without a selection most sliders only set what comes next.
+    if !s.editor.live { return }
     if s.preview is .None {
         // Content below the frame mask never changes during a frame gesture. Keep it, and apply
         // padding, corners and shadows in the same paint as the thumb.

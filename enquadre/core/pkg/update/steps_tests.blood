@@ -460,7 +460,7 @@ test "parses a codesign identity" {
 
 test "escapes the privileged swap" {
     let shell = privileged_macos_swap_shell("/tmp/it's staged/Enquadre.app", "/Applications/Enquadre.app", "/tmp/backup \"1\"/Enquadre.old.app")
-    assert shell == r#"mv -f '/Applications/Enquadre.app' '/tmp/backup "1"/Enquadre.old.app' && { mv -f '/tmp/it'\''s staged/Enquadre.app' '/Applications/Enquadre.app' || { mv -f '/tmp/backup "1"/Enquadre.old.app' '/Applications/Enquadre.app'; exit 1; }; } && rm -rf '/tmp/backup "1"/Enquadre.old.app'"#
+    assert shell == r#"mv -f '/Applications/Enquadre.app' '/tmp/backup "1"/Enquadre.old.app' && { mv -f '/tmp/it'\''s staged/Enquadre.app' '/Applications/Enquadre.app' || { mv -f '/tmp/backup "1"/Enquadre.old.app' '/Applications/Enquadre.app'; exit 1; }; } && { rm -rf '/tmp/backup "1"/Enquadre.old.app' || :; }"#
     assert std.text.contains(applescript_escape(shell), r#"\"1\""#)
     assert std.text.contains(applescript_escape(shell), r"'\\''s")
 }

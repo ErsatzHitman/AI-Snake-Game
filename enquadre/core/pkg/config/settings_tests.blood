@@ -60,7 +60,33 @@ test "round trips every field" {
         ocr_engine: .Some(.Paddle)
     }
     assert parse(format(settings)) == settings
-    assert parse("garbage\nsnap on") == Settings {}
+}
+
+test "lines of a newer version survive a write" {
+    let s = parse("future 1 2\r\nsnap off\n\n# mine\r")
+    assert s == Settings { snap: false, other: ["future 1 2", "# mine"] }
+    s.sound = true
+    let text = format(s)
+    assert text.ends_with("check-updates on\nfuture 1 2\n# mine\n")
+    assert parse(text) == s && format(parse(text)) == text
+}
+
+test "a last line that ends in half a line break is read and kept" {
+    let s = parse("snap on\r\nguides on\r\nfolder /tmp/a\r")
+    assert s == Settings { guides: true, folder: .Some("/tmp/a") }
+    assert parse(format(s)) == s
+    assert parse("guides on\r").guides
+}
+
+test "a step brings a value back into its range" {
+    let s = Settings { quality: 106, delay: 30 }
+    s.step_quality(false)
+    s.step_delay(false)
+    assert s.quality == 95 && s.delay == 9
+}
+
+test "a byte-order mark does not hide the first line" {
+    assert parse("\u{feff}snap off\n") == Settings { snap: false }
 }
 
 test "the default file lists every option" {
@@ -131,10 +157,10 @@ test "text options keep their spaces and ignore empty values" {
     assert parse("quick-copy own\nquick-copy Own").quick_copy is .Off
 }
 
-test "lines end like the original's" {
+test "lines end with any line break" {
     let s = parse("cursor on\r\nguides on\r")
-    assert s.cursor && !s.guides
-    assert parse("folder a\r\r\n").folder == .Some("a\r")
+    assert s.cursor && s.guides
+    assert parse("folder a\r\r\n").folder == .Some("a")
     assert parse("\n\n\ncursor on\n\n").cursor
 }
 

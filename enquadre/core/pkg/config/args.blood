@@ -177,7 +177,7 @@ pub struct Installation {
 
 /// The command to bind in the desktop's shortcut settings, pointing at this installation.
 pub fn desktop_command(at: Installation, trigger: Trigger) -> Option<str> {
-    if at.flatpak is .Some(id) { return .Some(capture_command("flatpak run $id", trigger)) }
+    if at.flatpak is .Some(id) { return .Some(capture_command("flatpak run ${shell_word(id)}", trigger)) }
     let path = at.appimage.clone() ?? (at.executable.clone()?)
     .Some(capture_command(shell_word(path), trigger))
 }
@@ -193,6 +193,7 @@ priv fn capture_command(launcher: str, trigger: Trigger) -> str {
 
 /// `path` as one shell word.
 priv fn shell_word(path: str) -> str {
+    if path.is_empty() { return quote(path) }
     for i in 0..path.len() {
         let c = path.byte(i)
         if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '/' && c != '-' { return quote(path) }

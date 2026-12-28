@@ -155,6 +155,7 @@ mod tests {
     use super::*;
     use enquadre_core::update::Version;
     use std::sync::mpsc;
+    use tear_pbt::prelude::*;
 
     #[test]
     fn settings_and_the_tray_agree_on_who_updates() {
@@ -215,7 +216,74 @@ mod tests {
         // A socket others can reach is not trusted.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
         assert!(error(ask(Some(&path))).contains("unexpected ownership or permissions"));
-        drop(held);
+        // Closing it alone would leave the lock to a child that another test is starting.
+        held.unlock().unwrap();
         assert_eq!(ask(Some(&path)), TrayDispatch::NoTray);
+    }
+
+    /// Broken requests, then several Settings windows at once: each that asks properly gets its own
+    /// answer, and nothing else becomes a request.
+    #[tear_pbt::test]
+    fn a_tray_outlives_broken_requests() {
+        let config = Config {
+            manifest_url: "https://enquadre.example/latest.json".into(),
+            releases_url: "https://enquadre.example/releases".into(),
+            ..Config::default()
+        };
+        let release = |n: u64| Release {
+            version: Version::parse(&format!("0.2.{n}")).unwrap().unwrap(),
+            url: format!("https://enquadre.example/releases/tag/v0.2.{n}"),
+            manifest: None,
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let (path, lock) = (folder.path().join("tray.sock"), folder.path().join("tray.lock"));
+        let held = File::create(&lock).unwrap();
+        held.try_lock().unwrap();
+        // Answers with the number of the version: an error for an odd one.
+        listen(
+            &path,
+            config,
+            Box::new(|request| {
+                std::thread::spawn(move || {
+                    let n = request.release.url.rsplit('.').next().unwrap().to_owned();
+                    let is_odd = n.ends_with(['1', '3', '5', '7', '9']);
+                    request.reply(if is_odd { Err(&n) } else { Ok(()) });
+                });
+            }),
+        )
+        .unwrap();
+        let good = release(2).socket_line().unwrap();
+        let broken = gens::one_of(vec![
+            gens::bytes(),
+            gens::usize_range(0..=good.len() - 3).map(move |cut| good[..cut].to_vec()),
+            gens::constant(vec![b' '; MAX_IPC_BYTES + 2]),
+            gens::constant(b"{\"release\":null}\n".to_vec()),
+        ]);
+        let asks = gens::vec(gens::u64_range(0..=99), 1..=6);
+        property(gens::tuple((gens::vec(gens::tuple((broken, bool::arbitrary())), 0..=4), asks)), |_cx, (broken, asks)| {
+            for (bytes, stays) in broken {
+                let mut stream = UnixStream::connect(&path).unwrap();
+                let _ = stream.write_all(&bytes);
+                if stays {
+                    let _ = stream.shutdown(Shutdown::Write);
+                    let mut reply = Vec::new();
+                    // The tray hangs up on a request that is too long without reading all of it.
+                    if stream.read_to_end(&mut reply).is_ok() {
+                        prop_assert!(String::from_utf8_lossy(&reply).contains("Invalid update request."), "{bytes:?} got {reply:?}");
+                    }
+                }
+            }
+            std::thread::scope(|scope| {
+                for n in asks {
+                    let (path, lock, release) = (&path, &lock, release(n));
+                    scope.spawn(move || {
+                        let want = if n % 2 == 1 { trouble(n) } else { TrayDispatch::Completed };
+                        assert_eq!(ask_at(Some(path), lock, &release), want);
+                    });
+                }
+            });
+        })
+        .runs(60)
+        .check();
     }
 }

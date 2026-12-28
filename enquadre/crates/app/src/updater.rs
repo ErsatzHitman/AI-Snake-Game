@@ -266,6 +266,7 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(360);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
 
     #[test]
     fn a_plain_build_has_no_updates() {
@@ -303,5 +304,70 @@ mod tests {
         fs::remove_file(updates.join("reply-1-2.json")).unwrap();
         clear_folder(&updates);
         assert!(!updates.exists());
+    }
+
+    /// Processes that write the time of a check at once, and a file somebody damaged.
+    #[tear_pbt::test]
+    fn the_last_check_is_one_of_those_written() {
+        property(gens::tuple((gens::vec(u64::arbitrary(), 1..=6), gens::option(gens::bytes()))), |_cx, (times, old)| {
+            let folder = tempfile::tempdir().unwrap();
+            let file = folder.path().join("update-check");
+            if let Some(old) = old {
+                fs::write(&file, old).unwrap();
+            }
+            std::thread::scope(|scope| {
+                for time in &times {
+                    scope.spawn(|| write_last_check(&file, *time).unwrap());
+                }
+            });
+            let text = fs::read_to_string(&file).unwrap();
+            prop_assert!(times.iter().any(|time| format!("{time}\n") == text), "{text:?}");
+            prop_assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+        })
+        .runs(60)
+        .check();
+    }
+
+    /// Clearing takes everything but answers younger than a minute, and never follows a link out.
+    #[tear_pbt::test]
+    fn clearing_keeps_only_fresh_answers() {
+        let entry = gens::tuple((gens::u8_range(0..=2), bool::arbitrary(), gens::constant_from([0, 30, 90, 100_000])));
+        property(gens::vec(entry, 0..=6), |cx, entries| {
+            let folder = tempfile::tempdir().unwrap();
+            let updates = folder.path().join("updates");
+            let outside = folder.path().join("outside");
+            fs::create_dir(&updates).unwrap();
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("mine"), "mine").unwrap();
+            let mut fresh = Vec::new();
+            for (n, (kind, is_answer, age)) in entries.iter().enumerate() {
+                let name = format!("{}{n}.json", if *is_answer { "reply-" } else { "other-" });
+                let path = updates.join(&name);
+                match kind {
+                    0 => {
+                        fs::write(&path, "{}").unwrap();
+                        let time = SystemTime::now() - Duration::from_secs(*age);
+                        fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+                        if *is_answer && *age < 60 {
+                            fresh.push(name);
+                        }
+                    }
+                    1 => fs::create_dir_all(path.with_file_name(format!("other-{n}/deep"))).unwrap(),
+                    #[cfg(unix)]
+                    _ => std::os::unix::fs::symlink(&outside, path.with_file_name(format!("other-{n}"))).unwrap(),
+                    #[cfg(windows)]
+                    _ => {}
+                }
+            }
+            clear_folder(&updates);
+            cx.collect(if fresh.is_empty() { "all gone" } else { "kept" });
+            let mut left: Vec<_> = fs::read_dir(&updates).into_iter().flatten().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+            left.sort();
+            prop_assert_eq!(updates.exists(), !fresh.is_empty());
+            prop_assert_eq!(left, fresh);
+            prop_assert!(outside.join("mine").exists());
+        })
+        .cover("kept", 10.)
+        .check();
     }
 }

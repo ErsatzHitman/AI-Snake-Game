@@ -94,3 +94,17 @@ test "formats name themselves" {
     assert [f.label() for f in Format.all()] == ["PNG", "JPEG", "WebP"]
     assert [f.extension() for f in Format.all()] == ["png", "jpg", "webp"]
 }
+
+test "a PNG file opens without its end, with bytes after it and with an empty tRNS chunk" {
+    let source = solid(3, 2)
+    let file = encode(source, .Png, 100)?
+    let cut = file.view_of()[..file.len() - 12]
+    assert decode(cut)?.pixels == source.pixels
+    let long = file.clone()
+    long.push(0)
+    assert decode(long)?.pixels == source.pixels
+    let noted = file.view_of()[..33].to_vec()
+    noted.push_bytes(b"\x00\x00\x00\x00tRNS\xcd\xff\x86\xbd")
+    noted.push_bytes(file.view_of()[33..])
+    assert decode(noted)?.pixels == source.pixels
+}

@@ -8,8 +8,10 @@
 
 use enquadre_core::{capture::Rect, render::Image};
 use std::{
+    ffi::{OsStr, OsString},
     fs::File,
     io::{self, ErrorKind, Read, Write},
+    path::PathBuf,
     sync::{Mutex, OnceLock},
 };
 
@@ -23,6 +25,22 @@ fn put_u32(out: &mut Vec<u8>, value: u32) {
 fn put_text(out: &mut Vec<u8>, text: &str) {
     put_u32(out, text.len() as u32);
     out.extend_from_slice(text.as_bytes());
+}
+
+/// Any path: not every one is text.
+#[cfg(unix)]
+fn put_path(out: &mut Vec<u8>, path: &OsStr) {
+    use std::os::unix::ffi::OsStrExt;
+    put_u32(out, path.len() as u32);
+    out.extend_from_slice(path.as_bytes());
+}
+
+#[cfg(windows)]
+fn put_path(out: &mut Vec<u8>, path: &OsStr) {
+    use std::os::windows::ffi::OsStrExt;
+    let units: Vec<u8> = path.encode_wide().flat_map(u16::to_le_bytes).collect();
+    put_u32(out, units.len() as u32);
+    out.extend(units);
 }
 
 fn put_image(out: &mut impl Write, image: &Image) -> io::Result<()> {
@@ -62,10 +80,28 @@ fn get_text(input: &mut impl Read) -> io::Result<String> {
     String::from_utf8(get_bytes(input, len.into())?).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
 }
 
+fn get_path(input: &mut impl Read) -> io::Result<OsString> {
+    let len = get_u32(input)?;
+    let bytes = get_bytes(input, len.into())?;
+    #[cfg(unix)]
+    return Ok(std::os::unix::ffi::OsStringExt::from_vec(bytes));
+    #[cfg(windows)]
+    {
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+        Ok(std::os::windows::ffi::OsStringExt::from_wide(&units))
+    }
+}
+
 fn get_image(input: &mut impl Read) -> io::Result<Image> {
     let (width, height) = (get_u32(input)?, get_u32(input)?);
     let bytes = (u64::from(width) * u64::from(height)).checked_mul(4).ok_or(ErrorKind::InvalidData)?;
     Ok(Image { width, height, pixels: get_bytes(input, bytes)? })
+}
+
+/// Refuses an image whose pixels don't fit its size: the reader would take what follows for pixels.
+fn check(image: &Image) -> io::Result<()> {
+    let bytes = (u64::from(image.width) * u64::from(image.height)).checked_mul(4);
+    if bytes == Some(image.pixels.len() as u64) { Ok(()) } else { Err(ErrorKind::InvalidInput.into()) }
 }
 
 /// An image for a window: the name its header shows ("Capture", a file name), the screen point
@@ -84,6 +120,7 @@ impl Handoff {
     }
 
     pub fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        check(&self.image)?;
         let mut header = Vec::with_capacity(24 + self.name.len());
         header.extend_from_slice(&self.anchor.0.to_le_bytes());
         header.extend_from_slice(&self.anchor.1.to_le_bytes());
@@ -114,6 +151,7 @@ impl EditorInput {
     pub fn write(&self, out: &mut impl Write) -> io::Result<()> {
         match self {
             Self::Prepare(handoff) => {
+                check(&handoff.image)?;
                 out.write_all(b"P")?;
                 handoff.write(out)
             }
@@ -152,7 +190,7 @@ pub enum Report {
     /// Put recognized text on the clipboard.
     Text(String),
     /// An image was saved here.
-    Saved(String),
+    Saved(PathBuf),
 }
 
 impl Report {
@@ -168,6 +206,7 @@ impl Report {
         }];
         match self {
             Self::Copy(image) | Self::QuickCopy(image) => {
+                check(image)?;
                 out.write_all(&bytes)?;
                 put_image(out, image)?;
                 return out.flush();
@@ -178,7 +217,8 @@ impl Report {
                 }
                 put_text(&mut bytes, monitor);
             }
-            Self::Text(text) | Self::Saved(text) => put_text(&mut bytes, text),
+            Self::Text(text) => put_text(&mut bytes, text),
+            Self::Saved(path) => put_path(&mut bytes, path.as_os_str()),
             Self::SelectionFinished | Self::Shutter => {}
         }
         out.write_all(&bytes)?;
@@ -197,7 +237,7 @@ impl Report {
                 Self::Region { area: Rect::new(left?, top?, right?, bottom?), monitor: get_text(input).ok()? }
             }
             [b'T'] => Self::Text(get_text(input).ok()?),
-            [b'P'] => Self::Saved(get_text(input).ok()?),
+            [b'P'] => Self::Saved(get_path(input).ok()?.into()),
             _ => return None,
         })
     }
@@ -255,8 +295,9 @@ pub fn send(report: &Report) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
 
     #[test]
     fn messages_round_trip() {
@@ -294,5 +335,162 @@ mod tests {
         assert_eq!(Report::read(&mut &b"C\0\0\x01\0\0\0\x01\0"[..]), None);
         assert_eq!(Report::read(&mut &b"T\xff\xff\xff\xffab"[..]), None);
         assert_eq!(Report::read(&mut &b"?"[..]), None);
+    }
+
+    /// Anything one process may tell another.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum Message {
+        Input(EditorInput),
+        Report(Report),
+    }
+
+    impl Message {
+        fn write(&self, out: &mut impl Write) -> io::Result<()> {
+            match self {
+                Self::Input(input) => input.write(out),
+                Self::Report(report) => report.write(out),
+            }
+        }
+
+        /// The next message of the same kind.
+        fn read_like(&self, input: &mut impl Read) -> Option<Message> {
+            match self {
+                Self::Input(_) => EditorInput::read(input).map(Self::Input),
+                Self::Report(_) => Report::read(input).map(Self::Report),
+            }
+        }
+    }
+
+    pub(crate) fn any_report() -> Gen<Report> {
+        let image = || gens::tuple((gens::u32_range(0..=9), gens::u32_range(0..=9), u8::arbitrary()));
+        let image = move || image().map(|(width, height, seed)| Image { width, height, pixels: (0..width * height * 4).map(|i| i as u8 ^ seed).collect() });
+        let text = || gens::frequency([(3, gens::string()), (1, gens::constant("é漢👩‍👩‍👧\n\0".repeat(3000)))]);
+        let path = gens::frequency([(3, text().map(PathBuf::from)), (1, gens::bytes().map(path_of))]);
+        let area = gens::tuple((i32::arbitrary(), i32::arbitrary(), i32::arbitrary(), i32::arbitrary()));
+        gens::one_of(vec![
+            image().map(Report::Copy),
+            image().map(Report::QuickCopy),
+            gens::constant_from([Report::SelectionFinished, Report::Shutter]),
+            gens::tuple((text(), area)).map(|(monitor, (left, top, right, bottom))| Report::Region { monitor, area: Rect::new(left, top, right, bottom) }),
+            text().map(Report::Text),
+            path.map(Report::Saved),
+        ])
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn path_of(bytes: Vec<u8>) -> PathBuf {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(bytes).into()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn path_of(bytes: Vec<u8>) -> PathBuf {
+        use std::os::windows::ffi::OsStringExt;
+        let units: Vec<u16> = bytes.chunks(2).map(|pair| u16::from_le_bytes([pair[0], *pair.last().unwrap()])).collect();
+        std::ffi::OsString::from_wide(&units).into()
+    }
+
+    fn messages() -> Gen<Vec<Message>> {
+        let handoff = gens::tuple((any_report(), gens::string(), i32::arbitrary(), i32::arbitrary(), i64::arbitrary()));
+        let input = handoff.map(|(report, name, x, y, previous)| match report {
+            Report::Copy(image) | Report::QuickCopy(image) => EditorInput::Prepare(Handoff { previous: previous as isize, ..Handoff::new(image, name, (x, y)) }),
+            _ => EditorInput::Show(x as u32),
+        });
+        let inputs = gens::vec(input.map(Message::Input), 0..=6);
+        gens::one_of(vec![inputs, gens::vec(any_report().map(Message::Report), 0..=6)])
+    }
+
+    /// Gives a few bytes at a time, as a pipe may.
+    struct Drops<'a>(&'a [u8], usize);
+
+    impl Read for Drops<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let len = out.len().min(self.1).min(self.0.len());
+            out[..len].copy_from_slice(&self.0[..len]);
+            self.0 = &self.0[len..];
+            Ok(len)
+        }
+    }
+
+    #[tear_pbt::test]
+    fn a_cut_stream_gives_the_whole_messages_before_the_cut() {
+        property(gens::tuple((messages(), gens::usize_range(1..=5000), u16::arbitrary(), gens::option(gens::constant(())))), |cx, (sent, step, cut, whole)| {
+            let mut bytes = Vec::new();
+            let mut ends = Vec::new();
+            for message in &sent {
+                message.write(&mut bytes).unwrap();
+                ends.push(bytes.len());
+            }
+            let cut = if whole.is_some() { bytes.len() } else { usize::from(cut) * bytes.len() / 65_535 };
+            let mut input = Drops(&bytes[..cut], step);
+            let count = ends.iter().filter(|end| **end <= cut).count();
+            cx.collect(if count < sent.len() { "cut" } else { "whole" });
+            for message in &sent[..count] {
+                prop_assert_eq!(message.read_like(&mut input).as_ref(), Some(message));
+            }
+            if let Some(next) = sent.get(count).or(sent.last()) {
+                prop_assert_eq!(next.read_like(&mut input), None);
+            }
+        })
+        .cover("cut", 5.)
+        .cover("whole", 20.)
+        .check();
+    }
+
+    /// Whatever a damaged stream holds is read to its end, and what is read can be sent on.
+    #[tear_pbt::test]
+    fn a_damaged_stream_ends() {
+        let changes = gens::vec(gens::tuple((u16::arbitrary(), gens::one_of(vec![u8::arbitrary(), gens::constant_from([0, 1, 127, 255])]))), 0..=4);
+        property(gens::tuple((messages(), gens::bytes(), changes)), |cx, (sent, more, changes)| {
+            let mut bytes = Vec::new();
+            sent.iter().for_each(|message| message.write(&mut bytes).unwrap());
+            bytes.extend(more);
+            for (at, value) in changes {
+                if let Some(byte) = bytes.len().checked_sub(1).map(|last| usize::from(at) % (last + 1)) {
+                    bytes[byte] = value;
+                }
+            }
+            for like in [Message::Report(Report::Shutter), Message::Input(EditorInput::Show(0))] {
+                let mut input = bytes.as_slice();
+                while let Some(message) = like.read_like(&mut input) {
+                    cx.collect("read");
+                    let mut again = Vec::new();
+                    message.write(&mut again).unwrap();
+                    prop_assert_eq!(message.read_like(&mut again.as_slice()), Some(message));
+                }
+            }
+        })
+        .cover("read", 20.)
+        .check();
+    }
+
+    /// An image whose pixels don't fit its size would make the rest of the stream unreadable.
+    #[tear_pbt::test]
+    fn an_impossible_image_is_not_sent() {
+        property(gens::tuple((gens::u32_range(0..=4), gens::u32_range(0..=4), gens::usize_range(0..=80), gens::u8_range(0..=2))), |cx, (width, height, len, kind)| {
+            let image = Image { width, height, pixels: vec![7; len] };
+            let fits = len == (width * height * 4) as usize;
+            cx.collect(if fits { "fits" } else { "doesn't fit" });
+            let message = match kind {
+                0 => Message::Report(Report::Copy(image)),
+                1 => Message::Report(Report::QuickCopy(image)),
+                _ => Message::Input(EditorInput::Prepare(Handoff::new(image, "a", (0, 0)))),
+            };
+            let mut bytes = Vec::new();
+            prop_assert_eq!(message.write(&mut bytes).is_ok(), fits);
+            prop_assert_eq!(bytes.is_empty(), !fits);
+        })
+        .cover("fits", 1.)
+        .cover("doesn't fit", 50.)
+        .check();
+    }
+
+    #[test]
+    fn an_image_of_the_wrong_length_is_refused_unsent() {
+        let image = Image { width: 0, height: 0, pixels: vec![7] };
+        let mut bytes = Vec::new();
+        assert!(Report::Copy(image.clone()).write(&mut bytes).is_err());
+        assert!(EditorInput::Prepare(Handoff::new(image, "a", (0, 0))).write(&mut bytes).is_err());
+        assert!(bytes.is_empty());
     }
 }

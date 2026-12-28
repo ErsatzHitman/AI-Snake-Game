@@ -24,6 +24,23 @@ test "the image replaces its placeholder or goes last" {
     assert windows == ShellLine { program: "cmd", flag: "/C", line: r#"echo "C:\it's & co.png""# }
 }
 
+/// What a command becomes for a name full of code, without the line's first part.
+priv fn after_name(command: str) -> str {
+    let set = r#"enquadre_file='/tmp/";touch x;"`y`'\''$(z).png'; "#
+    let line = shell_line(.Linux, command, r#"/tmp/";touch x;"`y`'$(z).png"#).line
+    if line.starts_with(set) { line[set.len()..].clone() } else { "" }
+}
+
+test "a file name between the command's own quotes runs nothing" {
+    assert after_name(r#"echo "@{file};type=a""#) == r#"echo "@${enquadre_file};type=a""#
+    assert after_name("echo '@{file}'") == r#"echo '@'"${enquadre_file}"''"#
+    assert after_name(r#"echo "$(cat "{file}")""#) == r#"echo "$(cat "${enquadre_file}")""#
+    assert after_name("echo '") == r#"echo ' '"${enquadre_file}"'"#
+    assert after_name("echo 'é日' \"{file}é\"") == r#"echo 'é日' "${enquadre_file}é""#
+    assert after_name("echo # {file}") == r#"echo # "${enquadre_file}""#
+    assert shell_line(.Windows, r#"curl -F "a=@{file}" {file}"#, r"C:\a & b.png").line == r#"curl -F "a=@C:\a & b.png" "C:\a & b.png""#
+}
+
 test "a file name holding the placeholder is used once" {
     assert shell_line(.Linux, "echo {file}", "/{file}.png").line == "echo '/{file}.png'"
 }

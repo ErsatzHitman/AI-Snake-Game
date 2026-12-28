@@ -4,11 +4,12 @@
 /// `width << 32 | height`, or 0 without output when they refuse their input.
 namespace enquadre
 
-/// Makes a renderer for a TrueType font file. 0 when the font can't be read.
+/// Makes a renderer for a TrueType font file. 0 when the font can't be read. Any thread may use it,
+/// one at a time.
 @export("enq_render_new")
 pub fn render_new(font: [u8]) -> u64 {
     let .Some(r) = render.Renderer.new(font.to_vec()) else { return 0 }
-    std.hot.box_new<render.Renderer>(move r)
+    std.hot.box_new_shared<render.Renderer>(move r)
 }
 
 @export("enq_render_free")

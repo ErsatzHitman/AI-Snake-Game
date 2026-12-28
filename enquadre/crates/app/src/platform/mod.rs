@@ -140,6 +140,11 @@ pub fn copy(clip: &Clip) -> Result<()> {
     os::copy(clip)
 }
 
+/// Copies an image that already is a PNG file, as it is: faster than [`copy`].
+pub fn copy_png(file: Vec<u8>) -> Result<()> {
+    common::copy_png(file)
+}
+
 /// Waits until another app replaces what [`copy`] put on the clipboard. At once where copies outlive
 /// the process (Windows, macOS).
 pub fn wait_until_replaced() {

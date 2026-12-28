@@ -31,8 +31,9 @@ pub enum Drag {
     /// Drawing a new shape (the last one in the document).
     Create { start: model.Pt }
     Move { index: u64, last: model.Pt }
-    /// Handle `handle` left its corner `from` while `fixed` stays.
-    Handle { index: u64, handle: u64, fixed: model.Pt, from: model.Pt, cursor: Cursor }
+    /// Handle `handle` left its corner `from` while `fixed` stays. `offset` is the pointer's
+    /// distance from the corner when it was grabbed.
+    Handle { index: u64, handle: u64, fixed: model.Pt, from: model.Pt, offset: model.Pt, cursor: Cursor }
     /// Crop: the fixed corner while resizing or drawing.
     CropCorner { fixed: model.Pt, offset: model.Pt, cursor: Cursor }
     CropEdge { edge: CropEdge }
@@ -41,6 +42,15 @@ pub enum Drag {
     Slider { slider: Slider }
     /// Color picker: scrubbing across pixels before releasing to commit.
     Sample
+}
+
+/// Whether the gesture changes something that is already there. A new crop starts with one pixel.
+pub fn Drag.adjusts(d: Drag) -> bool {
+    match d {
+        .Move { .. } | .Handle { .. } | .CropEdge(_) | .CropMove(_) => true
+        .CropCorner { cursor, .. } => cursor != .Crosshair
+        .None | .Create(_) | .Slider(_) | .Sample => false
+    }
 }
 
 /// The cursor over box corner `corner`, counted clockwise from the top left.

@@ -177,7 +177,7 @@ pub fn take(report: Report) {
         Report::QuickCopy(image) => drop(copy_quick(&Clip::Image(image), true)),
         Report::Text(text) => drop(copy_quick(&Clip::Text(text), false)),
         Report::Shutter => sound::play(Cue::Shutter),
-        Report::Saved(path) => saved_here(Path::new(&path)),
+        Report::Saved(path) => saved_here(&path),
         Report::SelectionFinished | Report::Region { .. } => {}
     }
 }
@@ -202,7 +202,7 @@ fn saved_here(path: &Path) {
 
 /// Tells about a file that was written: the sound and the after-capture command.
 pub fn saved(path: &Path) {
-    if report::send(&Report::Saved(path.to_string_lossy().into_owned())).is_err() {
+    if report::send(&Report::Saved(path.to_owned())).is_err() {
         saved_here(path);
     }
 }
@@ -263,9 +263,14 @@ pub fn quick_finish(image: Image, quick: QuickActions) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
+
+    /// `RUNNING` is one for the process.
+    static ALONE: Mutex<()> = Mutex::new(());
 
     #[test]
     fn exit_waits_for_started_work_even_if_it_panics() {
+        let _alone = ALONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         static DONE: AtomicU64 = AtomicU64::new(0);
         for i in 0..8 {
             start(move || {
@@ -277,5 +282,35 @@ mod tests {
         finish();
         assert_eq!(DONE.load(Ordering::SeqCst), 8);
         assert_eq!(*RUNNING.lock().unwrap(), 0);
+    }
+
+    /// Jobs that start jobs, wait and fail: none is left when the process may exit.
+    #[tear_pbt::test]
+    fn exit_waits_for_jobs_that_start_jobs() {
+        fn job(depth: u8, millis: u64, fails: bool, done: std::sync::Arc<AtomicU64>) {
+            start(move || {
+                std::thread::sleep(std::time::Duration::from_millis(millis));
+                if depth > 0 {
+                    job(depth - 1, millis, fails, done.clone());
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+                if fails {
+                    // Ends the thread as a panic does, without the message.
+                    std::panic::resume_unwind(Box::new(()));
+                }
+            });
+        }
+        let jobs = gens::vec(gens::tuple((gens::u8_range(0..=3), gens::u64_range(0..=3), bool::arbitrary())), 0..=8);
+        property(jobs, |_cx, jobs| {
+            let _alone = ALONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let done = std::sync::Arc::new(AtomicU64::new(0));
+            for (depth, millis, fails) in &jobs {
+                job(*depth, *millis, *fails, done.clone());
+            }
+            finish();
+            prop_assert_eq!(done.load(Ordering::SeqCst), jobs.iter().map(|(depth, ..)| u64::from(*depth) + 1).sum::<u64>());
+        })
+        .runs(50)
+        .check();
     }
 }

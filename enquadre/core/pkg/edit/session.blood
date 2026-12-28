@@ -142,6 +142,8 @@ pub struct Session {
     /// Device pixels per logical pixel.
     scale: f32
     pointer: Option<model.Pt>
+    /// Where the button last went down.
+    pressed: model.Pt
     /// Milliseconds on the host's clock, which never runs backwards here.
     now: u64
     last_input: u64
@@ -209,6 +211,7 @@ pub fn Session.new(width: u32, height: u32, prefs: str, move settings: Settings,
         viewport: window
         scale: 1.0
         pointer: .None
+        pressed: model.pt(0.0, 0.0)
         now
         last_input: now
         star_showing: false
@@ -256,7 +259,7 @@ pub fn Session.update(mut s: Session, now: u64, command: Command) {
             let at = near(at)
             s.pointer = .Some(at)
             // The last release never arrived.
-            release(mut s, .None)
+            end_gesture(mut s)
             if at.y > HEADER && !is_covered(s) { press(mut s, at, clicks) }
         }
         .Move { at, held, shift } => {
@@ -273,7 +276,8 @@ pub fn Session.update(mut s: Session, now: u64, command: Command) {
             release(mut s, .Some(at))
         }
         .Slide { slider, at, bounds } => {
-            release(mut s, .None)
+            end_gesture(mut s)
+            if slider is .Padding | .Radius { finish_text(mut s) }
             s.sliders[slider_slot(slider)] = bounds
             if slider is .Hue | .Shade { focus_editor(mut s) } else { s.hex_focused = false }
             s.drag = .Slider(slider)
@@ -343,8 +347,8 @@ pub fn Session.add_layer(mut s: Session, now: u64, width: u32, height: u32, pixe
     if ok && !(dropped.is_some() && s.discard.is_some()) {
         input(mut s)
         let center = if dropped is .Some(at) { s.to_work(near(at)) } else { s.visible_center() }
+        end_gesture(mut s)
         finish_text(mut s)
-        s.drag = .None
         s.selected = s.editor.add_layer(width, height, pixels, center)
         set_tool(mut s, .Select)
     }
@@ -391,7 +395,11 @@ priv fn is_text(shape: model.Shape, other: str) -> bool {
 }
 
 priv fn keep_size(mut s: Session, t: TextSize) {
-    if s.find_size(t.text, t.font_size).is_none() { s.text_sizes.push(t.clone()) }
+    if s.find_size(t.text, t.font_size).is_some() { return }
+    // Even a broken font keeps the outline finite.
+    let longest = MAX_SIDE.to_f32()
+    let size = model.Size { w: t.size.w.clamp(0.0, longest), h: t.size.h.clamp(0.0, longest) }
+    s.text_sizes.push(TextSize { text: t.text.clone(), font_size: t.font_size, size })
 }
 
 pub fn Session.find_size(s: Session, text: str, font_size: f32) -> Option<model.Size> {
@@ -562,7 +570,7 @@ priv fn load_prefs(mut s: Session, line: str) {
         let .Ok(entry) = try pair.split_once("=") else { continue }
         let value = entry.after
         let index = (try std.num.parse_u64(value)).ok() ?? std.u64.MAX
-        let color = hex_value(value)
+        let color = stored_color(value)
         let number = parse_finite(value)
         match entry.before {
             "tool" => {
@@ -586,6 +594,11 @@ priv fn load_prefs(mut s: Session, line: str) {
             _ => {}
         }
     }
+}
+
+priv fn stored_color(text: str) -> Option<u32> {
+    let .Some(color) = hex_value(text) else { return .None }
+    if color <= 0xffffff { .Some(color) } else { .None }
 }
 
 priv fn parse_finite(text: str) -> Option<f32> {
@@ -630,6 +643,15 @@ pub fn Session.styling_text(s: Session) -> bool {
 priv fn text_at(s: Session, index: u64) -> Option<str> {
     if index >= s.editor.doc.shapes.len() { return .None }
     if s.editor.doc.shapes[index].kind is .Text { text, .. } { .Some(text.clone()) } else { .None }
+}
+
+/// Whether finishing the text being typed makes an undo step.
+priv fn typed(s: Session) -> bool {
+    let .Some(edit) = s.typing else { return false }
+    let step: view model.Document = s.editor.history[s.editor.index]
+    // A new text that is still empty leaves nothing behind.
+    let kept = edit.index < step.shapes.len() || s.editor.doc.shapes[edit.index].is_visible()
+    kept && s.editor.doc != step
 }
 
 /// Changes the text being typed. False when there is none or `change` answers false.
@@ -698,7 +720,7 @@ priv fn finish_text(mut s: Session) {
     s.editor.commit()
 }
 
-/// Drops the typing state without committing, for commands that replace the document.
+/// Drops the typing state without committing, for [[Action.Delete]].
 priv fn stop_typing(mut s: Session) {
     if s.typing.is_none() { return }
     s.typing = .None
@@ -748,6 +770,12 @@ priv fn fill_of(kind: model.Kind) -> Option<u32> {
 }
 
 priv fn takes_fill(kind: model.Kind) -> bool { kind is .Rectangle { .. } | .Circle { .. } | .Text { .. } }
+
+/// Whether the selection, or else the tool, has a fill or background to edit.
+priv fn can_fill(s: Session) -> bool {
+    if s.selected_shape() is .Some(shape) { return takes_fill(shape.kind) }
+    s.tool is .Text || s.tool is .Shapes && !(s.shape_tool is .Line)
+}
 
 pub fn Session.current_fill(s: Session) -> Option<u32> {
     if s.selected_shape() is .Some(shape) { return if takes_fill(shape.kind) { fill_of(shape.kind) } else { s.fill } }

@@ -61,7 +61,7 @@ jobs:
       - name: Install Blood
         if: runner.os != 'Windows'
         run: |
-          curl --proto '=https' -fsSL "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          curl --proto '=https' --retry 5 --retry-all-errors -fsSL "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
           sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
@@ -69,7 +69,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_COMMIT/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_COMMIT/tools/install/install.ps1" -MaximumRetryCount 5 -RetryIntervalSec 3 -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
           & "$env:RUNNER_TEMP\install-blood.ps1" -Version $env:BLOOD_VERSION -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
           "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
           "BLOOD=$env:RUNNER_TEMP\blood\bin\blood.exe" >> $env:GITHUB_ENV

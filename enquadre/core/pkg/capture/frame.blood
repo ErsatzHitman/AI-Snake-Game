@@ -169,6 +169,9 @@ priv fn on_screen(targets: [Rect], full: Rect) -> Vec<Rect> {
 
 pub fn Output.size(o: Output) -> (i32, i32) { (o.width, o.height) }
 
+/// Whether R has a region to bring back here.
+pub fn Output.remembers(o: Output) -> bool { if o.last is .Some(last) { last.fits(o.width, o.height) } else { false } }
+
 priv fn Output.full(o: Output) -> Rect { rect(0, 0, o.width, o.height) }
 
 /// The display at `p`, or the nearest one.

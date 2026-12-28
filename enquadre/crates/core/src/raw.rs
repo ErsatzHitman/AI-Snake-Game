@@ -1,6 +1,10 @@
 //! The pieces every binding uses: trap checks, the byte sink and slices.
 
-use std::{ffi::{CStr, c_char, c_void}, fmt};
+use std::{cell::Cell, ffi::{CStr, c_char, c_void}, fmt, marker::PhantomData};
+
+/// Lets a value move to another thread but not be shared: the core refuses a handle in use, so two
+/// threads that read through `&self` would get in each other's way.
+pub type OneAtATime = PhantomData<Cell<()>>;
 
 pub type Sink = extern "C" fn(*mut c_void, *const u8, usize);
 

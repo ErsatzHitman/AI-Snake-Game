@@ -81,6 +81,8 @@ test "the desktop command quotes portable installations" {
     let flatpak = Installation { flatpak: .Some("dev.micr.enquadre"), executable: .Some("/app/bin/Enquadre") }
     assert desktop_command(flatpak, .Save) == .Some("flatpak run dev.micr.enquadre --capture --save")
     assert desktop_command(Installation {}, .Main) is .None
+    assert desktop_command(Installation { flatpak: .Some("a;b") }, .Main) == .Some("flatpak run 'a;b' --capture")
+    assert desktop_command(Installation { executable: .Some("") }, .Main) == .Some("'' --capture")
 }
 
 test "welcome shows once, and settings when the shortcut is taken" {

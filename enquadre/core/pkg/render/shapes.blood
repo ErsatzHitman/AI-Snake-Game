@@ -33,7 +33,16 @@ priv fn draw(mut r: Renderer, mut img: image.Image, shape: model.Shape, around: 
         }
         .Arrow { a, b } => {
             let mask = mask_over(bounds_of(r, shape), whole)
-            arrow(mut mask, a, b, shape.size, around.scale)
+            // Relative to the tip's pixel, or a crop that moves the arrow would round the head's
+            // edges another way.
+            let x = whole_i64(b.x.floor())
+            let y = whole_i64(b.y.floor())
+            let origin = model.pt(x.to_f32(), y.to_f32())
+            mask.x0 -= x
+            mask.y0 -= y
+            arrow(mut mask, a.sub(origin), b.sub(origin), shape.size, around.scale)
+            mask.x0 += x
+            mask.y0 += y
             mask.paint(mut img, color)
         }
         .Line { a, b } => line(mut img, a, b, half, color)
@@ -74,8 +83,9 @@ priv fn draw(mut r: Renderer, mut img: image.Image, shape: model.Shape, around: 
         .Image { rect, layer } => {
             let w = rect.w.round().max(1.0).to_u32()
             let h = rect.h.round().max(1.0).to_u32()
-            let x = whole_i64(rect.x.round())
-            let y = whole_i64(rect.y.round())
+            // Halves round up on both sides of 0, or a crop would move the picture by a pixel.
+            let x = whole_i64((rect.x + 0.5).floor())
+            let y = whole_i64((rect.y + 0.5).floor())
             // Scaling a picture that ends up outside the clip would be wasted.
             if x >= clip.x1.to_i64() || y >= clip.y1.to_i64() || x + w.to_i64() <= clip.x0.to_i64() || y + h.to_i64() <= clip.y0.to_i64() { return }
             let .Some(i) = scaled_layer(mut r, layer, w, h, around.turns, around.flip) else { return }
@@ -154,6 +164,7 @@ priv fn fill_rect(mut img: image.Image, rect: model.Rect, hex: u32, clip: model.
 
 /// A rectangle's stroke, half of it on each side of `rect`.
 priv fn outline(mut mask: Mask, rect: model.Rect, size: f32) {
+    if !(size > 0.0) { return }
     let half = size / 2.0
     let outer = model.Rect { x: rect.x - half, y: rect.y - half, w: rect.w + size, h: rect.h + size }
     let inner = model.Rect { x: rect.x + half, y: rect.y + half, w: rect.w - size, h: rect.h - size }
@@ -253,7 +264,7 @@ priv fn redact(mut img: image.Image, rect: model.Rect, style: model.RedactStyle,
     let empty = inner.x0 >= inner.x1 || inner.y0 >= inner.y1
     if outside && inner == whole { return }
     // Filter the full canvas once so cells and blur stay continuous around the clear box.
-    let clear: Option<image.Image> = if outside && !empty { .Some(cropped(img.pixels, img.w, inner)) } else { .None }
+    let kept: Option<image.Image> = if outside && !empty { .Some(cropped(img.pixels, img.w, inner)) } else { .None }
     let area = if outside { whole } else { inner }
     if area.x0 >= area.x1 || area.y0 >= area.y1 { return }
     match style {
@@ -265,16 +276,19 @@ priv fn redact(mut img: image.Image, rect: model.Rect, style: model.RedactStyle,
             // Downsample to one sample per cell, scale back up and soften: like edit.here, the
             // downsample discards detail before the blur makes it look smooth.
             let part = cropped(img.pixels, img.w, area)
+            let clear = !is_opaque(part.pixels)
+            if clear { part.pixels = weighted(part.pixels) }
             let small = resize(part, share(part.w, cell), share(part.h, cell))
             let soft = resize(small, part.w, part.h)
             fast_blur(mut soft.pixels, part.w.to_u64(), part.h.to_u64(), 4, (cell.to_f32() / 2.0).max(1.0))
+            if clear { unweighted(mut soft.pixels) }
             replace(mut img, soft, area.x0.to_i64(), area.y0.to_i64())
         }
     }
-    if clear is .Some(kept) { replace(mut img, kept, inner.x0.to_i64(), inner.y0.to_i64()) }
+    if kept is .Some(kept) { replace(mut img, kept, inner.x0.to_i64(), inner.y0.to_i64()) }
 }
 
-/// One averaged color per cell, so the detail is gone for good.
+/// One averaged color per cell, so the detail is gone for good. A pixel counts by its alpha.
 priv fn pixelate(mut img: image.Image, area: model.PixelRect, cell: u32) {
     let stride = img.w.to_u64() * 4
     let step = cell.to_u64()
@@ -292,10 +306,11 @@ priv fn pixelate(mut img: image.Image, area: model.PixelRect, cell: u32) {
                 let (r, g, b, a) = (sums[i][0], sums[i][1], sums[i][2], sums[i][3])
                 for x in from..std.num.min(from + step, right) {
                     let p = std.bytes.load_u32_le(row, x * 4)
-                    r += (p & 255).to_u64()
-                    g += ((p >> 8) & 255).to_u64()
-                    b += ((p >> 16) & 255).to_u64()
-                    a += (p >> 24).to_u64()
+                    let weight = (p >> 24).to_u64()
+                    r += (p & 255).to_u64() * weight
+                    g += ((p >> 8) & 255).to_u64() * weight
+                    b += ((p >> 16) & 255).to_u64() * weight
+                    a += weight
                 }
                 sums[i] = [r, g, b, a]
             }
@@ -305,7 +320,8 @@ priv fn pixelate(mut img: image.Image, area: model.PixelRect, cell: u32) {
             let to = std.num.min(from + step, right)
             let count = (to - from) * (ey - cy)
             let s = sums[i]
-            let average = rgba((s[0] / count).to_u8(), (s[1] / count).to_u8(), (s[2] / count).to_u8(), (s[3] / count).to_u8())
+            let all = std.num.max(s[3], 1)
+            let average = rgba((s[0] / all).to_u8(), (s[1] / all).to_u8(), (s[2] / all).to_u8(), (s[3] / count).to_u8())
             for y in cy..ey { fill_span(mut img, y.to_u32(), from.to_u32(), to.to_u32(), average) }
         }
         cy = ey
@@ -335,7 +351,8 @@ priv fn overlay(mut img: image.Image, top: view image.Image, x: i64, y: i64, cli
     }
 }
 
-/// `top` over `under`, rounded down like the original's image library.
+/// `top` over `under`, rounded down like the original's image library. Unlike there, an opaque
+/// pixel stays opaque.
 priv fn laid_over(under: u32, top: u32) -> u32 {
     let ua = (under >> 24).to_f32() / 255.0
     let ta = (top >> 24).to_f32() / 255.0
@@ -345,7 +362,7 @@ priv fn laid_over(under: u32, top: u32) -> u32 {
         laid_channel(under & 255, top & 255, ua, ta, out),
         laid_channel((under >> 8) & 255, (top >> 8) & 255, ua, ta, out),
         laid_channel((under >> 16) & 255, (top >> 16) & 255, ua, ta, out),
-        (255.0 * out).to_u8(),
+        if under >> 24 == 255 { 255 } else { (255.0 * out).to_u8() },
     )
 }
 

@@ -34,7 +34,11 @@ pub fn https_address(url: str) -> Option<Address> {
     if has_blank_or_control(url) || std.text.contains(url, "\\") || std.text.contains(url, "#") { return .None }
     let slash = std.text.find(rest, "/") ?? rest.len
     let host = rest[..slash].clone()
-    if host.len == 0 || std.text.contains(host, "@") || std.text.contains(host, ":") || std.text.contains(host, "?") { return .None }
+    if host.len == 0 { return .None }
+    // A login, a port, a query, or what no host name has.
+    for mark in ["@", ":", "?", "%", "<", ">", "[", "]", "^", "|"] {
+        if std.text.contains(host, mark) { return .None }
+    }
     .Some(Address { host, path: if slash < rest.len { rest[slash..].clone() } else { "/" } })
 }
 

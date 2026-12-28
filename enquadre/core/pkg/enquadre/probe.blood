@@ -1,4 +1,5 @@
-/// The smallest stateful export: the pattern every other `abi_*.blood` file follows.
+/// The smallest stateful export: the pattern every other `abi_*.blood` file follows. Handles are
+/// shared boxes: any thread may use one, a call at a time, and a second call meanwhile is refused.
 namespace enquadre
 
 struct Probe {
@@ -6,7 +7,7 @@ struct Probe {
 }
 
 @export("enq_probe_new")
-pub fn probe_new() -> u64 { std.hot.box_new<Probe>(Probe { trail: [] }) }
+pub fn probe_new() -> u64 { std.hot.box_new_shared<Probe>(Probe { trail: [] }) }
 
 @export("enq_probe_free")
 pub fn probe_free(handle: u64) -> bool { std.hot.try_box_drop<Probe>(handle) }

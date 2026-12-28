@@ -250,12 +250,9 @@ pub fn Editor.commit_placement(mut e: Editor, index: u64) -> Option<u64> {
     if e.live && e.doc.shapes[index].kind is .Image { .. } {
         let shape = e.oriented(index)
         if shape.rect() is .Some(rect) {
-            let layer = model.Rect {
-                x: rect.x.round()
-                y: rect.y.round()
-                w: rect.w.round().max(1.0)
-                h: rect.h.round().max(1.0)
-            }
+            let (x, w) = whole_span(rect.x, rect.w)
+            let (y, h) = whole_span(rect.y, rect.h)
+            let layer = model.Rect { x, y, w, h }
             let visible = e.layout(false).visible
             let expanded = visible.union(layer)
             if expanded != visible && !set_canvas(mut e, expanded) {
@@ -271,6 +268,15 @@ pub fn Editor.commit_placement(mut e: Editor, index: u64) -> Option<u64> {
     }
     e.commit()
     .Some(index)
+}
+
+/// `start` and `size` on whole pixels. An end that is on one stays there: it's the fixed side of a
+/// resize.
+priv fn whole_span(start: f32, size: f32) -> (f32, f32) {
+    let end = start + size
+    let whole = size.round().max(1.0)
+    let fixed_end = (end - end.round()).abs() + 0.01 < (start - start.round()).abs()
+    (if fixed_end { end.round() - whole } else { start.round() }, whole)
 }
 
 /// Adds a picture around `center` (oriented space) and returns its index, or `None` when it's

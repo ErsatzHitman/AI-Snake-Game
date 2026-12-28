@@ -3,7 +3,7 @@
 /// One `name value...` line each in `settings.txt`, in the platform's per-user app folder. Every
 /// change is a read-modify-write of the whole file, so the tray and an editor process can each
 /// change their own lines without overwriting the other's. Missing or unreadable lines keep their
-/// defaults, and lines with an unknown name are dropped by the next write.
+/// defaults. Lines with an unknown name, such as a newer version's, are kept and written last.
 namespace config
 
 @derive(Copy, Eq, Show, std.Json)
@@ -128,12 +128,20 @@ pub struct Settings {
     /// Check GitHub Releases once a day for newer versions (direct installs only).
     pub check_updates: bool = true
     pub ocr_engine: Option<OcrEngine> = .None
+    /// The lines no name above starts.
+    pub other: Vec<str> = []
 }
 
 /// The settings in the file's `text`. Never fails: a line that doesn't parse changes nothing.
 pub fn parse(text: str) -> Settings {
     let s = Settings {}
-    for line in lines_of(text) {
+    // Windows editors may start the file with a byte-order mark.
+    let mark: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    for line in lines_of(text[mark..].clone()) {
+        // A \r at the end never belongs to the value: the file can't hold one.
+        let end = line.len()
+        while end > 0 && line.byte(end - 1) == '\r' { end -= 1 }
+        let line = line[0..end].clone()
         let (name, value) = split_name(line)
         let on = value == "on"
         match name {
@@ -174,7 +182,7 @@ pub fn parse(text: str) -> Settings {
             }
             "check-updates" => s.check_updates = on
             "region" => if parse_region(value) is .Some(r) { s.last_region = .Some(r.clone()) }
-            _ => {}
+            _ => if !line.is_empty() { s.other.push(line.clone()) }
         }
     }
     s
@@ -255,6 +263,9 @@ pub fn format(s: Settings) -> str {
         out.push(if engine is .System { "ocr-engine system\n" } else { "ocr-engine paddle\n" })
     }
     push_switch(mut out, "check-updates", s.check_updates)
+    for line in s.other {
+        if !line.contains("\n") && !line.ends_with("\r") { out.push("$line\n") }
+    }
     out
 }
 
@@ -331,16 +342,14 @@ pub fn Settings.record_saved(mut s: Settings, platform: Platform, path: str) {
 
 /// One press on the delay's minus or plus button.
 pub fn Settings.step_delay(mut s: Settings, up: bool) {
-    s.delay = if up { std.num.min(std.num.min(s.delay, 10) + 1, 10) } else if s.delay > 0 { s.delay - 1 } else { 0 }
+    let delay = std.num.min(s.delay, 10)
+    s.delay = if up { std.num.min(delay + 1, 10) } else if delay > 0 { delay - 1 } else { 0 }
 }
 
 /// One press on the JPEG quality's minus or plus button.
 pub fn Settings.step_quality(mut s: Settings, up: bool) {
-    s.quality = if up {
-        std.num.min(std.num.min(s.quality, 100) + 5, 100)
-    } else {
-        std.num.max(std.num.max(s.quality, 5) - 5, 10)
-    }
+    let quality = std.num.clamp(s.quality, 5, 100)
+    s.quality = if up { std.num.min(std.num.min(s.quality, 100) + 5, 100) } else { std.num.max(quality - 5, 10) }
 }
 
 /// Counts a copy or save made from the editor toward the star reminder, until it is answered.

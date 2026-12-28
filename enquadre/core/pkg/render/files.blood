@@ -67,12 +67,48 @@ pub const MAX_DECODED: u64 = 67_108_864
 
 /// Reads a pasted or opened picture. An animation gives its first frame.
 pub fn decode(bytes: [u8]) -> image.Image fails { image.Error } {
+    if tidy_png(bytes) is .Some(file) { return opened(file)? }
+    if bytes.starts_with(b"\xff\xd8") && !bytes.ends_with(b"\xff\xd9") {
+        // Some cameras leave out the end marker. After it, anything is ignored.
+        let file = bytes.to_vec()
+        file.push(0xff)
+        file.push(0xd9)
+        return opened(file)?
+    }
+    opened(bytes)?
+}
+
+priv fn opened(bytes: [u8]) -> image.Image fails { image.Error } {
     let caps = image.Caps { max_pixels: MAX_DECODED, max_chunks: 65536 }
     let header = image.inspect(bytes, caps)?
     match header.format {
         .Png | .Jpeg | .Gif | .Webp | .Bmp => image.decode(bytes, caps)?
         _ => fail image.Error.Unsupported
     }
+}
+
+/// A PNG file with only the chunks that make up the picture, or `None` for another format. `image`
+/// refuses an empty `tRNS` chunk, bytes after the end and a missing end. Other readers don't.
+priv fn tidy_png(file: [u8]) -> Option<Vec<u8>> {
+    if file.len() < 8 || !std.bytes.eq(file[..8], b"\x89PNG\x0d\x0a\x1a\x0a") { return .None }
+    let out: Vec<u8> = Vec.with_capacity(file.len() + 12)
+    out.push_bytes(file[..8])
+    let at: u64 = 8
+    while at + 12 <= file.len() {
+        let len = std.bytes.load_u32_be(file, at).to_u64()
+        let name = file[at + 4..at + 8]
+        if std.bytes.eq(name, b"IEND") { break }
+        let end = at + len + 12
+        if end > file.len() {
+            // A cut chunk: leave it for `image` to refuse.
+            if name[0] & 0x20 == 0 { out.push_bytes(file[at..]) }
+            break
+        }
+        if name[0] & 0x20 == 0 || len > 0 && std.bytes.eq(name, b"tRNS") { out.push_bytes(file[at..end]) }
+        at = end
+    }
+    out.push_bytes(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
+    .Some(move out)
 }
 
 /// Reads a Windows clipboard bitmap: a BMP file without its 14-byte file header.
@@ -83,6 +119,8 @@ pub fn decode_dib(dib: [u8]) -> image.Image fails { image.Error } {
     let colors = std.bytes.load_u32_le(dib, 32)
     if header < 40 || header > 1024 || colors > 256 { fail image.Error.Malformed }
     let masks: u32 = if header == 40 && std.bytes.load_u32_le(dib, 16) == 3 { 12 } else { 0 }
+    // Windows repeats the masks of a longer header after it. Browsers write only the header.
+    if header > 40 && masks_repeat(dib, header.to_u64()) { masks = 12 }
     let palette = if colors == 0 && bits <= 8 { 1u32 << bits } else { colors }
     let file: Vec<u8> = Vec.with_capacity(dib.len() + 14)
     file.push(0x42)
@@ -93,20 +131,26 @@ pub fn decode_dib(dib: [u8]) -> image.Image fails { image.Error } {
     file.push_bytes(dib)
     let out = decode(file)?
     // Most apps leave the fourth byte at zero: that is an opaque picture.
-    let clear = true
-    for i in 0..out.pixels.len() / 4 {
-        if out.pixels[i * 4 + 3] != 0 {
-            clear = false
-            break
-        }
-    }
+    let clear = for i in 0..out.pixels.len() / 4 {
+        if out.pixels[i * 4 + 3] != 0 { break false }
+    } else { true }
     if clear {
         for i in 0..out.pixels.len() / 4 { out.pixels[i * 4 + 3] = 255 }
     }
     out
 }
 
+/// Whether the red, green and blue masks inside a header of `end` bytes follow it once more.
+priv fn masks_repeat(dib: [u8], end: u64) -> bool {
+    end >= 52 && dib.len() >= end + 12 && std.bytes.load_u32_le(dib, 16) == 3 && std.bytes.eq(dib[40..52], dib[end..end + 12])
+}
+
 /// The picture at another size.
 pub fn resized(w: u32, h: u32, pixels: [u8], width: u32, height: u32) -> image.Image fails { image.Error } {
+    if width > w && height > 0 && width.to_u64() * h.to_u64() > MAX_DECODED {
+        // The rows come first and would be too many, so shrink them away before.
+        let short = image.resize_with_cap(image.Image { w, h, pixels: pixels.to_vec() }, w, std.num.min(height, h), MAX_DECODED)?
+        return image.resize_with_cap(short, width, height, MAX_DECODED)?
+    }
     image.resize_with_cap(image.Image { w, h, pixels: pixels.to_vec() }, width, height, MAX_DECODED)?
 }

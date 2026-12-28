@@ -78,7 +78,8 @@ pub fn HostLine.read(json: str, pixels: [u8]) -> Option<HostLine> {
         let bytes = if g.color { count * 4 } else { count }
         if bytes > pixels.len() - at { return .None }
         out.glyphs.push(HostGlyph {
-            index: g.index
+            // Carets must never stand inside a character.
+            index: boundary(header.line, g.index)
             x: g.x
             y: g.y
             left: g.left

@@ -201,6 +201,7 @@ mod tests {
     use super::*;
     use enquadre_core::update::{Config, InstallMethod, Platform, Release, ReleaseAsset, Sha256, SignedManifest, Site, Version};
     use std::{os::unix::fs::PermissionsExt, thread, time::Duration};
+    use tear_pbt::prelude::*;
 
     const IMAGE: &[u8] = include_bytes!("fixtures/new.AppImage");
     const TAR: &[u8] = include_bytes!("fixtures/new.tar.xz");
@@ -231,6 +232,13 @@ mod tests {
 
         /// Updates to the release of the fixtures, whose downloads are `serve`d.
         fn update(&self, serve: &[u8]) -> Result<Installed, String> {
+            self.update_by(&|dest| {
+                fs::write(dest, serve).unwrap();
+                served(serve)
+            })
+        }
+
+        fn update_by(&self, download: &dyn Fn(&str) -> Reply) -> Result<Installed, String> {
             let config = Config {
                 manifest_url: "https://enquadre.example/latest.json".into(),
                 releases_url: SITE.into(),
@@ -266,12 +274,15 @@ mod tests {
             let installer = Installer::new(&config, &version("0.1.0"), &release, &site).unwrap();
             run(installer, &self.folder.path().join("update.lock"), &|action| {
                 let Action::Download { dest, .. } = action else { panic!("{action:?}") };
-                fs::write(dest, serve).unwrap();
-                let mut hash = Sha256::new().unwrap();
-                hash.push(serve).unwrap();
-                Reply::Downloaded { bytes: serve.len() as u64, sha256: hash.finish().unwrap() }
+                download(dest)
             })
         }
+    }
+
+    fn served(bytes: &[u8]) -> Reply {
+        let mut hash = Sha256::new().unwrap();
+        hash.push(bytes).unwrap();
+        Reply::Downloaded { bytes: bytes.len() as u64, sha256: hash.finish().unwrap() }
     }
 
     #[test]
@@ -307,5 +318,114 @@ mod tests {
             // The lock is free again.
             assert!(Lock::take(&copy.folder.path().join("update.lock")).is_ok());
         }
+    }
+
+    /// Real files and a real `tar`, with a download that goes wrong and things in the way: the new
+    /// version is there or the old one, whole, and nothing else.
+    #[tear_pbt::test]
+    fn an_update_works_or_leaves_all_as_it_was() {
+        let scene = gens::tuple((
+            bool::arbitrary(),
+            gens::frequency([(3, gens::constant(0)), (2, gens::u8_range(1..=5))]),
+            gens::usize_range(0..=5000),
+            gens::vec(gens::tuple((gens::usize_range(0..=5), bool::arbitrary())), 0..=3),
+            gens::frequency([(5, gens::constant(false)), (1, gens::constant(true))]),
+        ));
+        property(scene, |cx, (is_image, way, at, others, is_held)| {
+            let copy = Copy::new(if is_image { InstallMethod::AppImage } else { InstallMethod::Direct });
+            for (name, is_folder) in others {
+                let path = copy.folder.path().join(["Enquadre.old", "LICENSE", "updates", "Enquadre.new", ".enquadre-update", "enquadre"][name]);
+                let _ = if is_folder { fs::create_dir(path) } else { fs::write(path, "mine") };
+            }
+            let lock = copy.folder.path().join("update.lock");
+            fs::write(&lock, "").unwrap();
+            let held = is_held.then(|| Lock::take(&lock).ok().unwrap());
+            let license = copy.folder.path().join("LICENSE");
+            let (before, had_license) = (copy.files(), license.is_file());
+            let file = if is_image { IMAGE } else { TAR };
+            let result = copy.update_by(&|dest| {
+                let mut bytes = file.to_vec();
+                let at = at % bytes.len();
+                match way {
+                    1 => bytes[at] ^= 1,
+                    2 => bytes.truncate(at),
+                    3 => bytes.extend(b"more"),
+                    _ => {}
+                }
+                fs::write(dest, &bytes).unwrap();
+                match way {
+                    4 => Reply::Failed { error: "The connection was lost.".into() },
+                    // Told right, but the file isn't there any more.
+                    5 => {
+                        fs::remove_file(dest).unwrap();
+                        served(file)
+                    }
+                    _ => served(&bytes),
+                }
+            });
+            drop(held);
+            let is_new = fs::read(copy.exe()).unwrap() == IMAGE;
+            cx.collect(if is_new { "installed" } else { "refused" });
+            prop_assert_eq!(result.is_ok(), is_new, "{:?}", result.err());
+            prop_assert_eq!(is_new, way == 0 && !is_held);
+            prop_assert!(is_new || fs::read(copy.exe()).unwrap() == b"old");
+            prop_assert_eq!(fs::metadata(copy.exe()).unwrap().permissions().mode() & 0o777, 0o750);
+            prop_assert_eq!(copy.files(), before);
+            prop_assert!(is_new || !had_license || fs::read(&license).unwrap() == b"mine");
+            drop(result);
+            prop_assert!(Lock::take(&lock).is_ok());
+        })
+        .cover("installed", 10.)
+        .cover("refused", 10.)
+        .runs(60)
+        .check();
+    }
+
+    /// `Done` means done, and no path is too odd.
+    #[tear_pbt::test]
+    fn a_step_says_what_became_of_it() {
+        let name = || gens::constant_from(["a", "b", "c", "a/x", "b/y", "a/x/z", "", ".", "nul\0", "é漢👩‍👩‍👧", "line\nbreak", "LONG"]);
+        property(gens::vec(gens::tuple((gens::u8_range(0..=8), name(), name())), 1..=15), |cx, steps| {
+            let folder = tempfile::tempdir().unwrap();
+            let path = |name: &str| format!("{}/w/{}", folder.path().display(), name.replace("LONG", &"x".repeat(300)));
+            fs::create_dir(folder.path().join("w")).unwrap();
+            for (kind, from, to) in steps {
+                let is_there = |name: &str| fs::symlink_metadata(path(name)).is_ok();
+                let was_there = is_there(from);
+                let (from_path, to_path) = (path(from), path(to));
+                let action = match kind {
+                    0 => Action::MakeDir { path: from_path, parents: true },
+                    1 => Action::MakeDir { path: from_path, parents: false },
+                    2 => Action::MakeTempFile { dir: from_path, prefix: "new-".into(), suffix: ".tmp".into() },
+                    3 => Action::MakeTempDir { dirs: vec![from_path, to_path], prefix: "stage-".into(), same_volume_as: String::new() },
+                    4 => Action::Inspect { path: from_path, follow: true },
+                    5 => Action::CopyMode { from: from_path, to: to_path },
+                    6 => Action::Rename { from: from_path, to: to_path },
+                    7 => Action::Copy { from: from_path, to: to_path },
+                    _ => Action::Remove { path: from_path },
+                };
+                let reply = perform(&action);
+                cx.collect(if matches!(reply, Reply::Failed { .. }) { "failed" } else { "worked" });
+                match (&action, &reply) {
+                    (_, Reply::Failed { error } | Reply::Denied { error }) => prop_assert!(!error.is_empty()),
+                    (Action::MakeDir { path, .. }, Reply::Done) => prop_assert!(Path::new(path).is_dir()),
+                    (Action::MakeTempFile { .. } | Action::MakeTempDir { .. }, Reply::Path { path }) => prop_assert!(Path::new(path).exists()),
+                    (Action::Inspect { .. }, Reply::Found { kind, .. }) => prop_assert_eq!(*kind != FileKind::Missing, was_there),
+                    (Action::Rename { .. }, Reply::Done) => prop_assert!(was_there && is_there(to) && (path(from) == path(to) || !is_there(from) || Path::new(&path(from)).is_dir())),
+                    (Action::Copy { from, to }, Reply::Done) => prop_assert_eq!(fs::read(from).unwrap(), fs::read(to).unwrap()),
+                    (Action::Remove { path }, Reply::Done) => prop_assert!(!Path::new(path).exists()),
+                    (Action::CopyMode { .. }, Reply::Done) => {}
+                    odd => panic!("{odd:?}"),
+                }
+                // Steps like these must have something to work on.
+                if fs::metadata(folder.path().join("w")).is_err() {
+                    return;
+                }
+                let _ = fs::write(path("c"), "c");
+            }
+        })
+        .cover("failed", 20.)
+        .cover("worked", 20.)
+        .check();
     }
 }

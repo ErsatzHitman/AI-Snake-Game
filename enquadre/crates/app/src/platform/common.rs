@@ -21,6 +21,15 @@ pub fn copy(clip: &Clip) -> Result<()> {
             ClipboardOffer::new().image(&image.ok_or_else(|| "The image is too large.".to_owned())?)
         }
     };
+    put(offer)
+}
+
+/// Copies an image that already is a PNG file, as it is.
+pub fn copy_png(file: Vec<u8>) -> Result<()> {
+    put(ClipboardOffer::new().mime("image/png", file))
+}
+
+fn put(offer: ClipboardOffer) -> Result<()> {
     static NEXT: Mutex<u64> = Mutex::new(0);
     let mut next = NEXT.lock().unwrap();
     *next += 1;

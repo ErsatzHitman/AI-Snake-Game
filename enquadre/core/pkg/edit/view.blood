@@ -198,7 +198,7 @@ pub fn Session.view(s: Session) -> View {
     let place = s.placement()
     let (width, height) = s.editor.output_size(cropping(s))
     let cursor = s.cursor()
-    let typed_undo = if s.selected_shape() is .Some(shape) { s.typing.is_some() && shape.is_visible() } else { false }
+    let typed = typed(s)
     let copied = if s.notice is .Some(n) { n.label == "Copied" } else { false }
     View {
         effects: s.effects.clone()
@@ -220,8 +220,8 @@ pub fn Session.view(s: Session) -> View {
         tool: s.tool
         shape_tool: s.shape_tool
         selected: s.selection()
-        can_undo: s.editor.can_undo() || typed_undo
-        can_redo: s.editor.can_redo()
+        can_undo: s.editor.can_undo() || typed
+        can_redo: s.editor.can_redo() && !typed
         unsaved: s.editor.has_unsaved_edits()
         size_label: "$width × $height"
         zoom_label: "${plain((place.zoom * s.scale * 100.0).round())}%"
@@ -364,7 +364,7 @@ priv fn active_clause(e: TextEdit) -> Option<Span> {
 /// `clause` are the boxes of those ranges in the measured text, and `caret` the caret's top.
 pub fn Session.text_marks(s: Session, marked: Vec<model.Rect>, clause: Vec<model.Rect>, caret: model.Pt) -> Option<TextMarks> {
     let .Some(t) = text_view(s) else { return .None }
-    let top = model.pt(t.origin.x + caret.x * t.scale, t.origin.y + caret.y * t.scale)
+    let top = near(model.pt(t.origin.x + caret.x * t.scale, t.origin.y + caret.y * t.scale))
     let thick = t.scale.max(0.5)
     .Some(TextMarks {
         marked: [underline(t, r, (2.0 * thick).min(3.0), 1.5) for r in marked]
@@ -377,10 +377,11 @@ pub fn Session.text_marks(s: Session, marked: Vec<model.Rect>, clause: Vec<model
 const LINE_HEIGHT: f32 = 1.25
 
 priv fn underline(t: TextView, r: model.Rect, up: f32, height: f32) -> model.Rect {
+    let start = near(model.pt(t.origin.x + r.x * t.scale, t.origin.y + r.bottom() * t.scale - up))
     model.Rect {
-        x: t.origin.x + r.x * t.scale
-        y: t.origin.y + r.bottom() * t.scale - up
-        w: (r.w * t.scale).max(1.0)
+        x: start.x
+        y: start.y
+        w: near_side(r.w * t.scale).max(1.0)
         h: height
     }
 }

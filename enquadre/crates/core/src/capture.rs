@@ -4,7 +4,7 @@
 //! The app adds each frozen screenshot, passes on input, and shows the frames [`Session::render`]
 //! draws. A [`Reply`] says what to do next.
 
-use crate::raw::{Sink, Trap, call, collected};
+use crate::raw::{OneAtATime, Sink, Trap, call, collected};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     ffi::c_void,
@@ -96,7 +96,13 @@ pub struct Monitor {
     /// Where the action bar may go.
     pub work: Rect,
     /// Image pixels per logical pixel.
+    #[serde(serialize_with = "scale")]
     pub scale: f32,
+}
+
+/// JSON has no NaN or infinity. The core takes 1 for what is no number.
+fn scale<S: serde::Serializer>(scale: &f32, to: S) -> Result<S::Ok, S::Error> {
+    to.serialize_f32(if scale.is_finite() { *scale } else { 1. })
 }
 
 /// A captured image: one display, or a whole desktop with several.
@@ -248,6 +254,9 @@ fn json(value: &impl Serialize) -> Vec<u8> {
 #[derive(Debug)]
 pub struct Session {
     handle: u64,
+    /// Of each output.
+    sizes: Vec<(i32, i32)>,
+    _alone: OneAtATime,
 }
 
 impl Session {
@@ -255,15 +264,19 @@ impl Session {
         let options = json(&options);
         let handle = call(|| unsafe { enq_capture_new(options.as_ptr(), options.len()) })?;
         assert_ne!(handle, 0, "the core refused its own options");
-        Ok(Self { handle })
+        Ok(Self { handle, sizes: vec![], _alone: OneAtATime::default() })
     }
 
     /// Adds a frozen screenshot as RGBA rows, which the core copies. The selection starts on the first.
-    /// False when the size is off (no pixels, over 65535 on a side, or not what `pixels` holds) or a
-    /// scale is not a number.
+    /// False when the size is off (no pixels, over 65535 on a side, or not what `pixels` holds).
     pub fn add(&mut self, output: &Output, pixels: &[u8]) -> Result<bool, Trap> {
+        let size = (output.width, output.height);
         let output = json(output);
-        call(|| unsafe { enq_capture_add(self.handle, output.as_ptr(), output.len(), pixels.as_ptr(), pixels.len()) })
+        let added = call(|| unsafe { enq_capture_add(self.handle, output.as_ptr(), output.len(), pixels.as_ptr(), pixels.len()) })?;
+        if added {
+            self.sizes.push(size);
+        }
+        Ok(added)
     }
 
     /// A pointer event at a pixel of `output`. Hovering or pressing on another output moves the
@@ -309,8 +322,9 @@ impl Session {
 
     /// The captured pixels in `area` of `output` as opaque RGBA, or `None` when it isn't inside.
     pub fn crop(&self, output: u32, area: Rect) -> Result<Option<Vec<u8>>, Trap> {
-        // The core takes no more than this, so a wild rect allocates nothing.
-        if !(1..=65535).contains(&area.width()) || !(1..=65535).contains(&area.height()) {
+        // Nothing is allocated for a rect larger than the output.
+        let (width, height) = self.sizes.get(output as usize).copied().unwrap_or_default();
+        if !(1..=width).contains(&area.width()) || !(1..=height).contains(&area.height()) {
             return Ok(None);
         }
         let mut out = vec![0; area.width() as usize * area.height() as usize * 4];
@@ -645,6 +659,22 @@ mod tests {
         assert_eq!(call(|| unsafe { enq_capture_new(bad.as_ptr(), bad.len()) }).unwrap(), 0);
         let refused = collected(|sink, context| unsafe { enq_capture_key(s.handle, bad.as_ptr(), bad.len(), sink, context) }).unwrap();
         assert!(!refused.0);
+    }
+
+    #[test]
+    fn a_scale_that_is_no_number_counts_as_one() {
+        for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut s = Session::new(Options::default()).unwrap();
+            assert!(s.add(&Output::display(3, 2, scale), &[9; 24]).unwrap());
+        }
+    }
+
+    /// It once asked for 17 GB, which ends the app.
+    #[test]
+    fn a_wild_crop_allocates_nothing() {
+        let (s, _) = session(Options::default());
+        assert_eq!(s.crop(0, Rect::new(0, 0, 65535, 65535)).unwrap(), None);
+        assert_eq!(s.crop(1, Rect::new(0, 0, 65535, 65535)).unwrap(), None);
     }
 
     #[test]

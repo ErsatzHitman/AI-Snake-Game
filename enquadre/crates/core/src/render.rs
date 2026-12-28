@@ -5,7 +5,7 @@
 
 use crate::{
     model::{Document, Frame, Layout, Pt, Rect, Size},
-    raw::{Sink, Trap, call, collected},
+    raw::{OneAtATime, Sink, Trap, call, collected},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{ffi::c_void, ops::Range};
@@ -157,13 +157,13 @@ pub struct HostGlyph {
 }
 
 /// The font, the image layers and the caches that composing needs between calls.
-pub struct Renderer(u64);
+pub struct Renderer(u64, OneAtATime);
 
 impl Renderer {
     /// A renderer that draws text with `font`, a TrueType file.
     pub fn new(font: &[u8]) -> Result<Option<Self>, Trap> {
         let handle = call(|| unsafe { enq_render_new(font.as_ptr(), font.len()) })?;
-        Ok((handle != 0).then_some(Self(handle)))
+        Ok((handle != 0).then(|| Self(handle, OneAtATime::default())))
     }
 
     /// Keeps the pixels that image shapes with layer `id` draw, in source orientation (see

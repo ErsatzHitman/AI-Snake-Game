@@ -21,10 +21,10 @@ test "framed shapes draw what the original draws" {
     let all = specimens()
     let out = output(mut r, picture(64, 48), document(all, frame_of(.Preset { index: 3 }, 40.0, 12.0, true)))?
     assert out.w == 144 && out.h == 128
-    assert hash(out.pixels) == 0x6fd16b8700dee240
+    assert hash(out.pixels) == 0x0d12a1a1e24f8240
     let mixed = [all[10].clone(), all[14].clone(), all[0].clone()]
     let out = output(mut r, picture(64, 48), document(mixed, frame_of(.None, 10.0, 12.0, true)))?
-    assert hash(out.pixels) == 0xd84e06ab6e036623
+    assert hash(out.pixels) == 0x071f415923a2ea27
 }
 
 test "the drag backdrop draws what the original draws" {

@@ -223,7 +223,7 @@ pub fn manifest_response(status: u32, body: &[u8]) -> Result<String, Error> {
     message(collected(|sink, context| unsafe { enq_update_manifest_response(status, body.as_ptr(), body.len(), sink, context) })?)
 }
 
-/// The first line of a tool's error output, or `fallback` when it printed nothing.
+/// The first line with words in a tool's error output, or `fallback` when there is none.
 pub fn first_line(output: &[u8], fallback: &str) -> Result<String, Trap> {
     let (_, line) = collected(|sink, context| unsafe {
         enq_update_first_line(output.as_ptr(), output.len(), fallback.as_ptr(), fallback.len(), sink, context)

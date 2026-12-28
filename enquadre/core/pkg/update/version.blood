@@ -61,17 +61,23 @@ pub fn Version.order(a: Version, b: Version) -> std.Ordering {
     }
 }
 
+/// Compares two prerelease identifiers. Numbers have no leading zeros and may exceed 64 bits, so
+/// the longer one is larger.
+priv fn order_identifiers(a: str, b: str) -> std.Ordering {
+    match (is_digits(a), is_digits(b)) {
+        (true, false) => .Less,
+        (false, true) => .Greater,
+        (true, true) => if a.len == b.len { std.text.cmp(a, b) } else { order_of(a.len, b.len) },
+        (false, false) => std.text.cmp(a, b),
+    }
+}
+
 /// SemVer 2.0.0 prerelease comparison: dot-separated identifiers, numeric < alphanumeric.
 priv fn order_prereleases(a: str, b: str) -> std.Ordering {
     let xs = std.text.split(a, ".")
     let ys = std.text.split(b, ".")
     for i in 0..std.num.min(xs.len(), ys.len()) {
-        let order: std.Ordering = match (numeric_part(xs[i]), numeric_part(ys[i])) {
-            (.Some(x), .Some(y)) => order_of(x, y),
-            (.Some(_), .None) => .Less,
-            (.None, .Some(_)) => .Greater,
-            (.None, .None) => std.text.cmp(xs[i], ys[i]),
-        }
+        let order = order_identifiers(xs[i], ys[i])
         if order != .Equal { return order }
     }
     order_of(xs.len(), ys.len())
