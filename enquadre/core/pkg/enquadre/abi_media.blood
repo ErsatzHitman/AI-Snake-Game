@@ -1,0 +1,5 @@
+/// Exports of the `media` package.
+namespace enquadre
+
+@export("enq_media_ready")
+pub fn media_ready() -> bool { media.ready() }

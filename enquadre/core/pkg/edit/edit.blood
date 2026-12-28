@@ -1,0 +1,4 @@
+/// Placeholder until the port lands.
+namespace edit
+
+pub fn ready() -> bool { true }

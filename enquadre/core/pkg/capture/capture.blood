@@ -1,0 +1,4 @@
+/// Placeholder until the port lands.
+namespace capture
+
+pub fn ready() -> bool { true }

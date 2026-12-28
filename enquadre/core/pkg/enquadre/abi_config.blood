@@ -1,0 +1,5 @@
+/// Exports of the `config` package.
+namespace enquadre
+
+@export("enq_config_ready")
+pub fn config_ready() -> bool { config.ready() }

@@ -1,0 +1,4 @@
+/// Placeholder until the port lands.
+namespace media
+
+pub fn ready() -> bool { true }

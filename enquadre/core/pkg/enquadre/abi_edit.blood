@@ -1,0 +1,5 @@
+/// Exports of the `edit` package.
+namespace enquadre
+
+@export("enq_edit_ready")
+pub fn edit_ready() -> bool { edit.ready() }

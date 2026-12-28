@@ -1,0 +1,5 @@
+/// Exports of the `capture` package.
+namespace enquadre
+
+@export("enq_capture_ready")
+pub fn capture_ready() -> bool { capture.ready() }

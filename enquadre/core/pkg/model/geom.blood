@@ -1,0 +1,10 @@
+/// Points and rectangles in image pixels, shared by every other package.
+namespace model
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Pt {
+    pub x: f32
+    pub y: f32
+}
+
+pub fn pt(x: f32, y: f32) -> Pt { Pt { x, y } }

@@ -1,0 +1,5 @@
+/// Exports of the `render` package.
+namespace enquadre
+
+@export("enq_render_ready")
+pub fn render_ready() -> bool { render.ready() }

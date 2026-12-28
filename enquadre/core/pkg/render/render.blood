@@ -1,0 +1,4 @@
+/// Placeholder until the port lands.
+namespace render
+
+pub fn ready() -> bool { true }

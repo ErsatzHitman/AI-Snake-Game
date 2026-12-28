@@ -1,0 +1,16 @@
+/// How results of unknown length leave Blood: one call to a C function with the bytes.
+namespace enquadre
+
+pub extern service SinkCall {
+    @indirect fn put(f: u64, context: Option<std.ffi.MutPtr<()>>, bytes: [u8])
+}
+
+/// Hands `bytes` to the host, which copies them before it returns. Only an `@export` may open
+/// these services, so each one wraps the call in `provide { std.Unsafe } { provide { SinkCall } { .. } }`.
+pub fn emit(
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+    bytes: [u8],
+) needs { std.Unsafe, SinkCall } {
+    SinkCall.put(std.ffi.CFn.raw(sink), context, bytes)
+}

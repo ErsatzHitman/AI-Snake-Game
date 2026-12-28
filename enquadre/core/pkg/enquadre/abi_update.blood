@@ -1,0 +1,5 @@
+/// Exports of the `update` package.
+namespace enquadre
+
+@export("enq_update_ready")
+pub fn update_ready() -> bool { update.ready() }
