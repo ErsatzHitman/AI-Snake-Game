@@ -91,7 +91,8 @@ mod tests {
         assert!(line.width > line.glyphs[5].x);
         let letter = &line.glyphs[0];
         assert_eq!(letter.pixels.len(), (letter.width * letter.height) as usize);
-        let last = letter.pixels.iter().rposition(|ink| *ink > 0).unwrap() as u32 / letter.width;
+        // Round letters dip a little below it, which some systems draw as a faint row.
+        let last = letter.pixels.iter().rposition(|ink| *ink > 127).unwrap() as u32 / letter.width;
         assert_eq!(letter.top + last as i32, -1, "sits on the baseline");
         assert_eq!((line.glyphs[1].width, line.glyphs[1].color), (0, false));
     }

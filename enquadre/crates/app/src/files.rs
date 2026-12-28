@@ -152,12 +152,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_command_gets_a_private_file_that_is_gone_afterwards() {
-        let command = r#"f={file}; stat -c %a "$(dirname "$f")"; head -c4 "$f" | tail -c3 >&2; echo "https://a.b/$f""#;
+        let command = r#"f={file}; head -c4 "$f" | tail -c3 >&2; echo "https://a.b/$f""#;
         let link = run_on_image(command, &image(1)).unwrap().unwrap();
         assert!(link.ends_with("/Enquadre") || link.contains("Enquadre-"), "{link}");
         let file = link.strip_prefix("https://a.b/").unwrap();
         assert!(!Path::new(file).exists());
-        assert!(run_on_image("test $(stat -c %a \"$(dirname {file})\") = 700 && true", &image(1)).unwrap().is_none());
+        assert!(run_on_image("ls -ld \"$(dirname {file})\" | grep -q '^drwx------'", &image(1)).unwrap().is_none());
         assert_eq!(run("echo no >&2; false;", Path::new("/x")).unwrap_err(), "no");
         assert_eq!(run("true", Path::new("/x")).unwrap(), None);
     }
