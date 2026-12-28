@@ -101,6 +101,32 @@ jobs:
         if: runner.os == 'Linux'
         run: scripts/e2e-x11.sh target/debug/Enquadre
 
+      # The runners have a desktop, so the real screen, pointer and clipboard are used.
+      - name: Capture the desktop
+        if: runner.os != 'Linux'
+        run: |
+          export SHOTS="$RUNNER_TEMP/shots"
+          mkdir -p "$SHOTS"
+          cargo test --locked -p enquadre the_desktop_is -- --ignored --nocapture
+
+      - name: Capture and copy on Windows
+        if: runner.os == 'Windows' && !cancelled()
+        shell: pwsh
+        run: scripts/e2e-windows.ps1 target\debug\Enquadre.exe "$env:RUNNER_TEMP\shots"
+
+      - name: Capture and copy on macOS
+        if: runner.os == 'macOS' && !cancelled()
+        run: |
+          swiftc scripts/e2e-macos.swift -o "$RUNNER_TEMP/e2e"
+          "$RUNNER_TEMP/e2e" target/debug/Enquadre "$RUNNER_TEMP/shots"
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        if: runner.os != 'Linux' && !cancelled()
+        with:
+          name: shots-${{ matrix.name }}
+          path: ${{ runner.temp }}/shots
+          retention-days: 7
+
       # On Windows this fails unless the core's DLL is beside the program.
       - name: Start the program
         if: runner.os != 'Windows'

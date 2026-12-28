@@ -253,3 +253,57 @@ pub fn wait_for_pid(pid: u32) {
 pub fn local_time() -> Option<LocalTime> {
     os::local_time()
 }
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod tests {
+    use super::*;
+    use crate::files;
+    use enquadre_core::render::Format;
+
+    /// The screen as the system's own tool takes it.
+    fn reference(path: &Path) -> Image {
+        #[cfg(target_os = "macos")]
+        let done = std::process::Command::new("screencapture").args(["-x", "-m"]).arg(path).status();
+        #[cfg(windows)]
+        let done = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command"])
+            .arg(format!(
+                "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; \
+                 $all = [Windows.Forms.SystemInformation]::VirtualScreen; \
+                 $image = New-Object Drawing.Bitmap $all.Width, $all.Height; \
+                 [Drawing.Graphics]::FromImage($image).CopyFromScreen($all.Location, [Drawing.Point]::Empty, $all.Size); \
+                 $image.Save('{}')",
+                path.display()
+            ))
+            .status();
+        assert!(done.unwrap().success());
+        files::open(path).unwrap()
+    }
+
+    /// Set `SHOTS` to a folder to keep the pictures.
+    #[test]
+    #[ignore = "needs a desktop, and replaces the clipboard"]
+    fn the_desktop_is_captured_copied_and_read() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = std::env::var_os("SHOTS").map_or(scratch.path().to_owned(), PathBuf::from);
+        let expected = reference(&folder.join("reference.png"));
+        let shot = shoot(false).unwrap().remove(0);
+        files::save(&shot.image, &folder.join("shot.png"), Format::Png, 100).unwrap();
+
+        assert_eq!((shot.image.width, shot.image.height), (expected.width, expected.height));
+        let pixels = shot.image.pixels.chunks_exact(4).zip(expected.pixels.chunks_exact(4));
+        let differ = pixels.filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 2)).count();
+        // A clock or a console may have moved on in between.
+        assert!(differ * 20 < expected.pixels.len() / 4, "{differ} pixels differ");
+        assert!(shot.image.pixels.chunks_exact(4).any(|pixel| pixel != &shot.image.pixels[..4]), "one color only");
+        assert!(shoot(true).is_ok() && cursor().is_some());
+
+        let targets = snap_targets(&shot).unwrap();
+        println!("targets: {targets:?}\nmonitors: {:?}", shot.monitors);
+        assert!(targets.iter().all(|target| target.width() > 0 && target.height() > 0), "{targets:?}");
+
+        copy(&Clip::Image(shot.image.clone())).unwrap();
+        assert_eq!(paste_image().unwrap(), Some(shot.image.clone()));
+        println!("text: {:?}", recognize(&shot.image));
+    }
+}
