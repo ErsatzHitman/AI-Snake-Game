@@ -212,6 +212,7 @@ fn a_line_that_does_not_parse_is_harmless() {
 }
 
 /// Every process finds the same settings, whatever folder it is started in.
+#[cfg(unix)]
 #[tear_pbt::test]
 fn the_settings_folder_is_a_fixed_place() {
     let place = |set: &'static str| gens::option(gens::constant_from(["", set, set, "relative", "é 日"]).map(str::to_owned));

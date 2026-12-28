@@ -8,13 +8,10 @@ mod disk;
 use disk::*;
 use enquadre_core::update::*;
 use serde_json::{Value, json};
-use std::{
-    path::Path,
-    time::Duration,
-};
+use std::time::Duration;
 use tear_pbt::prelude::*;
 #[cfg(unix)]
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const PLATFORMS: [Platform; 3] = [Platform::Windows, Platform::MacOs, Platform::Linux];
 #[cfg(unix)]
@@ -131,6 +128,7 @@ fn settings_finds_the_tray_as_before() {
 }
 
 /// The first path of at most 95 bytes: `sun_path` has 104 on macOS.
+#[cfg(unix)]
 #[tear_pbt::test]
 fn the_socket_goes_where_it_did() {
     let folder = || gens::tuple((gens::constant_from(["", "/run/user/1000", "/tmp/é漢", "/", "/a/"]), gens::one_of(vec![gens::usize_range(0..=4), gens::usize_range(60..=99)]))).map(|(start, more)| {
@@ -272,6 +270,7 @@ fn a_copy_updates_from_the_package_it_came_in() {
 
 /// Settings offers "Update now" only for what the installer would begin, and it begins nothing that
 /// is not newer, signed for this version and among the project's downloads.
+#[cfg(unix)]
 #[tear_pbt::test]
 fn nothing_begins_that_does_not_fit() {
     #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Eq, Ord)]
@@ -352,6 +351,7 @@ fn nothing_begins_that_does_not_fit() {
 }
 
 /// Whether Homebrew brought this version.
+#[cfg(unix)]
 #[tear_pbt::test]
 fn homebrew_is_looked_for_where_it_was() {
     property(gens::tuple((words(&["/", "opt", "/home/linuxbrew", "é", " "], 3), words(&["0.1.2", "-rc.1", "/", "..", "漢"], 2))), |_cx, (prefix, version)| {
