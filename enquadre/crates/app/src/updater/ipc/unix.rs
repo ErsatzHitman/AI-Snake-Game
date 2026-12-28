@@ -327,7 +327,8 @@ mod tests {
     fn the_socket_is_in_a_folder_of_this_user() {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
         let name = gens::vec(gens::constant_from([&b"me"[..], b"\xff", b"\xe9t\xe9", "é漢".as_bytes(), "\u{e0ff}".as_bytes(), &[b'x'; 20], &[b'x'; 40], &[b'x'; 60], &[b'x'; 75]]), 1..=3);
-        let name = name.map(|bits| std::ffi::OsString::from_vec(bits.concat()));
+        // macOS has no names that aren't text.
+        let name = name.map(|bits| if cfg!(target_os = "macos") { String::from_utf8_lossy(&bits.concat()).into_owned().into() } else { std::ffi::OsString::from_vec(bits.concat()) });
         let runtime = gens::option(gens::tuple((name.clone(), gens::constant_from([0o700, 0o755]))));
         property(gens::tuple((name.clone(), runtime, name)), |cx, (app, runtime, temp)| {
             let folder = tempfile::Builder::new().prefix("t").rand_bytes(3).tempdir().unwrap();
@@ -355,7 +356,7 @@ mod tests {
         })
         .cover("beside the settings", 10.)
         .cover("elsewhere", 10.)
-        .cover("not text", 20.)
+        .cover("not text", if cfg!(target_os = "macos") { 0. } else { 20. })
         .check();
     }
 

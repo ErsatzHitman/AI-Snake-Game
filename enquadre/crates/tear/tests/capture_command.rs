@@ -209,12 +209,15 @@ mod shell {
     }
 
     /// What starts a shell of its own or reads its words as code, and what may come after.
-    const STARTS: [(&str, &str); 24] = [
+    const STARTS: &[(&str, &str)] = &[
         ("sh -c", ""), ("bash -c", " name {file}"), ("bash -o pipefail -c", ""), ("sh -cx", ""), ("bash -c -e", ""), ("bash -c --", ""),
         ("env -i bash --norc -c", ""), ("true;sh -c", ""), ("true&&bash -ec", ";true {file}"), ("(sh -c", ")"), ("{ bash -c", "; }"),
         ("true|sh -c", "|cat"), ("\"/bin/sh\" '-c'", ""), ("$SHELL -c", ""), ("exec sh -c", " 2>&1"), ("sh 2>/dev/null -c", ""),
         ("eval", ""), ("x=1 eval", ""), ("LC_ALL=C _x2=1 eval", ""), ("if true; then eval", "; fi"), ("eval : a\\;", ""), ("trap", " EXIT"),
-        ("true {file}; trap --", " 0"), ("flock /dev/null -c", ""),
+        ("true {file}; trap --", " 0"),
+        // macOS has no such program.
+        #[cfg(target_os = "linux")]
+        ("flock /dev/null -c", ""),
     ];
 
     /// Code for another shell in any quoting, in one piece or several, gets the path.

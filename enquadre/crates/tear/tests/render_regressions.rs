@@ -622,3 +622,16 @@ fn a_small_bitmap_with_a_wrong_place_opens() {
         }
     }
 }
+
+/// The rounded corners of a thick arrow's head were cut off, in the original too.
+#[test]
+fn a_thick_arrow_has_its_whole_head() {
+    for size in [6., 12., 24., 40.] {
+        let arrow = Shape { size, ..plain(Kind::Arrow { a: pt(20., 150.), b: pt(380., 150.) }) };
+        let out = compose(&painted(400, 300, |_, _| [255; 4]), &job(400, 300, 0, false, vec![arrow]));
+        let first = (0..300).find(|&y| (0..400).any(|x| pixel(&out, x, y)[0] < 128)).unwrap();
+        // The corner is 2.4 widths from the middle, and the border a sixth of one around it.
+        let top = 150. - size * (2.4 + 1. / 6.);
+        assert!((first as f32 - top).abs() <= 1., "{size}: {first} for {top}");
+    }
+}

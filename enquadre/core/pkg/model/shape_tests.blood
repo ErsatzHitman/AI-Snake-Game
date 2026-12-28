@@ -235,8 +235,14 @@ test "steps grow with the stroke" {
 }
 
 test "arrow bounds reach past the head" {
-    let arrow = shape(.Arrow { a: pt(0.0, 0.0), b: pt(10.0, 0.0) }, 10.0)
-    assert arrow.bounds(half_em) == Rect { x: -24.0, y: -24.0, w: 58.0, h: 48.0 }
+    let arrow = shape(.Arrow { a: pt(0.0, 0.0), b: pt(10.0, 0.0) }, 1.0)
+    assert arrow.bounds(half_em) == Rect { x: -6.5, y: -6.5, w: 23.0, h: 13.0 }
+    // The corners of the longest head, and the round border it is drawn with.
+    let long = shape(.Arrow { a: pt(0.0, 0.0), b: pt(300.0, 0.0) }, 12.0).bounds(half_em)
+    let edge = arrow_head_edge(12.0, 1.0)
+    for corner in arrow_head_corners(pt(0.0, 0.0), pt(300.0, 0.0), 12.0, 1.0).corners {
+        assert long.contains(corner, -edge)
+    }
 }
 
 test "just-drawn shapes under two pixels are dropped" {

@@ -141,7 +141,8 @@ pub fn Shape.bounds(s: Shape, measure: (str, f32) -> Size) -> Rect {
         }
         .Arrow { a, b } => {
             let (_, head) = arrow_head(s.size, 1.0)
-            Rect.spanning(a, b).grow(head)
+            // The head has a border of its own.
+            Rect.spanning(a, b).grow(head + arrow_head_edge(s.size, 1.0))
         }
         .Text { at, text, background } => {
             let font = s.font_size()

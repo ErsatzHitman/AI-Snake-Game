@@ -645,9 +645,10 @@ mod tests {
     #[cfg(unix)]
     #[tear_pbt::test]
     fn a_dead_editor_gives_the_capture_back() {
-        // A pipe takes up to 64 KiB that nobody will read. Images are larger than that and what is read.
-        let area = |n: usize| Rect::new(0, 0, 100 + n as i32, 800);
-        let image = |n: usize| Image { width: 100 + n as u32, height: 800, pixels: vec![n as u8; (100 + n) * 800 * 4] };
+        // A pipe takes up to 64 KiB that nobody will read, and `head` up to as much more than it was told.
+        // Images are larger than all that.
+        let area = |n: usize| Rect::new(0, 0, 200 + n as i32, 800);
+        let image = |n: usize| Image { width: 200 + n as u32, height: 800, pixels: vec![n as u8; (200 + n) * 800 * 4] };
         let reads = gens::constant_from(["all", "all", "0", "1", "70000", "200000"]);
         property(gens::tuple((reads, gens::vec(gens::usize_range(0..=3), 0..=4), gens::usize_range(0..=3), bool::arbitrary())), |cx, (reads, prepared, last, waits)| {
             let folder = tempfile::tempdir().unwrap();

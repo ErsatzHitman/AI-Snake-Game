@@ -530,13 +530,14 @@ mod tests {
     /// characters that stood in for odd bytes was damaged.
     #[test]
     fn a_folder_that_is_not_text_is_none() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        fs::write(file.path(), b"folder /tmp/caf\xe9\n").unwrap();
-        let load = || config::parse(&read(file.path()).unwrap()).unwrap();
+        // Windows replaces no file that is open.
+        let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        fs::write(&file, b"folder /tmp/caf\xe9\n").unwrap();
+        let load = || config::parse(&read(&file).unwrap()).unwrap();
         assert_eq!(load().folder, None);
-        write(file.path(), |text| config::merge(text, |settings| settings.after = Some("\u{e000}".into())).unwrap()).unwrap();
+        write(&file, |text| config::merge(text, |settings| settings.after = Some("\u{e000}".into())).unwrap()).unwrap();
         assert_eq!((load().folder, load().after), (None, Some("\u{e000}".into())));
-        assert!(fs::read(file.path()).unwrap().starts_with(b"folder /tmp/caf\xe9\n") || fs::read(file.path()).unwrap().ends_with(b"\nfolder /tmp/caf\xe9\n"));
+        assert!(fs::read(&file).unwrap().starts_with(b"folder /tmp/caf\xe9\n") || fs::read(&file).unwrap().ends_with(b"\nfolder /tmp/caf\xe9\n"));
     }
 
     /// The folder is where the variables say, whatever bytes they hold.

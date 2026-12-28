@@ -497,7 +497,17 @@ enum Forge {
     Cut(usize),
 }
 
-/// The core accepts exactly the signatures that minisign itself accepts.
+/// The identity, the point of order 2, those of order 4, and one that is no canonical number: the first
+/// byte, those between, and the last.
+const SMALL: [(u8, u8, u8); 5] = [(1, 0, 0), (0xec, 0xff, 0x7f), (0, 0, 0), (0, 0, 0x80), (0xee, 0xff, 0x7f)];
+
+fn small(low: u8, middle: u8, high: u8) -> [u8; 32] {
+    let mut point = [middle; 32];
+    (point[0], point[31]) = (low, high);
+    point
+}
+
+/// The core accepts the signatures that minisign itself accepts.
 #[tear_pbt::test]
 fn signatures_pass_as_minisign_says() {
     let forge = gens::one_of(vec![
@@ -526,10 +536,8 @@ fn signatures_pass_as_minisign_says() {
                 }
                 Forge::Order(what) => add_order(&mut parts[what][POINTS[what] + 32..]),
                 Forge::Small(what, n, has_no_scalar) => {
-                    // The identity, the point of order 2, those of order 4, and one that is no canonical number.
-                    let point = |low: u8, middle: u8, high: u8| -> Vec<u8> { std::iter::once(low).chain([middle; 30]).chain([high]).collect() };
-                    let point = [point(1, 0, 0), point(0xec, 0xff, 0x7f), point(0, 0, 0), point(0, 0, 0x80), point(0xee, 0xff, 0x7f)][n].clone();
-                    parts[what][POINTS[what]..][..32].copy_from_slice(&point);
+                    let (low, middle, high) = SMALL[n];
+                    parts[what][POINTS[what]..][..32].copy_from_slice(&small(low, middle, high));
                     if what > 0 && has_no_scalar {
                         parts[what][POINTS[what] + 32..].fill(0);
                     }
@@ -546,11 +554,13 @@ fn signatures_pass_as_minisign_says() {
         let mut lines = vec![lines[0].to_owned(), base64(&parts[1]), lines[2].to_owned(), base64(&parts[2]), "more".into()];
         lines.truncate(kept);
         let signature = lines.join(end);
+        // Minisign takes the points of small order as a key, which no secret key has.
+        let is_real = !SMALL.iter().any(|&(low, middle, high)| parts[0].get(10..42) == Some(&small(low, middle, high)));
         // Minisign reads a key of any algorithm, and then checks with its own, and it takes spaces after a
-        // line. The core refuses both.
+        // line. The core refuses all of these.
         let is_known = parts[0].starts_with(b"Ed") || parts[0].starts_with(b"ED");
         let is_exact = !signature.lines().take(4).any(|line| line.ends_with([' ', '\r']));
-        let says = is_known && is_exact && minisign::PublicKey::from_base64(&key).is_ok_and(|key| {
+        let says = is_real && is_known && is_exact && minisign::PublicKey::from_base64(&key).is_ok_and(|key| {
             minisign::SignatureBox::from_string(&signature)
                 .is_ok_and(|signature| minisign::verify(&key, &signature, std::io::Cursor::new(&sums), true, false, false).is_ok())
         });

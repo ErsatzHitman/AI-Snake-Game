@@ -137,7 +137,8 @@ mod tests {
         assert_eq!(keys(Key::Command('!'), shift, Some('1'), "Digit1").unwrap(), "ctrl+shift+Digit1");
         assert_eq!(keys(Key::Command('&'), ctrl, Some('&'), "Digit1").unwrap(), "ctrl+Digit1");
         assert_eq!(keys(Key::Function(9), none, None, "F9").unwrap(), "F9");
-        assert_eq!(keys(Key::PrintScreen, none, None, "PrintScreen").unwrap(), "PrintScreen");
+        // Macs have no such key.
+        assert_eq!(keys(Key::PrintScreen, none, None, "PrintScreen").is_ok(), Platform::HOST != Platform::Macos);
         let alt = rune::Mods { alt: true, ..none };
         assert_eq!(keys(Key::Text("ß".into()), alt, Some('s'), "KeyS").unwrap(), "alt+KeyS");
         assert_eq!(keys(Key::Text("a".into()), none, Some('a'), "KeyA").unwrap_err(), "Add a modifier key: that key is needed for typing.");

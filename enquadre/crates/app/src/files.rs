@@ -333,7 +333,9 @@ mod tests {
     #[cfg(unix)]
     fn odd_name() -> Gen<std::ffi::OsString> {
         let odd = [&b"a"[..], b"a", b" ", b"'", b"\"", b"$HOME", b"`id`", b"$(id)", b"\\", b"\n", b"\r", b";", b"&", b"|", b"*", b"{file}", b"%", b"-", b"#", b"~", b"!", "é漢👩‍👩‍👧e\u{301}".as_bytes(), NOT_TEXT];
-        gens::vec(gens::constant_from(odd), 1..=6).map(|bits| std::os::unix::ffi::OsStringExt::from_vec(bits.concat()))
+        let plain = gens::vec(gens::constant_from([&b"a"[..], b" ", "é漢".as_bytes(), b"-", b".x"]), 1..=3);
+        let names = gens::frequency([(1, plain), (3, gens::vec(gens::constant_from(odd), 1..=6))]);
+        names.map(|bits| std::os::unix::ffi::OsStringExt::from_vec([&b"n"[..], &bits.concat()].concat()))
     }
 
     /// macOS has no names that aren't text.
@@ -371,7 +373,7 @@ mod tests {
         })
         .cover("odd", 20.)
         .cover("not text", if cfg!(target_os = "macos") { 0. } else { 3. })
-        .cover("plain", 0.5)
+        .cover("plain", 5.)
         .runs(100)
         .check();
     }
