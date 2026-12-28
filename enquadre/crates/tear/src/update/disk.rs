@@ -170,7 +170,6 @@ fn name(action: &Action) -> &'static str {
         Action::CopyMode { .. } => "mode",
         Action::Rename { .. } => "rename",
         Action::SwapFolders { .. } => "swap",
-        Action::Copy { .. } => "copy",
         Action::Remove { .. } => "remove",
         Action::Finish { .. } => "finish",
         Action::Fail { .. } => "fail",
@@ -459,11 +458,6 @@ impl Machine {
                 self.put_tree(b, first);
                 Reply::Done
             }
-            Action::Copy { from, to } => {
-                let Some(text) = self.files.get(from).cloned() else { return failed() };
-                self.put(to, if halfway { "new lic" } else { &text });
-                if halfway { failed() } else { Reply::Done }
-            }
             Action::Remove { path } => {
                 if self.in_use.contains(path) || self.mounted.as_ref().is_some_and(|mount| mount.starts_with(path.as_str())) {
                     self.is_cleanup_broken = true;
@@ -724,6 +718,17 @@ impl Machine {
     /// Files and folders that only the update could have made.
     pub fn leftovers(&self) -> Vec<&String> {
         self.files.keys().chain(&self.folders).filter(|path| path.contains(".enquadre-update-") || path.contains(r"updates\setup-")).collect()
+    }
+
+    /// Whether the license is a whole one, wherever there was one.
+    pub fn has_whole_license(&self) -> bool {
+        let folder = self.site.exe.rsplit_once(['/', '\\']).unwrap().0;
+        ["LICENSE", "LICENSE.txt"].into_iter().all(|name| {
+            let is_ours = |path: &&String| path.strip_prefix(folder).is_some_and(|rest| rest.get(1..) == Some(name));
+            let text = |files: &BTreeMap<String, String>| files.keys().find(is_ours).map(|path| files[path].clone());
+            let now = text(&self.files);
+            now == text(&self.before) || now.is_some_and(|text| text == "new license")
+        })
     }
 
     /// The first difference among files that no update may touch.

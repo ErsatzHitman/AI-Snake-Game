@@ -241,10 +241,20 @@ pub fn play(wav: &[u8]) -> Result<Option<Duration>> {
 
 /// This program, to start it again.
 pub fn executable() -> io::Result<PathBuf> {
-    let path = std::env::current_exe()?;
-    // What Linux says once a package manager has put a new version there.
-    let replaced = path.to_str().and_then(|path| path.strip_suffix(" (deleted)")).map(PathBuf::from).filter(|path| path.exists());
-    Ok(replaced.unwrap_or(path))
+    std::env::current_exe().map(place)
+}
+
+/// Where a program is that the system says runs from `path`.
+fn place(path: PathBuf) -> PathBuf {
+    // What Linux adds once a package manager has put a new version there, or removed this one.
+    #[cfg(target_os = "linux")]
+    if !path.exists() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        if let Some(plain) = path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+            return std::ffi::OsString::from_vec(plain.to_vec()).into();
+        }
+    }
+    path
 }
 
 /// Waits up to 15 seconds for a process to end, so an updated copy can take its place.
@@ -310,5 +320,37 @@ mod tests {
         copy(&Clip::Image(shot.image.clone())).unwrap();
         assert_eq!(paste_image().unwrap(), Some(shot.image.clone()));
         println!("text: {:?}", recognize(&shot.image));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod place_tests {
+    use super::*;
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    use tear_pbt::prelude::*;
+
+    /// A program is where it was started, also after its file was replaced or removed, whatever it is called.
+    #[tear_pbt::test]
+    fn a_program_knows_its_place() {
+        let name = gens::vec(gens::constant_from([&b"a"[..], b" (deleted)", b" ", b"\xff", "é".as_bytes()]), 1..=3).map(|bits| OsString::from_vec(bits.concat()));
+        property(gens::tuple((name, gens::constant_from(["there", "replaced", "removed"]))), |cx, (name, now)| {
+            cx.collect(now);
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join(&name);
+            if now != "removed" {
+                std::fs::write(&path, "").unwrap();
+            }
+            let mut told = path.clone().into_os_string();
+            if now != "there" {
+                told.push(" (deleted)");
+            }
+            prop_assert_eq!(place(told.into()), path);
+        })
+        .check();
+    }
+
+    #[test]
+    fn a_removed_program_is_not_called_deleted() {
+        assert_eq!(place("/no/such/Enquadre (deleted)".into()), Path::new("/no/such/Enquadre"));
     }
 }

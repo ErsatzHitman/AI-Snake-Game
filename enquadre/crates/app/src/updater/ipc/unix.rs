@@ -286,4 +286,49 @@ mod tests {
         .runs(60)
         .check();
     }
+
+    /// Settings looks for a tray by trying its lock. That must not keep a tray from starting, and a tray
+    /// that runs keeps a second one from it.
+    #[tear_pbt::test]
+    fn looking_for_a_tray_keeps_none_from_starting() {
+        use crate::tray::single_instance;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        property(gens::vec(gens::u64_range(0..=300), 1..=2), |_cx, pauses| {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("deep/tray.lock");
+            let is_over = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for pause in &pauses {
+                    scope.spawn(|| {
+                        while !is_over.load(Ordering::Relaxed) {
+                            is_held(&path);
+                            std::thread::sleep(Duration::from_micros(*pause));
+                        }
+                    });
+                }
+                let trays: Vec<_> = (0..200).map(|_| single_instance(&path, false).inspect(|lock| lock.unlock().unwrap())).collect();
+                is_over.store(true, Ordering::Relaxed);
+                assert_eq!(trays.iter().filter(|tray| tray.is_none()).count(), 0, "trays that did not start");
+            });
+            let first = single_instance(&path, false).unwrap();
+            prop_assert!(is_held(&path) && single_instance(&path, false).is_none());
+            first.unlock().unwrap();
+        })
+        .runs(20)
+        .check();
+    }
+
+    #[test]
+    fn a_look_at_the_lock_does_not_stop_a_tray() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("tray.lock");
+        let look = File::create(&path).unwrap();
+        look.lock_shared().unwrap();
+        let end = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(look);
+        });
+        assert!(crate::tray::single_instance(&path, false).is_some());
+        end.join().unwrap();
+    }
 }

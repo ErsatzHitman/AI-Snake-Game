@@ -94,13 +94,64 @@ test "a backslash hides a quote between $' and '" {
     assert after_name(r"echo \$'a\' {file}") == r#"echo \$'a\' "${enquadre_file}""#
 }
 
+/// The line without its first part, for a name that needs no quotes inside others.
+priv fn after_plain(command: str) -> str {
+    let set = "export enquadre_file='/a'; "
+    let line = shell_line(.Linux, command, "/a").line
+    if line.starts_with(set) { line[set.len()..].clone() } else { line }
+}
+
 test "a shell the command starts gets the path as the outer one does" {
-    assert after_name("sh -c 'cat {file} \"{file}\"'") == r#"sh -c 'cat "${enquadre_file}" "${enquadre_file}"'"#
-    assert after_name(r#"/bin/bash -l -c "cat {file} \"{file}\" $HOME" {file}"#) == r#"/bin/bash -l -c "cat \"\${enquadre_file}\" \"\${enquadre_file}\" $HOME" "${enquadre_file}""#
-    assert after_name(r#"eval "echo \$x {file}""#) == r#"eval "echo \$x \"\${enquadre_file}\"""#
-    // Not code: `wc` is no shell.
-    assert after_name("wc -c '{file}'") == r#"wc -c ''"${enquadre_file}"''"#
-    assert after_name("sh -c 'cat {file}") == r#"sh -c 'cat '"${enquadre_file}"'"#
+    assert after_plain("sh -c 'cat {file}'") == r#"sh -c 'enquadre_file='\''/a'\''; cat "${enquadre_file}"'"#
+    assert after_plain(r#"/bin/bash -l -c "cat '{file}' $HOME" {file}"#) == r#"/bin/bash -l -c "enquadre_file='/a'; cat ''\"\${enquadre_file}\"'' $HOME" "${enquadre_file}""#
+    assert after_plain(r#"eval "echo \$x {file}""#) == r#"eval 'echo $x "${enquadre_file}"'"#
+    // Not code: `wc` is no shell, and `echo` runs nothing.
+    assert after_plain("wc -c '{file}'") == r#"wc -c ''"${enquadre_file}"''"#
+    assert after_plain("echo sh -c {file}") == "echo sh -c '/a'"
+    assert after_plain("sh -c 'cat {file}") == r#"sh -c 'cat "${enquadre_file}""#
+}
+
+test "a shell is found with its options and signs around it" {
+    for start in ["bash -o pipefail -c ", "sh -cx ", "bash -c -e -- ", "true;sh -c ", "(sh -c ", "\"$$SHELL\" -c ", "sh 2>/dev/null -c ", "flock /x -c "] {
+        let line = after_plain("${start}{file}")
+        assert line.starts_with(start)
+        assert line[start.len()..] == r#"'enquadre_file='\''/a'\''; "${enquadre_file}"'"#
+    }
+    for start in ["sh -c x ", "sh x -c ", "bash --rcfile -c ", "sh "] { assert after_plain("${start}{file}") == "${start}'/a'" }
+}
+
+test "an empty variable leaves the next word in its place" {
+    let code = r#"'enquadre_file='\''/a'\''; "${enquadre_file}"'"#
+    for start in ["sh -c $$x ", "sh $$x -c ", "sh $$x-c ", "$${SHELL:-sh} -c ", "sh -c $$(true) ", "sh -c `true` "] {
+        let line = after_plain("${start}{file}")
+        assert line.starts_with(start)
+        assert line[start.len()..] == code
+    }
+    assert after_plain("$$x eval {file}") == r#"$x eval '"${enquadre_file}"'"#
+    assert after_plain(r#"sh -c "$x" {file}"#) == r#"sh -c "$x" "${enquadre_file}""#
+    assert after_plain("sh $$script {file}") == r#"sh $script "${enquadre_file}""#
+}
+
+test "what a shell reads twice is written for both times" {
+    assert after_plain("eval cp {file} x >{file}") == r#"eval 'cp "${enquadre_file}" x' >"${enquadre_file}""#
+    assert after_plain("trap -- 'rm {file}' EXIT {file}") == r#"trap -- 'rm "${enquadre_file}"' EXIT "${enquadre_file}""#
+    // In several pieces, and with a substitution of the outer shell.
+    assert after_plain(r#"eval 'a "'{file}'" '$(b {file})"#) == r#"eval "a \"\${enquadre_file}\" $(b "${enquadre_file}")""#
+    assert after_plain(r"eval $'a\t{file}'") == "eval 'a\t\"$${enquadre_file}\"'"
+    // Backticks take a layer of backslashes away.
+    assert after_plain(r#"echo `eval 'a "{file}"' "b'c"`"#) == r#"echo `eval 'a "${enquadre_file}" b'\\''c'`"#
+}
+
+test "bash reads the word after >& twice" {
+    assert after_plain("x >& {file}.log 1>&{file} 2>&{file}") == r#"x >"${enquadre_file}".log 2>&1 1>"${enquadre_file}" 2>&1 2>&"${enquadre_file}""#
+}
+
+test "many shells in shells end" {
+    // Each took time that grew with the square of its length.
+    for piece in ["https:// \"", "eval sh -c '", "$$(x y\n", "$$x ", "-{file} "] { assert after_plain("${piece.repeat(20_000)}{file}").len() > 0 }
+    assert after_plain("eval $$x{file}").len() > 0
+    assert after_plain("${"eval ".repeat(20_000)}{file}").len() > 0
+    assert after_plain("${"$$(".repeat(20_000)}{file}").len() > 0
 }
 
 test "a link is read however the JSON writes it" {

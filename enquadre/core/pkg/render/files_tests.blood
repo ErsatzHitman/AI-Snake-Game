@@ -125,6 +125,33 @@ test "a large picture's PNG keeps every pixel" {
     }
 }
 
+test "a large picture's WebP keeps every pixel" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..40 {
+        let (w, h) = (rng.below(80).to_u32() + 1, rng.below(60).to_u32() + 1)
+        let sources = [picture(w, h), solid(w, h)]
+        for source in mut sources {
+            // A few colors give runs, many give long codes.
+            let every = 1u64 << rng.below(8).to_u32()
+            for i in 0..source.pixels.len() { if rng.below(every) == 0 { source.pixels[i] = (rng.next() & rng.next() & 255).to_u8() } }
+            let out = decode(large_webp(w, h, source.pixels))?
+            assert (out.w, out.h) == (w, h) && out.pixels == source.pixels
+        }
+    }
+}
+
+test "codes are never longer than 15 bits" {
+    // Fibonacci's numbers give the deepest tree.
+    let counts: Vec<u32> = [1, 1]
+    while counts.len() < 40 { counts.push(counts[counts.len() - 1] + counts[counts.len() - 2]) }
+    let total: u32 = 0
+    for n in code_lengths(counts) {
+        assert n > 0 && n <= 15
+        total += 1u32 << (15 - n)
+    }
+    assert total == 1 << 15
+}
+
 test "a large picture's JPEG is the same in strips" {
     // Two strips of 56 rows and one of 5.
     let source = image.Image { w: 65535, h: 117, pixels: [] }
@@ -133,4 +160,14 @@ test "a large picture's JPEG is the same in strips" {
     }
     assert decode(large_jpeg(source, 80)?)?.pixels == decode(image.jpeg_encode(source, 80)?)?.pixels
     assert (try large_jpeg(image.Image { w: 1, h: 65536, pixels: [] }, 80)) is .Err(_)
+}
+
+test "a mended JPEG looks the same" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..10 {
+        let source = picture(rng.below(60).to_u32() + 1, rng.below(60).to_u32() + 1)
+        let file = encode(source, .Jpeg, rng.below(100).to_u32() + 1)?
+        let .Some(mended) = mended_jpeg(file) else { fail image.Error.Malformed }
+        assert opened(mended)?.pixels == opened(file)?.pixels
+    }
 }

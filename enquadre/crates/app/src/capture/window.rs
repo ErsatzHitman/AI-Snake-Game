@@ -223,7 +223,11 @@ fn event(overlay: &mut Overlay, event: &WindowEvent, tx: &mut Tx) -> bool {
             overlay.cursor = None;
             return true;
         }
-        WindowEvent::Key(key) if key.pressed => press(key).and_then(|press| screen.key(&press)),
+        // A key that is held goes on moving things and does nothing else again. The keys that opened the
+        // screen may still be down.
+        WindowEvent::Key(key) if key.pressed => press(key)
+            .filter(|press| !key.repeat || matches!(&*press.key, "Left" | "Right" | "Up" | "Down" | "Tab") || press.key == "Space" && screen.is_held)
+            .and_then(|press| screen.key(&press)),
         WindowEvent::Key(key) => {
             if base(key) == Some("Space") {
                 screen.space_up();
@@ -362,6 +366,76 @@ mod tests {
         .cover("by place", 10.)
         .example(((Code::KeyC, "C"), "\u{441}", true))
         .check();
+    }
+
+    /// A press of a key, `repeat` while it stays down.
+    fn typed(name: &str, repeat: bool, mods: Mods) -> WindowEvent {
+        let key = if name.len() > 1 { LogicalKey::Named(name.into()) } else { LogicalKey::Character(name.into()) };
+        let physical = PhysicalKey::Code(rune::PhysicalKeyCode::F1);
+        WindowEvent::Key(RawKeyEvent::from_parts(physical, key.clone(), Some(key), rune::KeyLocation::Standard, true, repeat, None, mods, Mods::NONE))
+    }
+
+    /// Found by the property below: Ctrl+Shift+R, still down when the screen opened, chose the last region,
+    /// and Enter would have copied it.
+    #[test]
+    fn the_keys_that_opened_the_screen_do_nothing_there() {
+        let _alone = super::super::screen::tests::alone();
+        let (shared, mut window) = open((600., 300.));
+        send(&mut window, moved(100., 80.));
+        for name in ["r", "w", "c", "Enter", "Escape"] {
+            send(&mut window, typed(name, true, Mods::NONE));
+            let state = shared.borrow().screen.state();
+            assert!(!state.selected && state.toggles.snap && shared.borrow().ending.is_none(), "{name}");
+        }
+        send(&mut window, typed("r", false, Mods::NONE));
+        assert!(shared.borrow().screen.state().selected);
+        crate::output::wait();
+    }
+
+    /// A key that is held, perhaps since before the screen opened, only goes on moving the selection or the
+    /// focus: it flips no switch again and ends nothing.
+    #[tear_pbt::test]
+    fn a_held_key_only_moves() {
+        let _alone = super::super::screen::tests::alone();
+        use tear_pbt::prelude::*;
+        let names = gens::constant_from(["w", "m", "g", "r", "c", "s", "Enter", "Escape", "Space", "Tab", "ArrowLeft", "ArrowDown"]);
+        let presses = gens::vec(gens::tuple((names, gens::usize_range(0..=3), gens::bool())), 1..=6);
+        property(gens::tuple((presses, gens::bool())), |cx, (presses, selects)| {
+            let (all, mut one) = open((600., 300.));
+            let (once, mut other) = open((600., 300.));
+            for window in [&mut one, &mut other] {
+                send(window, moved(100., 80.));
+                if selects {
+                    send(window, button(PointerButton::Primary, true));
+                    send(window, moved(300., 200.));
+                    send(window, button(PointerButton::Primary, false));
+                }
+            }
+            for (name, repeats, ctrl) in presses {
+                let mods = Mods { ctrl, ..Mods::NONE };
+                let moves = name == "Tab" || name.starts_with("Arrow");
+                // The key that started the capture may still be down.
+                let was_down = repeats == 3;
+                for n in 0..=repeats {
+                    let is_repeat = n > 0 || was_down;
+                    send(&mut one, typed(name, is_repeat, mods));
+                    if moves || !is_repeat {
+                        send(&mut other, typed(name, false, mods));
+                    }
+                }
+                cx.collect(if moves { "moves" } else if repeats > 0 { "held" } else { "pressed" });
+                prop_assert_eq!(&all.borrow().ending, &once.borrow().ending, "{name}");
+                if all.borrow().ending.is_some() {
+                    return;
+                }
+                prop_assert_eq!(all.borrow().screen.state(), once.borrow().screen.state(), "{name}");
+            }
+        })
+        .cover("held", 10.)
+        .cover("moves", 5.)
+        .runs(30)
+        .check();
+        crate::output::wait();
     }
 
     #[test]

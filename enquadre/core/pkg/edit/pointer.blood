@@ -71,11 +71,11 @@ priv fn rect_view(s: Session, r: model.Rect) -> model.Rect {
 }
 
 /// The center of the part of the image the stage shows, in oriented space: where a pasted picture
-/// goes, so it lands in view even when zoomed in.
+/// goes, so it lands in view even when zoomed in. With none of it in view, the nearest edge.
 pub fn Session.visible_center(s: Session) -> model.Pt {
     let rect = s.placement().rect
-    let left = rect.x.max(0.0)
-    let top = rect.y.max(HEADER)
+    let left = rect.x.max(0.0).min(rect.right())
+    let top = rect.y.max(HEADER).min(rect.bottom())
     let right = rect.right().min(s.viewport.w)
     let bottom = rect.bottom().min(s.viewport.h)
     s.to_work(model.pt(left + (right - left).max(0.0) / 2.0, top + (bottom - top).max(0.0) / 2.0))
@@ -190,7 +190,6 @@ pub fn Session.cursor(s: Session) -> Cursor {
 }
 
 priv fn press(mut s: Session, at: model.Pt, clicks: u32) {
-    input(mut s)
     s.pressed = at
     focus_editor(mut s)
     s.format_menu = false
@@ -308,7 +307,6 @@ priv fn next_step(d: model.Document) -> u32 {
 }
 
 priv fn drag_to(mut s: Session, at: model.Pt, shift: bool) {
-    input(mut s)
     // A click that holds still moves nothing, so it isn't an edit.
     if at == s.pressed && !s.editor.live && s.drag.adjusts() { return }
     let p = s.to_work(at)

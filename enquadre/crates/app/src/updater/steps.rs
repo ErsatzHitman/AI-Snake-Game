@@ -100,7 +100,6 @@ fn perform(action: &Action) -> Reply {
         Action::CopyMode { from, to } => answer(copy_mode(Path::new(from), Path::new(to))),
         Action::Rename { from, to } => answer(fs::rename(from, to)),
         Action::SwapFolders { a, b } => answer(swap(a, b)),
-        Action::Copy { from, to } => answer(fs::copy(from, to).map(drop)),
         Action::Remove { path } => answer(remove(Path::new(path))),
         Action::Lock | Action::Download { .. } | Action::Finish { .. } | Action::Fail { .. } => Reply::Failed { error: "not a step".into() },
     }
@@ -439,7 +438,7 @@ mod tests {
     #[tear_pbt::test]
     fn a_step_says_what_became_of_it() {
         let name = || gens::constant_from(["a", "b", "c", "a/x", "b/y", "a/x/z", "", ".", "nul\0", "é漢👩‍👩‍👧", "line\nbreak", "LONG"]);
-        property(gens::vec(gens::tuple((gens::u8_range(0..=8), name(), name())), 1..=15), |cx, steps| {
+        property(gens::vec(gens::tuple((gens::u8_range(0..=7), name(), name())), 1..=15), |cx, steps| {
             let folder = tempfile::tempdir().unwrap();
             let path = |name: &str| format!("{}/w/{}", folder.path().display(), name.replace("LONG", &"x".repeat(300)));
             fs::create_dir(folder.path().join("w")).unwrap();
@@ -455,7 +454,6 @@ mod tests {
                     4 => Action::Inspect { path: from_path, follow: true },
                     5 => Action::CopyMode { from: from_path, to: to_path },
                     6 => Action::Rename { from: from_path, to: to_path },
-                    7 => Action::Copy { from: from_path, to: to_path },
                     _ => Action::Remove { path: from_path },
                 };
                 let reply = perform(&action);
@@ -466,7 +464,6 @@ mod tests {
                     (Action::MakeTempFile { .. } | Action::MakeTempDir { .. }, Reply::Path { path }) => prop_assert!(Path::new(path).exists()),
                     (Action::Inspect { .. }, Reply::Found { kind, .. }) => prop_assert_eq!(*kind != FileKind::Missing, was_there),
                     (Action::Rename { .. }, Reply::Done) => prop_assert!(was_there && is_there(to) && (path(from) == path(to) || !is_there(from) || Path::new(&path(from)).is_dir())),
-                    (Action::Copy { from, to }, Reply::Done) => prop_assert_eq!(fs::read(from).unwrap(), fs::read(to).unwrap()),
                     (Action::Remove { path }, Reply::Done) => prop_assert!(!Path::new(path).exists()),
                     (Action::CopyMode { .. }, Reply::Done) => {}
                     odd => panic!("{odd:?}"),

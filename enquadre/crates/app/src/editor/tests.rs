@@ -1,10 +1,11 @@
 //! The window without a screen: real events in, the elements and the core's view out.
 
 use super::*;
-use crate::files;
+use crate::{assets, files};
 use enquadre_core::edit::{Cursor as Pointer, DiscardChoice, Tool, TrayItem};
 use rune::{Env, Ime, Key, KeyEvent, Mods, Runtime, WheelEvent, tooling::HeadlessStepperConfig};
 use std::time::Duration;
+use tear_pbt::prelude::*;
 
 const SIZE: (f32, f32) = (1280., 800.);
 
@@ -271,6 +272,149 @@ fn every_icon_of_the_catalog_is_here() {
     for name in names.chain(catalog.redact_styles.iter().map(|style| &style.icon)) {
         assert_eq!(chrome::icon(name).name, name.strip_suffix(".svg").unwrap());
     }
+}
+
+/// Something done in the window, at places in percent of the stage.
+#[derive(Clone, Debug)]
+enum Do {
+    Click(&'static str),
+    Drag((i32, i32), (i32, i32)),
+    /// A drag that Escape ends.
+    Drop((i32, i32), (i32, i32)),
+    /// Along the slider of that number.
+    Slide(usize, i32, bool),
+    Type(&'static str),
+    Chord(char),
+    Press(&'static str),
+    Wheel(i32, bool),
+    /// Lets the painter finish.
+    Settle,
+}
+
+fn anything() -> Gen<Do> {
+    let spot = || gens::tuple((gens::i32_range(0..=100), gens::i32_range(0..=100)));
+    let tool = gens::constant_from([
+        "tool-Select", "tool-Crop", "tool-Frame", "tool-Arrow", "tool-Shapes", "tool-Pen", "tool-Highlight", "tool-Text", "tool-Redact",
+        "tool-Spotlight", "tool-Step", "tool-ColorPicker",
+    ]);
+    let control = gens::constant_from([
+        "undo", "undo", "redo", "rotate", "flip", "reset", "custom", "fit", "actual", "zoom-in", "zoom-out", "keys", "format",
+        "format-Jpeg", "ink", "fill", "outside", "forward", "backward", "duplicate", "delete", "aspect-1", "aspect-2", "crop-done",
+        "frame-on", "shadow", "clear", "color-ffffff", "solid", "gradient", "stop-0", "stop-1", "turn", "picker-hex", "picker-sample",
+        "shape-Circle", "shape-Line", "style-Blur", "style-Pixelate", "style-Solid", "hue", "shade",
+    ]);
+    gens::frequency([
+        (4, tool.map(Do::Click)),
+        (6, control.map(Do::Click)),
+        (6, gens::tuple((spot(), spot())).map(|(from, to)| Do::Drag(from, to))),
+        (1, gens::tuple((spot(), spot())).map(|(from, to)| Do::Drop(from, to))),
+        (4, gens::tuple((gens::usize_range(0..=3), gens::i32_range(-20..=120), gens::bool())).map(|(which, to, escape)| Do::Slide(which, to, escape))),
+        (1, gens::constant_from(["a", "Look 漢字", "12fe", "[", "x"]).map(Do::Type)),
+        (2, gens::constant_from(['z', 'z', 'y', 'd', 'a']).map(Do::Chord)),
+        (2, gens::constant_from(["escape", "enter", "delete", "left", "up"]).map(Do::Press)),
+        (1, gens::tuple((gens::constant_from([-60, 60]), gens::bool())).map(|(by, zoom)| Do::Wheel(by, zoom))),
+        (2, gens::constant(Do::Settle)),
+    ])
+}
+
+fn perform(rt: &mut Runtime<Ui>, step: &Do) {
+    let on = |(x, y): (i32, i32)| (300. + 6.8 * x as f32, 200. + 4.5 * y as f32);
+    match step {
+        Do::Click(name) if rt.find(name).is_some() => click(rt, name),
+        Do::Click(_) => {}
+        Do::Drag(from, to) => drag(rt, on(*from), on(*to)),
+        Do::Drop(from, to) => held(rt, on(*from), on(*to), true),
+        Do::Slide(which, to, escape) => {
+            let elements = rt.elements();
+            let slides = |key: &str| key.starts_with("slider-") || key == "hue" || key == "shade";
+            let sliders = elements.iter().filter(|element| element.key.as_deref().is_some_and(slides));
+            let places: Vec<[f32; 4]> = sliders.map(|slider| slider.rect).collect();
+            if places.is_empty() {
+                return;
+            }
+            let [x, y, w, h] = places[which % places.len()];
+            held(rt, (x + w / 2., y + h / 2.), (x + w * *to as f32 / 100., y + h / 2.), *escape);
+        }
+        Do::Type(text) => letters(rt, text),
+        Do::Chord(letter) => rt.key(key(Key::Command(*letter), ctrl())),
+        Do::Press(name) => {
+            let pressed = match *name {
+                "escape" => Key::Escape,
+                "enter" => Key::Enter,
+                "delete" => Key::Delete,
+                "left" => Key::Left,
+                _ => Key::Up,
+            };
+            rt.key(key(pressed, Mods::NONE));
+        }
+        Do::Wheel(by, zoom) => {
+            rt.pointer_move(640., 430.);
+            let mut event = WheelEvent::default();
+            (event.dy, event.x, event.y, event.mods) = (*by as f32, 640., 430., if *zoom { ctrl() } else { Mods::NONE });
+            rt.wheel_event(event);
+        }
+        Do::Settle => settle(rt),
+    }
+    rt.frame(0.02);
+}
+
+/// A drag that ends with the button or with Escape.
+fn held(rt: &mut Runtime<Ui>, from: (f32, f32), to: (f32, f32), escape: bool) {
+    if !escape {
+        return drag(rt, from, to);
+    }
+    rt.pointer_move(from.0, from.1);
+    rt.pointer_down(from.0, from.1);
+    rt.pointer_move(to.0, to.1);
+    rt.frame(0.02);
+    rt.key(key(Key::Escape, Mods::NONE));
+    rt.frame(0.02);
+    rt.pointer_up(to.0, to.1);
+}
+
+#[tear_pbt::test(runs = 12)]
+fn the_window_ends_up_showing_the_document() {
+    let mut pixels = Vec::new();
+    for i in 0..160u32 * 100 {
+        pixels.extend([(i % 160) as u8, (i / 160) as u8 * 2, (i % 7) as u8 * 30, 255]);
+    }
+    let image = Image { width: 160, height: 100, pixels };
+    let start = gens::constant_from([
+        vec![],
+        vec![Do::Click("tool-Pen"), Do::Drag((10, 10), (90, 60))],
+        vec![Do::Click("tool-Frame"), Do::Slide(0, 40, false)],
+        vec![Do::Click("tool-Frame"), Do::Click("custom"), Do::Slide(3, 60, false)],
+    ]);
+    property((start, gens::vec(anything(), 1..=10)), move |cx, (start, steps)| {
+        let copy = || Image { width: image.width, height: image.height, pixels: image.pixels.clone() };
+        let mut rt = open(copy()).headless_runtime(SIZE, Env::new(true, 1.));
+        rt.frame(0.);
+        rt.frame(0.02);
+        for step in start.iter().chain(&steps) {
+            perform(&mut rt, step);
+        }
+        settle(&mut rt);
+        let ui = &rt.state;
+        let scene = ui.scene();
+        cx.collect(if scene.source_only { "untouched" } else { "edited" });
+        if scene.document.frame.enabled {
+            cx.collect("framed");
+        }
+        prop_assert_eq!(ui.view.preview, enquadre_core::edit::PreviewMode::None);
+        prop_assert!(ui.content.is_none());
+        prop_assert_eq!(ui.stage(), (ui.view.image, true));
+        let mut renderer = assets::renderer().unwrap();
+        let whole = painter::compose(&mut renderer, &copy(), &scene.into(), &Default::default(), false).unwrap();
+        let shown = &ui.shown.picture.image;
+        prop_assert_eq!((shown.width, shown.height), (whole.width, whole.height));
+        prop_assert_eq!((ui.view.width, ui.view.height), (whole.width, whole.height));
+        prop_assert!(shown.pixels == whole.pixels, "the image on screen is an older one");
+    })
+    .cover("edited", 10.)
+    .cover("framed", 2.)
+    // A case draws the window and the image dozens of times, without the compiler's optimizations.
+    .slow_case_ms(Some(8000))
+    .check();
 }
 
 fn ask_to_discard(rt: &mut Runtime<Ui>) {

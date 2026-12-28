@@ -6,7 +6,11 @@ use enquadre_core::{
     model::{Background, Frame, Kind, Rect, RedactStyle, Rgb, Shape, pt},
     render::{Format, HostGlyph, HostLine, Image, Job, decode, decode_dib, encode},
 };
-use render_common::*;
+use render_common::{
+    damage::FILES,
+    jpeg::{Colors, Jpeg, Tables},
+    *,
+};
 
 const RED: [u8; 4] = [200, 0, 0, 255];
 
@@ -206,6 +210,21 @@ fn a_very_large_picture_saves_as_jpeg() {
     }
 }
 
+/// As above, up to 16384 pixels on a side.
+#[test]
+fn a_very_large_picture_saves_as_webp() {
+    let (width, height) = (16_384, 4_097);
+    let mut pixels = vec![255; (width * height * 4) as usize];
+    pixels.iter_mut().step_by(997).enumerate().for_each(|(i, v)| *v = i as u8);
+    let file = encode(width, height, &pixels, Format::Webp, 90).unwrap().expect("a file");
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(file), image::ImageFormat::WebP);
+    reader.no_limits();
+    let back = reader.decode().unwrap().into_rgba8();
+    assert_eq!(back.dimensions(), (width, height));
+    assert!(back.into_raw() == pixels);
+    assert!(encode(16_385, 1, &[0; 16_385 * 4], Format::Webp, 90).unwrap().is_none());
+}
+
 /// Some noise, so that every block takes a few bytes.
 fn photo() -> (Image, Vec<u8>) {
     let source = painted(64, 64, |x, y| [((x * 37) ^ (y * 91)) as u8, (x * 3) as u8, (y * 3) as u8, 255]);
@@ -266,4 +285,256 @@ fn a_photo_from_a_phone_opens_upright() {
     let note = b"\xff\xe1\0\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
     let out = decode(&[&file[..2], note, &file[2..]].concat()).unwrap().unwrap();
     same(&out, &painted(8, 16, |_, y| if y < 8 { [0, 0, 0, 255] } else { [255; 4] }), 2, "the photo");
+}
+
+fn file(name: &str) -> Vec<u8> {
+    FILES.iter().find(|f| f.0 == name).unwrap().1.to_vec()
+}
+
+fn opens(file: &[u8]) -> Image {
+    decode(file).unwrap().expect("opens")
+}
+
+/// Where a marker is in a JPEG, the `n`th of its kind.
+fn marker(file: &[u8], code: u8, n: usize) -> usize {
+    file.windows(2).enumerate().filter(|(_, w)| *w == [0xff, code]).nth(n).unwrap().0
+}
+
+/// How much of `whole` is still about right in `shown`.
+fn share(shown: &Image, whole: &Image) -> f32 {
+    assert_eq!((shown.width, shown.height), (whole.width, whole.height));
+    let pixels = shown.pixels.chunks(4).zip(whole.pixels.chunks(4));
+    pixels.filter(|(a, b)| (0..4).all(|i| a[i].abs_diff(b[i]) <= 24)).count() as f32 * 4. / whole.pixels.len() as f32
+}
+
+#[test]
+fn a_png_with_a_damaged_end_opens() {
+    let mut file = png(&[]);
+    let at = file.len() - 6;
+    file[at] = 192;
+    assert_eq!(opens(&file).pixels, RED);
+}
+
+#[test]
+fn a_webp_with_a_wrong_picture_size_opens() {
+    for name in ["lossy.webp", "lossless.webp"] {
+        let whole = file(name);
+        let mut file = whole.clone();
+        assert_eq!(&file[12..15], b"VP8");
+        file[16] += 2;
+        assert_eq!(opens(&file), opens(&whole), "{name}");
+        file.pop();
+        assert!(share(&opens(&file), &opens(&whole)) > 0.9, "{name}");
+    }
+}
+
+/// The version, a flag for hidden frames, and data that needs more bytes than its part has.
+#[test]
+fn a_lossy_webp_with_damage_opens() {
+    let whole = file("lossy.webp");
+    for (at, to, least) in [(20, 0xf8, 1.), (20, 0xe0, 1.), (42, 0xff, 0.9), (63, 0x18, 0.5)] {
+        let mut file = whole.clone();
+        file[at] = to;
+        assert!(share(&opens(&file), &opens(&whole)) >= least, "{at}");
+    }
+    let whole = file("lossy-alpha.webp");
+    let mut file = whole.clone();
+    assert_eq!(&file[30..34], b"ALPH");
+    file[38] |= 0x80;
+    assert_eq!(opens(&file), opens(&whole));
+}
+
+/// The damage gives numbers that `image` finds too large. What comes before it still shows.
+#[test]
+fn a_lossy_webp_with_large_numbers_opens() {
+    let whole = file("lossy.webp");
+    let mut file = whole.clone();
+    file[70..74].copy_from_slice(&4_294_966_251u32.to_be_bytes());
+    opens(&file);
+    let whole = self::file("lossy-alpha.webp");
+    let mut file = whole.clone();
+    file[191..195].copy_from_slice(&4_294_967_019u32.to_be_bytes());
+    assert!(share(&opens(&file), &opens(&whole)) > 0.2);
+}
+
+/// A pair of codes gets the same symbol twice. The original shows as much.
+#[test]
+fn a_lossless_webp_with_a_double_code_opens() {
+    let whole = file("lossless.webp");
+    let mut file = whole.clone();
+    file[92] ^= 8;
+    assert!(share(&opens(&file), &opens(&whole)) > 0.15);
+}
+
+/// The header says that there is no alpha channel, whatever the pixels hold.
+#[test]
+fn a_webp_without_alpha_is_opaque() {
+    let mut file = encode(1, 1, &[200, 0, 0, 90], Format::Webp, 100).unwrap().unwrap();
+    assert_eq!(opens(&file).pixels, [200, 0, 0, 90]);
+    file[24] &= !0x10;
+    assert_eq!(opens(&file).pixels, RED);
+}
+
+#[test]
+fn a_bitmap_with_a_damaged_run_opens() {
+    let whole = file("rle8.bmp");
+    let start = u32::from_le_bytes(whole[10..14].try_into().unwrap()) as usize;
+    for at in start..start + 40 {
+        let mut file = whole.clone();
+        file[at] ^= 8;
+        assert!(share(&opens(&file), &opens(&whole)) > 0.4, "{at}");
+    }
+}
+
+/// One mask over another, pixels that seem to start in the header, and a header that seems longer.
+#[test]
+fn a_bitmap_with_a_damaged_header_opens() {
+    let whole = painted(3, 5, |x, y| [x as u8 * 80, y as u8 * 50, 90, 255]);
+    let mut out = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_raw(3, 5, whole.pixels.clone()).unwrap().write_to(&mut out, image::ImageFormat::Bmp).unwrap();
+    let mut file = out.into_inner();
+    assert_eq!((file[10], file[14]), (122, 108));
+    for (at, to) in [(10, 90), (14, 124)] {
+        let old = std::mem::replace(&mut file[at], to);
+        assert_eq!(opens(&file), whole, "{at}");
+        file[at] = old;
+    }
+    file[60] = 0xff;
+    let shown = opens(&file);
+    assert_eq!(shown.pixels[0], whole.pixels[0]);
+    assert_eq!(shown.pixels[2], whole.pixels[2]);
+}
+
+#[test]
+fn a_jpeg_with_stray_bytes_opens() {
+    for name in ["progressive.jpg", "half-chroma.jpg", "gray.jpg"] {
+        let whole = file(name);
+        let mut file = whole.clone();
+        let at = marker(&file, 0xc4, 0);
+        file.splice(at..at, [0, 7, 0]);
+        assert_eq!(opens(&file), opens(&whole), "{name}");
+    }
+}
+
+/// Webcams leave the usual tables out of each picture.
+#[test]
+fn a_jpeg_without_its_tables_opens() {
+    let whole = encode(9, 9, &RED.repeat(81), Format::Jpeg, 90).unwrap().unwrap();
+    let mut file = whole.clone();
+    while let Some(at) = file.windows(2).position(|w| w == [0xff, 0xc4]) {
+        let len = usize::from(file[at + 2]) * 256 + usize::from(file[at + 3]);
+        file.drain(at..at + 2 + len);
+    }
+    assert_eq!(opens(&file), opens(&whole));
+}
+
+/// Its rough colors, and not in squares.
+#[test]
+fn a_cut_progressive_jpeg_is_smooth() {
+    let whole = file("progressive.jpg");
+    let shown = opens(&whole[..marker(&whole, 0xda, 1)]);
+    let steps = |every: u32| {
+        let at = |x, y| pixel(&shown, x, y).map(f32::from);
+        let step = |x, y| (0..3).map(|c| (at(x, y)[c] - at(x - 1, y)[c]).abs()).sum::<f32>();
+        let columns = (1..shown.width).filter(|x| x % 8 == every);
+        let all: Vec<f32> = columns.flat_map(|x| (0..shown.height).map(move |y| (x, y))).map(|(x, y)| step(x, y)).collect();
+        all.iter().sum::<f32>() / all.len() as f32
+    };
+    // Squares have all their steps at their edges.
+    assert!(steps(0) < steps(4) * 10.);
+}
+
+/// The numbers of the colors' scan, and the marker of the tables after it.
+#[test]
+fn a_progressive_jpeg_with_a_damaged_header_opens() {
+    let whole = file("progressive.jpg");
+    let first = marker(&whole, 0xda, 0);
+    let end = first + 2 + usize::from(whole[first + 3]);
+    for (at, to) in [(end - 2, 4), (end - 3, 4), (marker(&whole, 0xc4, 2), 0x7f)] {
+        let mut file = whole.clone();
+        file[at] = to;
+        assert!(share(&opens(&file), &opens(&whole)) > 0.9, "{at}");
+    }
+}
+
+/// White, with a scale that takes it far over what a color can be.
+#[test]
+fn a_jpeg_with_a_damaged_scale_stays_white() {
+    let mut file = encode(8, 8, &[255; 256], Format::Jpeg, 90).unwrap().unwrap();
+    let at = marker(&file, 0xdb, 0) + 5;
+    file[at..at + 4].copy_from_slice(&[189, 150, 175, 208]);
+    assert_eq!(opens(&file).pixels, [255; 256]);
+}
+
+/// A block with a restart marker after it, eight times. One marker is lost and one is false.
+#[test]
+fn a_jpeg_with_damaged_restart_markers_keeps_the_rest() {
+    let form = Jpeg {
+        w: 8, h: 64, colors: Colors::Gray, sampling: [(1, 1); 4], noise: true, base: [90; 4], slope: [(1, 2); 4],
+        steps: None, apart: false, interval: 1, tables: Tables::Short, wide_tables: false, fill: 0,
+    };
+    let file = form.write().file;
+    let whole = opens(&file);
+    let markers: Vec<usize> = (0..file.len() - 1).filter(|i| file[*i] == 0xff && (0xd0..0xd8).contains(&file[i + 1])).collect();
+    assert_eq!(markers.len(), 7);
+    let lost = [(markers[1], 0), (markers[1] + 1, 0xf3)];
+    let wrong = [(markers[1] + 1, 0xd6), (markers[1] - 2, 0xff)];
+    for (at, to) in lost.into_iter().chain(wrong) {
+        let mut file = file.clone();
+        file[at] = to;
+        let shown = opens(&file);
+        assert_eq!(shown.pixels[..8 * 8 * 4], whole.pixels[..8 * 8 * 4], "{at}");
+        assert_eq!(shown.pixels[8 * 48 * 4..], whole.pixels[8 * 48 * 4..], "{at}");
+    }
+}
+
+/// The only block ends early in every scan of one, and holds nothing in the other.
+#[test]
+fn a_progressive_jpeg_without_a_whole_block_opens() {
+    for file in [&include_bytes!("pictures/lost-colors.jpg")[..], include_bytes!("pictures/lost-numbers.jpg")] {
+        let shown = opens(file);
+        assert_eq!((shown.width, shown.height), (1, 1));
+    }
+}
+
+/// The frame gives the third plane the name of the first or the second.
+#[test]
+fn a_jpeg_with_a_plane_named_twice_keeps_its_colors() {
+    let whole = file("progressive.jpg");
+    let name = marker(&whole, 0xc2, 0) + 16;
+    assert_eq!(whole[name], 3);
+    for other in [1, 2] {
+        let mut file = whole.clone();
+        file[name] = other;
+        assert_eq!(share(&opens(&file), &opens(&whole)), 1., "{other}");
+    }
+}
+
+/// The third plane is said to have 3 blocks where the first has 2, none or too many.
+#[test]
+fn a_jpeg_with_a_damaged_plane_size_opens() {
+    for (name, code, sizes) in [("half-chroma.jpg", 0xc0, [0x31, 0x01, 0x51]), ("progressive.jpg", 0xc2, [0x13, 0x01, 0x51])] {
+        let whole = file(name);
+        let frame = marker(&whole, code, 0);
+        assert_eq!(whole[frame + 17], 0x11);
+        for size in sizes {
+            let mut file = whole.clone();
+            file[frame + 17] = size;
+            assert_eq!(share(&opens(&file), &opens(&whole)), 1., "{name} {size:x}");
+        }
+    }
+}
+
+/// Each scan would fill 67 million pixels.
+#[test]
+fn a_jpeg_with_many_scans_opens_soon() {
+    let whole = file("progressive.jpg");
+    let (frame, first) = (marker(&whole, 0xc2, 0), marker(&whole, 0xda, 0));
+    let mut file = whole[..first].to_vec();
+    file[frame + 5..frame + 9].copy_from_slice(&[0x0f, 0xff, 0x0f, 0xff]);
+    let scan = [&whole[first..first + 4 + usize::from(whole[first + 3])], &[0x55; 3]].concat();
+    file.extend(scan.repeat(5000));
+    let start = std::time::Instant::now();
+    decode(&file).unwrap();
+    assert!(start.elapsed().as_secs() < 10);
 }

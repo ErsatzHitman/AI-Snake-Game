@@ -235,6 +235,11 @@ impl Screen {
         Some(Image { width: rect.width() as u32, height: rect.height() as u32, pixels })
     }
 
+    #[cfg(test)]
+    pub fn state(&self) -> capture::State {
+        self.session.state().unwrap()
+    }
+
     // ---- Output
 
     /// Draws what input changed since the last time. True if anything did.
@@ -481,7 +486,7 @@ pub mod tests {
     }
 
     /// Tests share one settings file, so those that flip a switch take turns.
-    fn alone() -> std::sync::MutexGuard<'static, ()> {
+    pub fn alone() -> std::sync::MutexGuard<'static, ()> {
         static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }

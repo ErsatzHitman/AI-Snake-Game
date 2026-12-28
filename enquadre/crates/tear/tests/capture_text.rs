@@ -782,7 +782,7 @@ fn every_name_of_a_key_is_that_key() {
 #[tear_pbt::test(runs = 24)]
 fn long_text_takes_little_time() {
     let piece = gens::constant_from([
-        "http://", "https:// ", "http", "a", "\n", "\r", "\\/", "\"", "'", "{file}", "$(", "`", "\\", " ", ".", "\u{3000}", "é", "snap on\n", "x y\n", "region 1 2\n", "+", "ctrl+", "/", "../",
+        "http://", "https:// ", "http", "a", "\n", "\r", "\\/", "\"", "'", "{file}", "$(", "`", "\\", " ", ".", "\u{3000}", "é", "snap on\n", "x y\n", "region 1 2\n", "+", "ctrl+", "/", "../", "eval ", "sh -c '", "sh -c \"", ";", "$x", ">& ", "x=1 ", "-", "$x ",
     ]);
     let what = gens::constant_from(["output", "errors", "settings", "command", "folder", "event", "lines", "shortcut"]);
     property((gens::vec(piece, 1..=2), what), |cx, (pieces, what)| {

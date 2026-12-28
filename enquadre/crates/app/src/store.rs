@@ -100,7 +100,23 @@ fn write(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Re
     if new == old && path.exists() {
         return Ok(());
     }
-    put(path, folder, &new).map_err(told)
+    // Settings that are a link to a file elsewhere stay one, unless nothing can be written there.
+    let end = through_links(path);
+    if end != path && put(&end, &new).is_ok() {
+        return Ok(());
+    }
+    put(path, &new).map_err(told)
+}
+
+/// The end of a chain of links, even if nothing is there yet, so that a save keeps every link.
+pub fn through_links(path: &Path) -> PathBuf {
+    let mut place = path.to_owned();
+    // As many as Linux follows.
+    for _ in 0..40 {
+        let Ok(target) = fs::read_link(&place) else { return place };
+        place = place.parent().unwrap_or(Path::new("")).join(target);
+    }
+    path.to_owned()
 }
 
 /// Writes another small file of the app beside the settings, whole and under their lock.
@@ -109,11 +125,12 @@ pub fn write_small(path: &Path, text: &str) -> io::Result<()> {
     fs::create_dir_all(folder)?;
     let lock = lock(&folder.join("settings.txt"))?;
     lock.0.lock()?;
-    put(path, folder, text)
+    put(path, text)
 }
 
 /// Replaces `path`, while holding the lock.
-fn put(path: &Path, folder: &Path, text: &str) -> io::Result<()> {
+fn put(path: &Path, text: &str) -> io::Result<()> {
+    let folder = path.parent().ok_or(ErrorKind::InvalidInput)?;
     // Always the same name, so what a killed writer left goes with the next change. The lock keeps others off it.
     let _ = fs::remove_file(path.with_extension("tmp"));
     let mut temp = tempfile::Builder::new().prefix(path.file_stem().unwrap_or_default()).suffix(".tmp").rand_bytes(0).tempfile_in(folder)?;
@@ -363,5 +380,50 @@ mod tests {
         })
         .runs(80)
         .check();
+    }
+
+    /// Settings kept elsewhere, by a link, stay there: a change goes through the link. Only when nothing can
+    /// be written there, a file takes the place of the link.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn linked_settings_stay_linked() {
+        let place = gens::constant_from(["there", "no file yet", "no folder"]);
+        property(gens::tuple((place, gens::u32_range(1..=4))), |cx, (place, changes)| {
+            cx.collect(place);
+            let folder = tempfile::tempdir().unwrap();
+            let (home, other) = (folder.path().join("app"), folder.path().join("dotfiles"));
+            fs::create_dir(&home).unwrap();
+            if place != "no folder" {
+                fs::create_dir(&other).unwrap();
+            }
+            let (path, file) = (home.join("settings.txt"), other.join("enquadre.txt"));
+            if place == "there" {
+                fs::write(&file, "exports 0\nmine\n").unwrap();
+            }
+            std::os::unix::fs::symlink("../dotfiles/enquadre.txt", &path).unwrap();
+            for _ in 0..changes {
+                write(&path, |text| config::merge(text, |settings| settings.exports += 1).unwrap()).unwrap();
+            }
+            prop_assert_eq!(config::parse(&read(&path).unwrap()).unwrap().exports, changes);
+            prop_assert_eq!(path.is_symlink(), place != "no folder", "whether the link is there");
+            let names = |folder: &Path| fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<std::collections::BTreeSet<_>>();
+            if place != "no folder" {
+                prop_assert_eq!(names(&other), ["enquadre.txt".to_owned()].into());
+            }
+            prop_assert_eq!(names(&home), ["settings.lock".to_owned(), "settings.txt".to_owned()].into());
+        })
+        .check();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_keeps_the_link_to_the_settings() {
+        let folder = tempfile::tempdir().unwrap();
+        let (path, file) = (folder.path().join("settings.txt"), folder.path().join("mine.txt"));
+        fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink("mine.txt", &path).unwrap();
+        write(&path, |text| config::merge(text, |settings| settings.exports = 3).unwrap()).unwrap();
+        assert!(path.is_symlink());
+        assert_eq!(config::parse(&fs::read_to_string(&file).unwrap()).unwrap().exports, 3);
     }
 }

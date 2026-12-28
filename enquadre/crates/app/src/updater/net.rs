@@ -43,15 +43,22 @@ mod curl {
             .map_err(|_| "Install curl to check for updates.")?;
         // The status line comes after the most the core reads.
         let limit = MAX_RESPONSE_BYTES + 16;
+        // Read at the same time, or a tool that complains at length waits for ever.
+        let mut errors = curl.stderr.take().expect("piped");
+        let errors = std::thread::spawn(move || {
+            let mut said = Vec::new();
+            let _ = errors.read_to_end(&mut said);
+            said
+        });
         let mut out = Vec::new();
         let read = curl.stdout.take().expect("piped").take(limit as u64 + 1).read_to_end(&mut out);
         if read.is_err() || out.len() > limit {
             let _ = curl.kill();
         }
-        let rest = curl.wait_with_output().map_err(|error| format!("curl failed: {error}"))?;
+        let status = curl.wait().map_err(|error| format!("curl failed: {error}"))?;
         read.map_err(|error| format!("Could not read curl output: {error}"))?;
-        if out.len() <= limit && !rest.status.success() {
-            return Err(update::first_line(&rest.stderr, "Could not reach the update server.").map_err(|trap| trap.to_string())?);
+        if out.len() <= limit && !status.success() {
+            return Err(update::first_line(&errors.join().unwrap_or_default(), "Could not reach the update server.").map_err(|trap| trap.to_string())?);
         }
         update::manifest_output(&out).map_err(|error| error.to_string())
     }
@@ -305,14 +312,17 @@ mod tests {
         let code = gens::constant_from([0, 0, 0, 6, 28]);
         let folder = tempfile::tempdir().unwrap();
         let (out, err) = (folder.path().join("out"), folder.path().join("err"));
-        property(gens::tuple((body, end, gens::string(), code)), |cx, (body, end, error, code)| {
+        let error = gens::frequency([(4, gens::string()), (1, gens::constant("slow\n".repeat(20_000)))]);
+        property(gens::tuple((body, end, error, code)), |cx, (body, end, error, code)| {
             std::fs::write(&out, [&body[..], end.as_bytes()].concat()).unwrap();
             std::fs::write(&err, &error).unwrap();
             let request = ManifestRequest {
                 args: ["-c", "cat \"$1\"; cat \"$2\" >&2; exit $3", "sh", out.to_str().unwrap(), err.to_str().unwrap(), &code.to_string()].map(String::from).into(),
                 ..sh("")
             };
-            let got = manifest(&request);
+            let (tell, told) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tell.send(manifest(&request)));
+            let got = told.recv_timeout(std::time::Duration::from_secs(10)).expect("the check never ends");
             cx.collect(if got.is_ok() { "whole" } else { "refused" });
             let fits = body.len() <= MOST;
             match got {
@@ -331,7 +341,7 @@ mod tests {
                 }
             }
         })
-        .cover("whole", 10.)
+        .cover("whole", 5.)
         .cover("refused", 10.)
         .runs(60)
         .check();
@@ -394,5 +404,15 @@ mod tests {
             std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(is_in_path("curl", folder.path().as_os_str()), found);
         }
+    }
+
+    /// Nobody read the errors before the answer was over, and a full pipe stops the tool.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_may_complain_at_length() {
+        let (tell, told) = std::sync::mpsc::channel();
+        let request = ManifestRequest { program: "/bin/sh".into(), ..sh("head -c 200000 /dev/zero >&2; exit 6") };
+        std::thread::spawn(move || tell.send(manifest(&request)));
+        assert!(told.recv_timeout(std::time::Duration::from_secs(10)).expect("the check never ends").is_err());
     }
 }

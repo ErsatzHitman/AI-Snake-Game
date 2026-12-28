@@ -167,6 +167,130 @@ mod shell {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// One way to write a piece of a word for the shell.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Quoting {
+        Single,
+        Double,
+        Ansi,
+        Backslashes,
+    }
+
+    /// `text` as `quoting` writes it, with `{file}` as it is.
+    fn quoted(text: &str, quoting: Quoting) -> String {
+        let escape = |special: &str| text.chars().map(|c| if special.contains(c) { format!("\\{c}") } else { c.to_string() }).collect::<String>();
+        match quoting {
+            Quoting::Single => format!("'{}'", text.replace('\'', r"'\''")),
+            Quoting::Double => format!("\"{}\"", escape("\"\\$`")),
+            Quoting::Ansi => format!("$'{}'", escape("'\\")),
+            Quoting::Backslashes => text.split("{file}").map(|text| {
+                text.chars().map(|c| if c.is_alphanumeric() { c.to_string() } else { format!("\\{c}") }).collect::<String>()
+            }).collect::<Vec<_>>().join("{file}"),
+        }
+    }
+
+    /// What starts a shell of its own or reads its words as code, and what may come after.
+    const STARTS: [(&str, &str); 23] = [
+        ("sh -c", ""), ("bash -c", " name {file}"), ("bash -o pipefail -c", ""), ("sh -cx", ""), ("bash -c -e", ""), ("bash -c --", ""),
+        ("env -i bash --norc -c", ""), ("true;sh -c", ""), ("true&&bash -ec", ";true {file}"), ("(sh -c", ")"), ("{ bash -c", "; }"),
+        ("true|sh -c", "|cat"), ("\"/bin/sh\" '-c'", ""), ("$SHELL -c", ""), ("exec sh -c", " 2>&1"), ("sh 2>/dev/null -c", ""),
+        ("eval", ""), ("x=1 eval", ""), ("if true; then eval", "; fi"), ("eval : a\\;", ""), ("trap", " EXIT"),
+        ("true {file}; trap --", " 0"), ("flock /dev/null -c", ""),
+    ];
+
+    /// Code for another shell in any quoting, in one piece or several: the name is no code there either.
+    #[tear_pbt::test(runs = 150)]
+    fn code_in_any_quoting_gets_the_path() {
+        let folder = std::env::temp_dir().join(format!("enquadre-tear-code-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let quoting = || gens::constant_from([Quoting::Single, Quoting::Double, Quoting::Ansi, Quoting::Backslashes]);
+        let pieces = gens::vec(gens::tuple((gens::usize_range(1..=12), quoting())), 1..=3);
+        let start = gens::usize_range(0..=STARTS.len() - 1);
+        let whole = gens::constant_from([("", ""), ("printf %s \"$( ", ")\""), ("printf %s \"`", "`\"")]);
+        property((start, gens::vec(part(), 1..=2), name(), pieces, whole), |cx, (start, parts, name, pieces, (open, close))| {
+            let (word, want) = written(&parts, &name, Around::Nothing, false);
+            if !has_file(&parts) || has_ansi(&word) {
+                return cx.collect("other");
+            }
+            let code = format!("printf %s {word}");
+            let mut argument = String::new();
+            let mut rest = code.as_str();
+            for (i, (length, quoting)) in pieces.iter().enumerate() {
+                // Between two characters, but not inside the placeholder.
+                let ends = rest.char_indices().map(|(at, _)| at).filter(|at| (1..6).all(|back| !rest[..*at].ends_with(&"{file}"[..back]) || !rest[*at..].starts_with(&"{file}"[back..])));
+                let end = if i + 1 == pieces.len() { rest.len() } else { ends.take(*length + 1).last().unwrap_or(rest.len()) };
+                argument += &quoted(&rest[..end], *quoting);
+                rest = &rest[end..];
+            }
+            let (start, after) = STARTS[start];
+            let command = format!("{open}{start} {argument}{after}{close}");
+            // Backticks take a layer of backslashes away, which this doesn't write.
+            if open.ends_with('`') && command.contains('\\') || argument.contains("$'") && open.ends_with('`') {
+                return cx.collect("other");
+            }
+            cx.collect(if pieces.len() > 1 { "pieces" } else { "whole" });
+            cx.collect(start);
+            let line = shell_line(Platform::Linux, &command, Path::new(&name)).unwrap();
+            let mut shell = std::process::Command::new("bash");
+            let out = shell.arg(&line.flag).arg(&line.line).env("SHELL", "/bin/sh").current_dir(&folder).output().unwrap();
+            prop_assert!(std::fs::remove_file(folder.join("pwned")).is_err(), "{command} ran {name:?}: {}", line.line);
+            let want = if open.is_empty() { want.as_str() } else { want.trim_end_matches('\n') };
+            prop_assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{command}: {}\n{}", line.line, String::from_utf8_lossy(&out.stderr));
+        })
+        .cover("pieces", 20.)
+        .cover("whole", 5.)
+        .check();
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Any row of a shell's words and signs, balanced or not: the name never runs, and where a plain name
+    /// works, one with signs does the same.
+    #[tear_pbt::test(runs = 200)]
+    fn no_row_of_signs_runs_the_name() {
+        let folder = std::env::temp_dir().join(format!("enquadre-tear-signs-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let sign = gens::constant_from([
+            "{file}", "{file}", "{file}", " ", " ", "printf %s ", "'", "'", "\"", "\"", "\\", "$'", "$(", ")", "`", "(", "|", ";", "&&", ">", "<", "2>&1", "#",
+            "${x:-", "}", "$x", "é", "a", "=", "case a in a) ", ";; esac", "[[ ", " ]]", "<<<", "{ ", "; }", "if ", "then ", "fi", "! ",
+            ">& ", "&>", "|&", "<(", ">|", "1", "$((", "))", "$\"", "\t", "x=", "[ -n ", " ]", "exec ", "${x:=", "${x#", "&", "f() ",
+        ]);
+        let code = gens::constant_from(["{file}", "{file}", "{file}", " ", " ", "printf %s ", "'", "'", "\"", "\"", "\\", "$'", ";", "|", "é", "sh -c ", "eval ", "bash -c '", "trap ", "sh -c \"", "-c ", "--", ">& ", "2>", "&", "x=1 ", "$x", "command ", "exec "]);
+        // Code that another command writes is that command's to quote, so shells and substitutions don't meet.
+        let signs = gens::one_of(vec![gens::vec(sign, 1..=9), gens::vec(code, 1..=9)]);
+        property((signs, name(), gens::constant_from(["sh", "bash"])), |cx, (signs, name, program)| {
+            let command = format!("printf %s {}", signs.concat());
+            let run = |name: &str| {
+                let line = shell_line(Platform::Linux, &command, Path::new(name)).unwrap();
+                let mut shell = std::process::Command::new(program);
+                let shell = shell.arg(&line.flag).arg(&line.line).current_dir(&folder).stdin(std::process::Stdio::null());
+                (shell.output().unwrap(), line.line)
+            };
+            let (plain, _) = run("plainname");
+            let (out, line) = run(&name);
+            prop_assert!(std::fs::remove_file(folder.join("pwned")).is_err(), "{command} ran {name:?} in {program}: {line}");
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                std::fs::remove_file(entry.unwrap().path()).unwrap();
+            }
+            // A name that redirections write to can't be any.
+            if plain.status.success() && plain.stderr.is_empty() && !command.contains(['<', '>']) {
+                cx.collect("works");
+                let plain = String::from_utf8_lossy(&plain.stdout).into_owned();
+                // Without quotes the shell splits what a substitution or a variable holds.
+                if !name.contains([' ', '\n', '*', '?', '\\']) {
+                    let mut texts = [String::from_utf8_lossy(&out.stdout).into_owned(), plain.replace("plainname", &name)].map(|text| text.chars().collect::<Vec<_>>());
+                    if command.contains('&') {
+                        // What runs behind prints when it likes.
+                        texts.iter_mut().for_each(|text| text.sort());
+                    }
+                    prop_assert_eq!(&texts[0], &texts[1], "{command} in {program}: {line}");
+                }
+            }
+        })
+        .cover("works", 10.)
+        .check();
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     /// Whatever a command puts around `{file}`, the shell sees the path there and nothing else.
     #[tear_pbt::test(runs = 150)]
     fn a_command_of_any_shape_gets_the_path() {

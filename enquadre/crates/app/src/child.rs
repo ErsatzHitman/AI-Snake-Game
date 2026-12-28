@@ -294,23 +294,31 @@ impl Drop for Selection {
 pub struct PreparedEditor {
     process: u32,
     input: mpsc::SyncSender<EditorInput>,
-    writer: JoinHandle<()>,
+    /// Answers with the newest image when the editor didn't take everything.
+    writer: JoinHandle<Option<Handoff>>,
     prepared: Option<Rect>,
 }
 
 impl PreparedEditor {
     pub fn start() -> Option<PreparedEditor> {
-        let mut child = spawn_forwarding("--capture-editor")?;
+        let editor = PreparedEditor::of(spawn_forwarding("--capture-editor")?)?;
         log::trace("child-prepared");
+        Some(editor)
+    }
+
+    fn of(mut child: Child) -> Option<PreparedEditor> {
         let mut stdin = child.stdin.take()?;
         // One waiting preview is enough; a full pipe must never hold up the selection.
         let (input, inputs) = mpsc::sync_channel::<EditorInput>(1);
         let writer = std::thread::spawn(move || {
+            let (mut is_alive, mut newest) = (true, None);
             for input in inputs {
-                if input.write(&mut stdin).is_err() {
-                    break;
+                is_alive = is_alive && input.write(&mut stdin).is_ok();
+                if let EditorInput::Prepare(handoff) = input {
+                    newest = Some(handoff);
                 }
             }
+            newest.filter(|_| !is_alive)
         });
         let process = child.id();
         on_exit(child, || {});
@@ -325,8 +333,9 @@ impl PreparedEditor {
         }
     }
 
-    /// Shows the editor on `image`. Blocks until the editor has it.
-    pub fn show(self, image: impl FnOnce() -> Image, area: Rect, anchor: (i32, i32), input_time: u32) {
+    /// Shows the editor on `image`. Blocks until the editor has it, or answers with what an editor that
+    /// has crashed or was stopped didn't take.
+    pub fn show(self, image: impl FnOnce() -> Image, area: Rect, anchor: (i32, i32), input_time: u32) -> Option<Handoff> {
         let PreparedEditor { process, input, writer, prepared } = self;
         if prepared != Some(area) {
             let _ = input.send(EditorInput::Prepare(Handoff::new(image(), CAPTURE, anchor)));
@@ -334,16 +343,26 @@ impl PreparedEditor {
         rune::allow_foreground(Some(process));
         let _ = input.send(EditorInput::Show(input_time));
         drop(input);
-        let _ = writer.join();
+        let unsent = writer.join().ok().flatten();
         log::trace("handoff-sent");
+        unsent
     }
 }
 
 /// Starts `--save`, the save dialog, on a captured image. Blocks until it has the image.
 pub fn ask_where_to_save(image: Image, anchor: (i32, i32)) {
-    let Some(mut child) = spawn_forwarding("--save") else { return };
+    hand_to("--save", &Handoff::new(image, CAPTURE, anchor));
+}
+
+/// Starts an editor on a captured image that a prepared one didn't take.
+pub fn edit_capture(capture: &Handoff) {
+    hand_to("--editor", capture);
+}
+
+fn hand_to(window: &str, capture: &Handoff) {
+    let Some(mut child) = spawn_forwarding(window) else { return };
     let_forward(&child);
-    if let Some(Err(error)) = child.stdin.take().map(|mut stdin| Handoff::new(image, CAPTURE, anchor).write(&mut stdin)) {
+    if let Some(Err(error)) = child.stdin.take().map(|mut stdin| capture.write(&mut stdin)) {
         eprintln!("Could not send the capture to its window: {error}");
     }
     on_exit(child, || {});
@@ -616,5 +635,69 @@ mod tests {
         let (tell, told) = mpsc::channel();
         listen(child, reader, || {}, move || _ = tell.send(()));
         told.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    /// The editor that was prepared may be gone by the time the capture is ready: crashed, or stopped
+    /// for its memory. Then the capture comes back, so that it can open in another one.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn a_dead_editor_gives_the_capture_back() {
+        // A pipe takes up to 64 KiB that nobody will read. Images are larger than that and what is read.
+        let area = |n: usize| Rect::new(0, 0, 100 + n as i32, 800);
+        let image = |n: usize| Image { width: 100 + n as u32, height: 800, pixels: vec![n as u8; (100 + n) * 800 * 4] };
+        let reads = gens::constant_from(["all", "all", "0", "1", "70000", "200000"]);
+        property(gens::tuple((reads, gens::vec(gens::usize_range(0..=3), 0..=4), gens::usize_range(0..=3), bool::arbitrary())), |cx, (reads, prepared, last, waits)| {
+            let folder = tempfile::tempdir().unwrap();
+            let got = folder.path().join("got");
+            let script = if reads == "all" { "cat > \"$1\"" } else { "head -c $2 > /dev/null" };
+            let child = Command::new("sh").args(["-c", script, "sh"]).arg(&got).arg(reads).stdin(Stdio::piped()).spawn().unwrap();
+            let mut editor = PreparedEditor::of(child).unwrap();
+            for n in prepared {
+                editor.prepare(image(n), area(n), (1, 2));
+                if waits {
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            }
+            let back = editor.show(|| image(last), area(last), (1, 2), 7);
+            if let Some(handoff) = back {
+                cx.collect("came back");
+                prop_assert!(reads != "all", "the editor had it");
+                prop_assert_eq!((handoff.image, handoff.anchor), (image(last), (1, 2)));
+                return;
+            }
+            cx.collect("shown");
+            prop_assert_eq!(reads, "all", "the capture is lost");
+            let mut shown = None;
+            let end = Instant::now() + Duration::from_secs(5);
+            while shown.is_none() && Instant::now() < end {
+                let bytes = std::fs::read(&got).unwrap_or_default();
+                let mut input = &bytes[..];
+                let mut latest = None;
+                while let Some(message) = EditorInput::read(&mut input) {
+                    match message {
+                        EditorInput::Prepare(handoff) => latest = Some(handoff.image),
+                        EditorInput::Show(time) => shown = latest.take().filter(|_| time == 7),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            prop_assert_eq!(shown, Some(image(last)));
+        })
+        .cover("came back", 20.)
+        .cover("shown", 20.)
+        .runs(60)
+        .check();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_survives_an_editor_that_is_gone() {
+        let mut child = Command::new("true").stdin(Stdio::piped()).spawn().unwrap();
+        while child.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let image = || Image { width: 200, height: 200, pixels: vec![9; 160_000] };
+        let back = PreparedEditor::of(child).unwrap().show(image, Rect::new(0, 0, 200, 200), (3, 4), 7).unwrap();
+        assert_eq!((back.image, back.anchor), (image(), (3, 4)));
     }
 }

@@ -11,7 +11,6 @@ priv struct Stroke {
 }
 
 priv fn apply(mut s: Session, action: Action) {
-    input(mut s)
     if !(action is .FormatMenu | .SetFormat(_) | .Quality(_)) { s.format_menu = false }
     // The picker belongs to the selected annotation, never the tool revealed by deleting it.
     if s.selected.is_some() && action is .Delete | .Undo | .Redo {
@@ -204,14 +203,14 @@ priv fn apply(mut s: Session, action: Action) {
     changed(mut s)
 }
 
-/// Whether an action changes the document, takes it out or puts another tool under the pointer. A
+/// Whether an action changes the document, takes it out, or puts another tool or color under the pointer. A
 /// gesture in progress is finished first: what it drew is its own undo step, and it can't go on in
 /// a document that turned around it.
 /// Undo, Redo and Delete drop the gesture instead.
 priv fn ends_gesture(action: Action) -> bool {
     action is .Tool(_) | .Shape(_) | .Copy | .Save | .SaveAs | .CopyText | .ReadText(_) | .Rotate | .Flip | .Reset | .Color(_) | .ClearFill
         | .Style(_) | .Outside(_) | .Aspect(_) | .CropDone | .Background(_) | .FrameOn | .Shadow | .Forward | .Backward
-        | .Duplicate | .Adjust { .. } | .SampleColor
+        | .Duplicate | .Adjust { .. } | .SampleColor | .Picker | .EditFill(_) | .GradientStop(_)
 }
 
 priv fn changes_frame(action: Action) -> bool {
@@ -367,7 +366,6 @@ priv fn delete_selected(mut s: Session) {
 /// A key while the editor, not the hex field, has the keyboard. Sets `handled` when it did
 /// something; other keys go on to the platform's text input.
 priv fn press_key(mut s: Session, k: Stroke) {
-    input(mut s)
     s.handled = true
     let key: view str = k.key
     if s.discard is .Some(choice) {
@@ -383,7 +381,10 @@ priv fn press_key(mut s: Session, k: Stroke) {
         let choice = prompt.choice
         let error = prompt.error.clone()
         match key {
-            "escape" => dismiss_ocr(mut s)
+            "escape" => {
+                end_gesture(mut s)
+                dismiss_ocr(mut s)
+            }
             "enter" | "space" => apply(mut s, .ReadText(choice))
             "tab" | "up" | "down" => s.ocr_prompt = .Some(OcrPrompt { choice: other_engine(choice), error })
             _ => {}
@@ -407,6 +408,8 @@ priv fn press_key(mut s: Session, k: Stroke) {
         return
     }
     if s.typing is .Some(edit) {
+        // Escape ends a slider's drag, too.
+        if key == "escape" { end_gesture(mut s) }
         // While a composition is active, let the platform input method own every key (Space
         // converts candidates, Enter commits, Backspace edits preedit, Escape cancels).
         s.handled = !covered && edit.marked.is_none() && typing_key(mut s, k)
@@ -541,7 +544,7 @@ priv fn paste_text(mut s: Session, pasted: str) {
 /// Escape closes the topmost thing: a panel, a drag, the selection, then the window.
 priv fn escape(mut s: Session) {
     if s.shortcuts || s.picker.is_some() || s.format_menu {
-        if s.drag is .Slider(slider) && slider is .Hue | .Shade { release(mut s, .None) }
+        end_gesture(mut s)
         s.shortcuts = false
         s.picker = .None
         s.hex_select_all = false
@@ -586,7 +589,6 @@ priv fn apply_hex_color(mut s: Session, color: u32) {
 
 /// Keyboard handling for the editable `#RRGGBB` input inside the custom color picker.
 priv fn hex_key(mut s: Session, k: Stroke, typed: str) {
-    input(mut s)
     s.handled = true
     match k.key {
         "escape" => {

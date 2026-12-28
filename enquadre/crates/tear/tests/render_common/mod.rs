@@ -1,6 +1,9 @@
 //! Pictures and jobs for the render tests.
 #![allow(dead_code)]
 
+pub mod damage;
+pub mod jpeg;
+
 use enquadre_core::{
     model::{Background, Document, Frame, Kind, Layout, Pt, Rect, RedactStyle, Rgb, Shape, pt},
     render::{Image, Job, Renderer},

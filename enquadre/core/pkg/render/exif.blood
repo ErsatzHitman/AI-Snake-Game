@@ -20,16 +20,10 @@ priv fn upright(file: [u8], move out: image.Image) -> image.Image {
 priv fn exif_orientation(file: [u8]) -> u32 {
     if file.starts_with(b"\xff\xd8") {
         let at: u64 = 2
-        while at + 4 <= file.len() && file[at] == 0xff && file[at + 1] != 0xda {
-            if file[at + 1] == 0xff {
-                at += 1
-                continue
-            }
-            let end = at + 2 + half(file, at + 2).to_u64()
-            if end < at + 4 || end > file.len() { return 0 }
-            let body = file[at + 4..end]
-            if file[at + 1] == 0xe1 && body.starts_with(b"Exif\x00\x00") { return tiff_orientation(body[6..]) }
-            at = end
+        while jpeg_segment(file, mut at) is .Some((code, from, end)) {
+            if code == 0xda { break }
+            let body = file[from..end]
+            if code == 0xe1 && body.starts_with(b"Exif\x00\x00") { return tiff_orientation(body[6..]) }
         }
     } else if file.starts_with(b"\x89PNG") {
         let at: u64 = 8

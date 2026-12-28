@@ -1,0 +1,132 @@
+/// WebP files with careless or damaged headers. `image` refuses these, other programs don't.
+namespace render
+
+priv fn is_webp(file: [u8]) -> bool {
+    file.len() >= 12 && file.starts_with(b"RIFF") && std.bytes.eq(file[8..12], b"WEBP")
+}
+
+/// A WebP file with only its picture, or an animation's first one. `image` refuses wrong sizes and
+/// flags in the header, which other readers don't look at. `None` for anything else. `more` zeros
+/// stand in for lost data.
+priv fn tidy_webp(file: [u8], more: u64) -> Option<Vec<u8>> {
+    if !is_webp(file) || file.len() > 0x7fffffff { return .None }
+    let canvas: [u8; 6] = [0; 6]
+    let at: u64 = 12
+    let out = b"RIFF\x00\x00\x00\x00WEBP".to_vec()
+    let alpha: Option<[u8]> = .None
+    while true {
+        let .Some(chunk) = webp_chunk(file, at) else { return .None }
+        let body = chunk[8..]
+        if chunk.starts_with(b"VP8X") {
+            if body.len() < 10 { return .None }
+            for i in 0u64..6 { canvas[i] = body[4 + i] }
+        } else if chunk.starts_with(b"ALPH") {
+            alpha = .Some(chunk)
+        } else if chunk.starts_with(b"VP8L") {
+            push_webp_chunk(mut out, chunk, more)
+            break
+        } else if chunk.starts_with(b"VP8 ") {
+            if alpha is .Some(shape) {
+                if body.len() < 10 { return .None }
+                let w = (std.bytes.load_u16_le(body, 6) & 0x3fff).to_u32().wrapping_sub(1)
+                let h = (std.bytes.load_u16_le(body, 8) & 0x3fff).to_u32().wrapping_sub(1)
+                for i in 0u32..3 {
+                    canvas[i] = (w >> (i * 8)).to_u8()
+                    canvas[i + 3] = (h >> (i * 8)).to_u8()
+                }
+                push_webp_canvas(mut out, 0x10, canvas)
+                push_webp_chunk(mut out, shape, 0)
+            }
+            push_webp_chunk(mut out, chunk, more)
+            break
+        } else if chunk.starts_with(b"ANMF") {
+            let .Some(frame) = tidy_webp_frame(chunk, more) else { return .None }
+            push_webp_canvas(mut out, 0x12, canvas)
+            out.push_bytes(b"ANIM\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+            push_webp_chunk(mut out, frame, 0)
+            break
+        }
+        at += (chunk.len() + 1) / 2 * 2
+    }
+    let size = (out.len() - 8).to_u32()
+    for i in 0u32..4 { out[4 + i.to_u64()] = (size >> (i * 8)).to_u8() }
+    .Some(move out)
+}
+
+/// The chunk at `at` with its name and size, or `None` at the end of the file. A chunk that says it
+/// is longer ends with the file.
+priv fn webp_chunk(file: [u8], at: u64) -> Option<[u8]> from { file } {
+    if at + 8 > file.len() { return .None }
+    .Some(file[at..std.num.min(at + 8 + std.bytes.load_u32_le(file, at + 4).to_u64(), file.len())])
+}
+
+priv fn push_webp_chunk(mut out: Vec<u8>, chunk: [u8], more: u64) {
+    let start = out.len()
+    push_webp_body(mut out, chunk, more)
+    if chunk.len() < 9 { return }
+    // Bits that readers don't look at, but `image` does.
+    if chunk.starts_with(b"ALPH") { out[start + 8] = out[start + 8] & 0x3f }
+    if chunk.starts_with(b"VP8 ") {
+        if out[start + 8] & 0x0e > 6 { out[start + 8] = out[start + 8] & 0xf1 }
+        out[start + 8] = out[start + 8] | 0x10
+    }
+}
+
+priv fn push_webp_body(mut out: Vec<u8>, chunk: [u8], more: u64) {
+    // The first part of a lossy picture has its own size, in the upper 19 of 24 bits.
+    if more > 0 && chunk.starts_with(b"VP8 ") && chunk.len() >= 18 {
+        let head = std.bytes.load_u32_le(chunk, 8) & 0xffffff
+        let size = (head >> 5).to_u64()
+        if 18 + size <= chunk.len() {
+            let extra = std.num.min(more, 0x7ffff - size)
+            push_webp_size(mut out, chunk.len() - 8 + extra + more, b"VP8 ")
+            let tag = (head & 31) | (size + extra).to_u32() << 5
+            for shift in [0u32, 8, 16] { out.push((tag >> shift).to_u8()) }
+            out.push_bytes(chunk[11..18 + size])
+            for _ in 0..extra { out.push(0) }
+            out.push_bytes(chunk[18 + size..])
+            for _ in 0..more + (chunk.len() + extra + more) % 2 { out.push(0) }
+            return
+        }
+    }
+    push_webp_size(mut out, chunk.len() - 8 + more, chunk[..4])
+    out.push_bytes(chunk[8..])
+    for _ in 0..more + (chunk.len() + more) % 2 { out.push(0) }
+}
+
+/// Starts a chunk with its name and size.
+priv fn push_webp_size(mut out: Vec<u8>, size: u64, name: [u8]) {
+    out.push_bytes(name)
+    for shift in [0u32, 8, 16, 24] { out.push((size.to_u32() >> shift).to_u8()) }
+}
+
+priv fn push_webp_canvas(mut out: Vec<u8>, flags: u8, canvas: [u8]) {
+    out.push_bytes(b"VP8X\x0a\x00\x00\x00")
+    out.push_bytes([flags, 0, 0, 0])
+    out.push_bytes(canvas)
+}
+
+/// An animation's frame with only its picture.
+priv fn tidy_webp_frame(frame: [u8], more: u64) -> Option<Vec<u8>> {
+    if frame.len() < 24 { return .None }
+    let out = frame[..24].to_vec()
+    // How to blend and dispose; the other bits are reserved.
+    out[23] = out[23] & 3
+    let at: u64 = 24
+    while true {
+        let .Some(chunk) = webp_chunk(frame, at) else { return .None }
+        let last = chunk.starts_with(b"VP8 ") || chunk.starts_with(b"VP8L")
+        if last || chunk.starts_with(b"ALPH") { push_webp_chunk(mut out, chunk, if last { more } else { 0 }) }
+        if last { break }
+        at += (chunk.len() + 1) / 2 * 2
+    }
+    let size = (out.len() - 8).to_u32()
+    for i in 0u32..4 { out[4 + i.to_u64()] = (size >> (i * 8)).to_u8() }
+    .Some(move out)
+}
+
+/// Whether the picture of a tidy file is meant to have an alpha channel. A lossless one says so in its
+/// header; `image` doesn't look there.
+priv fn has_webp_alpha(file: [u8]) -> bool {
+    !(file.len() > 24 && std.bytes.eq(file[12..16], b"VP8L") && file[24] & 0x10 == 0)
+}

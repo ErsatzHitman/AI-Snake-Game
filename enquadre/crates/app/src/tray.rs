@@ -16,7 +16,7 @@ use enquadre_core::{
 use rune::{AppHandle, AppSpec, ShortcutError, ShortcutId, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, el};
 use std::{
     fs::File,
-    path::PathBuf,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -42,7 +42,7 @@ struct Tray {
 
 /// `relaunched`: an update has just replaced the tray that ran before this one.
 pub fn run(relaunched: bool) {
-    let Some(_lock) = single_instance(relaunched) else { return log::mark("tray.already_running") };
+    let Some(_lock) = single_instance(&store::file("tray.lock"), relaunched) else { return log::mark("tray.already_running") };
     updater::clean_up();
     paddle::clean_up();
     let nothing = |_: &Tray, _: &mut rune::Cx<Tray>| el();
@@ -71,17 +71,17 @@ pub fn run(relaunched: bool) {
 
 /// One tray per user: a second one would fight the first over the shortcuts. The lock is held for the
 /// life of the process.
-fn single_instance(relaunched: bool) -> Option<File> {
-    let path = store::file("tray.lock");
+pub fn single_instance(path: &Path, relaunched: bool) -> Option<File> {
     let _ = std::fs::create_dir_all(path.parent()?);
     let file = File::create(path).ok()?;
-    let until = Instant::now() + Duration::from_secs(3);
+    // Settings holds the lock for an instant when it looks for a tray, and the tray that is exiting for
+    // its update gets a moment to let go.
+    let until = Instant::now() + Duration::from_millis(if relaunched { 3000 } else { 200 });
     while file.try_lock().is_err() {
-        // The tray that is exiting for its update gets a moment to let go.
-        if !relaunched || Instant::now() > until {
+        if Instant::now() > until {
             return None;
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(5));
     }
     Some(file)
 }

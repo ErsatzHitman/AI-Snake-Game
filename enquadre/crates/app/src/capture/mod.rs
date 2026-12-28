@@ -152,8 +152,10 @@ impl Editor {
     fn show(self, image: Image, area: Rect, anchor: (i32, i32), input_time: u32) {
         drop(self.start);
         let prepared = self.thread.and_then(|thread| thread.join().ok().flatten());
-        if let Some(editor) = prepared.or_else(PreparedEditor::start) {
-            editor.show(|| image, area, anchor, input_time);
+        if let Some(editor) = prepared.or_else(PreparedEditor::start)
+            && let Some(unsent) = editor.show(|| image, area, anchor, input_time)
+        {
+            child::edit_capture(&unsent);
         }
     }
 }

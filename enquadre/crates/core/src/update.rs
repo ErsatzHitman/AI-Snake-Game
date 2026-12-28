@@ -557,7 +557,6 @@ pub enum Action {
     /// Exchange two folders in one step (`renamex_np` with `RENAME_SWAP`). `Denied` when the user
     /// lacks permission.
     SwapFolders { a: String, b: String },
-    Copy { from: String, to: String },
     /// Delete a file, or a folder with all it holds, if there.
     Remove { path: String },
     /// The update is in place: start `launch` and exit.

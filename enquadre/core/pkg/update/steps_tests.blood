@@ -174,7 +174,6 @@ priv fn verb(a: Action) -> str {
         .CopyMode { .. } => "mode",
         .Rename { .. } => "rename",
         .SwapFolders { .. } => "swap",
-        .Copy { .. } => "copy",
         .Remove { .. } => "remove",
         .Finish { .. } => "finish",
         .Fail { .. } => "fail",
@@ -213,10 +212,6 @@ priv fn perform(mut d: Disk, action: Action) -> Reply {
             let second = read(d, b)
             put(mut d, a, second)
             put(mut d, b, first)
-        },
-        .Copy { from, to } => {
-            let content = read(d, from)
-            put(mut d, to, content)
         },
         .Remove { path } => {
             let gone: Vec<str> = []
@@ -265,7 +260,7 @@ test "replaces a Linux binary and its license" {
         env_remove: ["APPIMAGE", "APPDIR", "ARGV0", "OWD", "ENQUADRE_REPORT_FD"]
         error: "Could not relaunch Enquadre"
     } }
-    assert log_of(d) == "lock stage download mkdir inspect tar inspect mode rename inspect inspect copy remove"
+    assert log_of(d) == "lock stage download mkdir inspect tar inspect mode rename inspect inspect rename remove"
     assert read(d, "/opt/enquadre/Enquadre") == "new" && read(d, "/opt/enquadre/LICENSE") == "new license"
     assert !has_leftovers(d)
 }
@@ -317,7 +312,7 @@ test "swaps a portable Windows executable through a backup" {
     let d = disk_for(portable())
     let a = drive(mut d, portable())
     assert a is .Finish { launch } && launch.program == r"D:\Tools\Enquadre.exe" && launch.env_remove.is_empty()
-    assert log_of(d) == "lock stage download mkdir tar.exe inspect inspect inspect remove remove remove inspect rename rename inspect rename rename inspect rename rename inspect inspect copy remove"
+    assert log_of(d) == "lock stage download mkdir tar.exe inspect inspect inspect remove remove remove inspect rename rename inspect rename rename inspect rename rename inspect inspect rename remove"
     assert read(d, r"D:\Tools\Enquadre.exe") == "new" && read(d, r"D:\Tools\Enquadre.exe.old") == "old"
     assert read(d, r"D:\Tools\enquadre_core.dll") == "new core" && read(d, r"D:\Tools\enquadre_core.dll.old") == "old core"
     assert read(d, r"D:\Tools\vcruntime140.dll") == "new runtime" && read(d, r"D:\Tools\vcruntime140.dll.old") == "old runtime"

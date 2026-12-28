@@ -322,7 +322,8 @@ fn the_zoom_never_changes_what_a_drag_draws() {
 
 #[tear_pbt::test]
 fn a_pasted_picture_lands_where_the_window_looks() {
-    let look = gens::tuple((gens::i32_range(0..=14), gens::i32_range(-110..=110), gens::i32_range(-110..=110)));
+    let away = || gens::frequency([(9, gens::i32_range(-110..=110)), (1, gens::i32_range(-20_000..=20_000))]);
+    let look = gens::tuple((gens::i32_range(0..=14), away(), away()));
     let side = || gens::u32_range(1..=30);
     let ways = gens::vec(gens::bool(), 0..=3);
     property((gens::u32_range(1..=300), gens::u32_range(1..=300), look, side(), side(), ways), |cx, (w, h, (zoom, dx, dy), pw, ph, ways)| {
@@ -335,30 +336,46 @@ fn a_pasted_picture_lands_where_the_window_looks() {
         for _ in 0..zoom {
             stage.act(Action::Zoom { direction: 1 });
         }
-        // Percent of the way until nothing is left to see.
+        // Percent of the way until nothing is left to see, and sometimes much farther.
         let away = |by: i32, image: f32, window: f32| by as f32 * (image + window) / 200.;
         let (dx, dy) = (away(dx, stage.view.image.w, width), away(dy, stage.view.image.h, height));
         stage.send(Command::Wheel { dx, dy, ctrl: false });
-        let (image, zoom) = (stage.view.image, stage.view.scale);
-        let seen = |start: f32, size: f32, low: f32, high: f32| (start.max(low), (start + size).min(high));
+        // Rounded to the screen's pixels, the image's pixels aren't quite square.
+        let image = stage.view.image;
+        let (across, down) = (image.w / stage.view.width as f32, image.h / stage.view.height as f32);
+        // The nearest edge of the image when it's out of sight.
+        let seen = |start: f32, size: f32, low: f32, high: f32| {
+            let end = start + size;
+            if end <= low { (end, end) } else if start >= high { (start, start) } else { (start.max(low), end.min(high)) }
+        };
         let (x, y) = (seen(image.x, image.w, 0., width), seen(image.y, image.h, 52., height));
-        if x.0 >= x.1 || y.0 >= y.1 {
-            cx.collect("out of sight");
-            return;
-        }
-        cx.collect(if image.w > width || image.h > height { "close" } else { "whole" });
+        cx.collect(if x.0 >= x.1 || y.0 >= y.1 { "out of sight" } else if image.w > width || image.h > height { "close" } else { "whole" });
         stage.layer(pw, ph, &picture(pw, ph, 5), None);
         let output = stage.editor.output().unwrap();
         let shape = output.document.shapes[0].clone();
         let Kind::Image { rect, .. } = shape.kind else { panic!("no picture") };
         let middle = output.orient.fwd(pt(rect.x + rect.w / 2., rect.y + rect.h / 2.)).unwrap().unwrap();
-        let (cx_, cy) = (((x.0 + x.1) / 2. - image.x) / zoom, ((y.0 + y.1) / 2. - image.y) / zoom);
+        let (cx_, cy) = (((x.0 + x.1) / 2. - image.x) / across, ((y.0 + y.1) / 2. - image.y) / down);
         prop_assert!((middle.x - cx_).abs() <= 1.01 && (middle.y - cy).abs() <= 1.01, "{middle:?} for {cx_} {cy}");
         prop_assert_eq!((stage.view.tool, stage.view.selected), (Tool::Select, Some(0)));
     })
     .cover("close", 20.)
     .cover("whole", 20.)
+    .cover("out of sight", 5.)
     .check();
+}
+
+#[test]
+fn a_picture_pasted_beside_an_image_out_of_sight_touches_its_edge() {
+    // 116 x 148 points on the screen, so its pixels aren't square.
+    let mut stage = Stage::blank(93, 118);
+    stage.send(Command::Viewport { width: 900., height: 700., scale: 1. });
+    stage.act(Action::Zoom { direction: 1 });
+    stage.send(Command::Wheel { dx: -508., dy: 0., ctrl: false });
+    assert_eq!(stage.view.image, Rect { x: -116., y: 344., w: 116., h: 148. });
+    stage.layer(1, 1, &picture(1, 1, 5), None);
+    let Kind::Image { rect, .. } = stage.document().shapes[0].kind else { panic!("no picture") };
+    assert_eq!((rect.x, rect.y), (93., 59.));
 }
 
 #[tear_pbt::test]

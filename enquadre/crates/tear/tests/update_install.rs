@@ -145,6 +145,7 @@ fn after_one_failure_a_whole_version_is_installed() {
         if let Action::Fail { error } = &end {
             prop_assert!(!error.is_empty());
         }
+        prop_assert!(machine.has_whole_license(), "{:?}", machine.files);
         if !machine.is_cleanup_broken {
             prop_assert_eq!(machine.leftovers(), Vec::<&String>::new());
         }
@@ -186,7 +187,7 @@ fn no_number_of_failures_loses_the_old_version() {
 
 #[tear_pbt::test]
 fn a_killed_update_leaves_a_whole_version_and_the_next_one_works() {
-    property(gens::tuple((tidy_scene(), gens::usize_range(0..=999))), |cx, (scene, steps)| {
+    property(gens::tuple((tidy_scene(), gens::usize_range(0..=999), bool::arbitrary())), |cx, (scene, steps, is_halfway)| {
         let steps = steps % (actions(&scene).len() + 1);
         let mut machine = Machine::new(scene.clone());
         let mut installer = machine.installer();
@@ -198,7 +199,13 @@ fn a_killed_update_leaves_a_whole_version_and_the_next_one_works() {
             let reply = machine.run(&action, None);
             action = installer.next(&reply).unwrap();
         }
+        // Also in the middle of a step.
+        if is_halfway && !is_final(&action) {
+            cx.collect("killed halfway");
+            machine.run(&action, Some(Fault::Halfway));
+        }
         cx.collect(if is_final(&action) { "over" } else { "killed" });
+        prop_assert!(machine.has_whole_license(), "{:?}", machine.files);
         if scene.kind == Kind::Portable {
             // Windows has no way to swap three files in one step.
             prop_assert!(machine.is_new() || machine.lost().is_empty(), "{:?}", machine.files);
@@ -215,6 +222,7 @@ fn a_killed_update_leaves_a_whole_version_and_the_next_one_works() {
         }
     })
     .cover("killed", 20.)
+    .cover("killed halfway", 10.)
     .runs(200)
     .check();
 }
@@ -352,6 +360,50 @@ fn the_app_that_was_set_aside_starts_from_there() {
     })
     .cover("set aside", 30.)
     .runs(40)
+    .check();
+}
+
+/// The folder of the app may be full of other files, with names much like those of an update. A start
+/// touches only what an update leaves, and never the app that runs.
+#[tear_pbt::test]
+fn a_start_leaves_other_files_alone() {
+    let names = gens::constant_from([
+        "Enquadre.exe", "Enquadre.exe.old", "Enquadre.exe.new", "Enquadre.exe.old.old", "enquadre_core.dll", "enquadre_core.dll.old", "enquadre_core.dll.new",
+        "ENQUADRE_CORE.DLL.OLD", "vcruntime140.dll", "vcruntime140.dll.old", "vcruntime140.dll.new", "vcruntime140.dll.old.txt", "other.dll.old", "Enquadre",
+        "LICENSE", "LICENSE.txt.old", ".enquadre-update-", ".enquadre-update-1f", ".enquadre-update-漢 \"x", ".enquadre-updates", "enquadre-update-1f", "x.enquadre-update-1f",
+        ".enquadre", ".Enquadre-Update-1f", "..", "a b", "",
+    ]);
+    let kinds = gens::constant_from([Kind::Portable, Kind::Tar, Kind::App]);
+    property(gens::tuple((kinds, gens::vec(names, 0..=12), bool::arbitrary())), |cx, (kind, names, is_there)| {
+        let site = Machine::new(Scene::plain(kind)).site;
+        let names: Vec<String> = names.into_iter().map(String::from).collect();
+        for folder in site.staging_folders().unwrap() {
+            let steps = site.tidy(&folder, &names, is_there).unwrap();
+            cx.collect(if steps.is_empty() { "nothing to do" } else { "something to do" });
+            for step in steps {
+                let touched = |action: &Action| match action {
+                    Action::Remove { path } => vec![path.clone()],
+                    Action::Rename { from, to } => vec![from.clone(), to.clone()],
+                    other => panic!("{other:?}"),
+                };
+                let is_removed = matches!(step.action, Action::Remove { .. });
+                for path in touched(&step.action).into_iter().chain(step.undo.iter().flat_map(touched)) {
+                    let name = path.strip_prefix(&*folder).unwrap_or_else(|| panic!("{path} is not in {folder}")).trim_start_matches(['/', '\\']);
+                    let low = name.to_lowercase();
+                    let is_staging = name.starts_with(".enquadre-update-");
+                    let is_library = |end: &str| ["enquadre_core.dll", "vcruntime140.dll"].iter().any(|library| low == format!("{library}{end}"));
+                    let is_backup = low == "enquadre.exe.old" || is_library(".old") || is_library(".new");
+                    let is_in_place = low == "enquadre.exe" || is_library("");
+                    prop_assert!(is_staging || kind == Kind::Portable && (is_backup || is_in_place && !is_removed), "{path}");
+                    prop_assert!(!(is_there && path == site.exe), "the running app is touched");
+                    if is_removed {
+                        prop_assert!(names.iter().any(|name| name.to_lowercase() == low), "{path} isn't there");
+                    }
+                }
+            }
+        }
+    })
+    .cover("something to do", 20.)
     .check();
 }
 
@@ -596,6 +648,29 @@ fn a_tarball_without_a_folder_brings_its_license() {
     let mut machine = Machine::new(Scene { is_loose: true, ..Scene::plain(Kind::Tar) });
     install(&mut machine, &Faults::new());
     assert!(machine.is_new() && machine.files.values().any(|text| text == "new license"), "{:?}", machine.files);
+}
+
+/// Neither a kill nor a full disk leaves half a license.
+#[test]
+fn a_license_comes_whole() {
+    for kind in [Kind::Portable, Kind::Tar] {
+        let scene = Scene::plain(kind);
+        for step in 0..actions(&scene).len() - 1 {
+            let mut machine = Machine::new(scene.clone());
+            install(&mut machine, &Faults::from([(step, Fault::Halfway)]));
+            assert!(machine.has_whole_license(), "step {step}: {:?}", machine.files);
+        }
+    }
+}
+
+/// An empty license in the package is no reason to lose the one that is there.
+#[test]
+fn an_empty_license_replaces_nothing() {
+    for kind in [Kind::Portable, Kind::Tar] {
+        let mut machine = Machine::new(Scene { license: Thing::Empty, ..Scene::plain(kind) });
+        install(&mut machine, &Faults::default());
+        assert!(machine.has_whole_license(), "{:?}", machine.files);
+    }
 }
 
 #[test]

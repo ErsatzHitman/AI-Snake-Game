@@ -1,0 +1,931 @@
+/// JPEG files that other programs open although something is wrong with them: they end too early, have
+/// damaged pixel data or stray bytes between their parts. `image` refuses these, so this reads the
+/// frequencies as far as they make sense and writes them to a plain file for it.
+namespace render
+
+/// A Huffman table.
+priv struct Codes {
+    /// The first code of each length, how many there are, and where their symbols start.
+    first: [u32; 17]
+    count: [u32; 17]
+    from: [u64; 17]
+    symbols: Vec<u8>
+    /// The length and the symbol for each start of 9 bits, or 0 when the code is longer.
+    short: Vec<u32>
+}
+
+priv fn Codes.empty() -> Codes { Codes { first: [0; 17], count: [0; 17], from: [0; 17], symbols: [], short: [] } }
+
+/// Bits of pixel data, highest first. The data has 8 spare bytes, which are not part of `len` bits.
+@derive(Copy)
+priv struct BitReader {
+    data: [u8]
+    at: u64
+    len: u64
+    progressive: bool
+}
+
+/// The next `n` bits, at most 16. Zeros follow the end.
+@inline
+priv fn BitReader.peek(r: BitReader, n: u32) -> u32 {
+    if n == 0 || r.at >= r.len { return 0 }
+    (std.bytes.load_u32_be(r.data, r.at / 8) << (r.at % 8).to_u32()) >> (32 - n)
+}
+
+@inline
+priv fn BitReader.take(mut r: BitReader, n: u32) -> u32 {
+    let v = r.peek(n)
+    r.at += n.to_u64()
+    v
+}
+
+/// The next symbol, or `None` at the end. A code that the table doesn't have ends a scan of a
+/// progressive file. Elsewhere it reads as a 0 of 17 bits, as in other programs: what follows often
+/// makes sense again.
+priv fn BitReader.symbol(mut r: BitReader, codes: view Codes) -> Option<u32> {
+    if codes.short.is_empty() { return .None }
+    let bits = r.peek(16)
+    let quick = codes.short[(bits >> 7).to_u64()]
+    if quick > 0 {
+        r.at += (quick >> 8).to_u64()
+        return if r.at > r.len { .None } else { .Some(quick & 255) }
+    }
+    for len in 10u64..17 {
+        let code = bits >> (16 - len.to_u32())
+        if code >= codes.first[len] && code - codes.first[len] < codes.count[len] {
+            r.at += len
+            return if r.at > r.len { .None } else { .Some(codes.symbols[codes.from[len] + (code - codes.first[len]).to_u64()].to_u32()) }
+        }
+    }
+    r.at += 17
+    if r.at > r.len || r.progressive { .None } else { .Some(0) }
+}
+
+@inline
+priv fn power(n: u32) -> i32 { (1u32 << n).to_i32() }
+
+/// A number of `size` bits. Those that start with a 0 are negative.
+@inline
+priv fn BitReader.number(mut r: BitReader, size: u32) -> i32 {
+    let v = r.take(size).to_i32()
+    if size > 0 && v < power(size - 1) { v - power(size) + 1 } else { v }
+}
+
+/// One color plane.
+priv struct Plane {
+    id: u8
+    across: u32
+    down: u32
+    table: u64
+    /// How to scale its frequencies, from its first scan on.
+    scale: Vec<u32>
+    /// 64 frequencies for each block, in the order of the file.
+    blocks: Vec<i16>
+    /// Blocks in a row, and the blocks that show.
+    row: u64
+    wide: u64
+    high: u64
+    /// Color of the last block read.
+    last: i32
+    /// How many low bits of each frequency are still to come in a progressive file, or `UNREAD`.
+    missing: [u32; 64]
+    /// How many blocks an unfinished scan of a frequency read, and how many low bits it left.
+    begun: [(u64, u32); 64]
+    /// The frequencies whose first scan was read to the end without a doubt.
+    settled: [bool; 64]
+    /// How often a first scan from this frequency on has come.
+    tries: [u32; 64]
+}
+
+priv struct Jpeg {
+    dc: Vec<Codes>
+    ac: Vec<Codes>
+    scales: Vec<Vec<u32>>
+    planes: Vec<Plane>
+    width: u32
+    height: u32
+    /// Units of all planes together: how many across and down.
+    cols: u64
+    rows: u64
+    /// Units between restart markers, or 0.
+    interval: u64
+    progressive: bool
+    /// Whether planes come in scans of their own.
+    apart: bool
+    /// Whether a scan belongs to the frame.
+    fits: bool
+    /// Segments that say how to read the colors.
+    notes: Vec<u8>
+}
+
+/// What a scan holds, for some of the planes.
+@derive(Copy)
+priv struct Part {
+    plane: u64
+    dc: u64
+    ac: u64
+}
+
+@derive(Copy)
+priv struct Band {
+    from: u64
+    to: u64
+    /// Whether it adds a bit to numbers from earlier scans.
+    refines: bool
+    shift: u32
+}
+
+/// `image` turns a color that is larger than this into another one.
+const LARGEST: u32 = 8191
+
+/// For a frequency that no scan has brought yet.
+const UNREAD: u32 = 16
+
+/// The Huffman tables of the JPEG standard (Annex K.3), for files that leave theirs out, as the
+/// pictures of webcam videos do.
+const USUAL_CODES: [u8; 416] = [
+    0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6,
+    7, 8, 9, 10, 11, 1, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1,
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0,
+    0, 1, 125, 1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129,
+    145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37,
+    38, 39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86,
+    87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133, 134,
+    135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179,
+    180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217,
+    218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 17, 0, 2,
+    1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119, 0, 1, 2, 3, 17, 4, 5, 33, 49, 6,
+    18, 65, 81, 7, 97, 113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177, 193, 9, 35, 51, 82, 240, 21, 98,
+    114, 209, 10, 22, 36, 52, 225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53, 54, 55, 56, 57, 58,
+    67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106,
+    115, 116, 117, 118, 119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152,
+    153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197,
+    198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228, 229, 230, 231, 232, 233, 234, 242,
+    243, 244, 245, 246, 247, 248, 249, 250,
+]
+
+/// The next segment from `at` on, as its marker and the place of its body. Skips what isn't one.
+priv fn jpeg_segment(file: [u8], mut at: u64) -> Option<(u8, u64, u64)> {
+    while at + 4 <= file.len() {
+        let code = file[at + 1]
+        if file[at] != 0xff || code < 0xc0 || code == 0xff || code >= 0xd0 && code <= 0xd8 {
+            at += 1
+            continue
+        }
+        let from = at + 4
+        let end = at + 2 + std.bytes.load_u16_be(file, at + 2).to_u64()
+        if code == 0xd9 { return .None }
+        // Huffman tables with a damaged length would hide what follows.
+        let whole = code != 0xc4 || end + 1 >= file.len() || file[end] == 0xff || end <= from || are_codes(file[from..end])
+        if end >= from && end <= file.len() && whole {
+            at = end
+            return .Some((code, from, end))
+        }
+        at += 2
+    }
+    .None
+}
+
+/// A JPEG that `image` reads, with everything that is left of `file`. Where that stops making sense,
+/// the last color goes on until the next restart marker. `None` when nothing is left.
+priv fn mended_jpeg(file: [u8]) -> Option<Vec<u8>> {
+    if mended_with(file, true) is .Some(out) { return .Some(move out) }
+    // Wrong tables may still show something, and else there is its size.
+    mended_with(file, false)
+}
+
+priv fn mended_with(file: [u8], forget: bool) -> Option<Vec<u8>> {
+    let j = Jpeg {
+        dc: [Codes.empty() for _ in 0u32..4]
+        ac: [Codes.empty() for _ in 0u32..4]
+        scales: [[] for _ in 0u32..4]
+        planes: []
+        width: 0
+        height: 0
+        cols: 0
+        rows: 0
+        interval: 0
+        progressive: false
+        apart: false
+        fits: false
+        notes: []
+    }
+    let any = false
+    // More scans than any program writes would only take time.
+    let scans: u32 = 0
+    let at: u64 = 2
+    let before = at
+    while scans < 256 && jpeg_segment(file, mut at) is .Some((code, from, end)) {
+        let body = file[from..end]
+        if j.progressive { find_codes(file, before, from - 4, forget, mut j) }
+        match code {
+            0xc4 => {
+                if forget && j.progressive && !are_codes(body) { forget_codes(mut j) }
+                read_codes(body, mut j)
+            }
+            0xdb => read_scales(body, mut j)
+            0xc0 | 0xc1 | 0xc2 => {
+                if j.planes.is_empty() {
+                    if !read_frame(body, mut j) { return .None }
+                    j.progressive = code == 0xc2
+                }
+            }
+            0xdd => { if body.len() == 2 { j.interval = std.bytes.load_u16_be(body, 0).to_u64() } }
+            0xe0 | 0xee => { if !any && j.notes.len() < 0xffff { j.notes.push_bytes(file[from - 4..end]) } }
+            0xda => {
+                // A damaged length doesn't matter: the planes say it too.
+                if !body.is_empty() && from + 4 + body[0].to_u64() * 2 < end { at = from + 4 + body[0].to_u64() * 2 }
+                before = at
+                let data = scan_parts(file, mut at)
+                any = read_scan(file, data, body, mut j) || any
+                scans += 1
+                continue
+            }
+            _ => {}
+        }
+        before = at
+    }
+    if !any && (forget || !j.fits) { return .None }
+    if j.progressive {
+        for i in 0..j.planes.len() { smooth(mut j.planes[i]) }
+    }
+    .Some(plain_jpeg(j))
+}
+
+/// Guesses the first frequencies that a progressive file hasn't brought yet from the colors around
+/// each block, as Annex K.8 of the JPEG standard does. Otherwise the picture is made of squares.
+priv fn smooth(mut plane: Plane) {
+    if plane.scale.is_empty() { return }
+    let colors: Vec<i32> = [plane.blocks[i * 64].to_i32() for i in 0..plane.blocks.len() / 64]
+    for y in 0..plane.high {
+        for x in 0..plane.wide {
+            let up = (if y > 0 { y - 1 } else { y }) * plane.row
+            let down = std.num.min(y + 1, plane.high - 1) * plane.row
+            let left: u64 = if x > 0 { x - 1 } else { x }
+            let right = std.num.min(x + 1, plane.wide - 1)
+            let at = y * plane.row
+            let here = colors[at + x]
+            let guesses: [f32; 6] = [
+                0.0
+                0.142356 * (colors[at + left] - colors[at + right]).to_f32()
+                0.142356 * (colors[up + x] - colors[down + x]).to_f32()
+                0.034851 * (colors[up + x] + colors[down + x] - 2 * here).to_f32()
+                0.020266 * (colors[up + left] - colors[up + right] - colors[down + left] + colors[down + right]).to_f32()
+                0.034851 * (colors[at + left] + colors[at + right] - 2 * here).to_f32()
+            ]
+            for k in 1u64..6 {
+                let place = (at + x) * 64 + k
+                let (read, left) = plane.begun[k]
+                let missing = if y * plane.wide + x < read { left } else { plane.missing[k] }
+                if missing == 0 || plane.blocks[place] != 0 { continue }
+                let most = (power(missing) - 1).to_f32()
+                let v = guesses[k] * plane.scale[0].to_f32() / std.num.max(plane.scale[k], 1).to_f32()
+                plane.blocks[place] = v.max(-most).min(most).round().to_i16()
+            }
+        }
+    }
+}
+
+/// Reads Huffman tables with a damaged marker at the end of `from..to`. Those with a damaged body
+/// leave no tables: the scans after them would make no sense with the older ones.
+priv fn find_codes(file: [u8], from: u64, to: u64, forget: bool, mut j: Jpeg) {
+    let at = from
+    while at + 21 <= to {
+        if at + 2 + std.bytes.load_u16_be(file, at + 2).to_u64() == to && are_codes(file[at + 4..to]) {
+            read_codes(file[at + 4..to], mut j)
+            return
+        }
+        if forget && file[at] == 0xff && file[at + 1] == 0xc4 { forget_codes(mut j) }
+        at += 1
+    }
+}
+
+priv fn forget_codes(mut j: Jpeg) {
+    for i in 0u64..4 {
+        j.dc[i] = Codes.empty()
+        j.ac[i] = Codes.empty()
+    }
+}
+
+/// Whether `body` holds Huffman tables and nothing else.
+priv fn are_codes(body: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 17 < body.len() && body[at] & 0xec == 0 {
+        let read = codes_of(body[at + 1..])
+        if read.symbols.is_empty() { return false }
+        at += 17 + read.symbols.len()
+    }
+    at > 0 && at == body.len()
+}
+
+/// Reads Huffman tables. A damaged one ends the segment.
+priv fn read_codes(body: [u8], mut j: Jpeg) {
+    let at: u64 = 0
+    while at + 17 <= body.len() && body[at] & 0xec == 0 {
+        let id = (body[at] & 3).to_u64()
+        let colors = body[at] >> 4 == 0
+        let read = codes_of(body[at + 1..])
+        at += 17 + read.symbols.len()
+        let lost = read.symbols.is_empty()
+        if colors { j.dc[id] = move read } else { j.ac[id] = move read }
+        if lost { return }
+    }
+}
+
+/// Fills in the usual tables for missing ones.
+priv fn add_usual_codes(mut j: Jpeg) {
+    let at: u64 = 0
+    while at < USUAL_CODES.len() {
+        let id = (USUAL_CODES[at] & 3).to_u64()
+        let colors = USUAL_CODES[at] < 16
+        let read = codes_of(USUAL_CODES[at + 1..])
+        at += 17 + read.symbols.len()
+        if colors && j.dc[id].symbols.is_empty() { j.dc[id] = move read } else if !colors && j.ac[id].symbols.is_empty() { j.ac[id] = move read }
+    }
+}
+
+/// A Huffman table from how many codes of each length there are and their symbols. Empty when that
+/// can't be.
+priv fn codes_of(body: [u8]) -> Codes {
+    let table = Codes.empty()
+    table.short = Vec.filled<u32>(512, 0)
+    let total: u64 = 0
+    let code: u32 = 0
+    for len in 1u64..17 {
+        let n = body[len - 1].to_u32()
+        if code + n > 1 << len.to_u32() || 16 + total + n.to_u64() > body.len() { return Codes.empty() }
+        table.first[len] = code
+        table.count[len] = n
+        table.from[len] = total
+        if len <= 9 {
+            let spare = 9 - len.to_u32()
+            for i in 0..n {
+                let entry = (len.to_u32() << 8) | body[16 + total + i.to_u64()].to_u32()
+                for low in 0u32..1 << spare { table.short[(((code + i) << spare) | low).to_u64()] = entry }
+            }
+        }
+        code = (code + n) << 1
+        total += n.to_u64()
+    }
+    table.symbols = body[16..16 + total].to_vec()
+    table
+}
+
+/// Reads how much each frequency was scaled down.
+priv fn read_scales(body: [u8], mut j: Jpeg) {
+    let at: u64 = 0
+    while at < body.len() && body[at] & 0xec == 0 {
+        let wide = body[at] >> 4 == 1
+        let size: u64 = if wide { 128 } else { 64 }
+        if at + 1 + size > body.len() { return }
+        j.scales[(body[at] & 3).to_u64()] = [
+            if wide { std.bytes.load_u16_be(body, at + 1 + i * 2).to_u32() } else { body[at + 1 + i].to_u32() }
+            for i in 0u64..64
+        ]
+        at += 1 + size
+    }
+}
+
+/// Whether a header has damage that `image` doesn't notice and that gives wrong colors.
+priv fn has_odd_headers(file: [u8]) -> bool {
+    let progressive = false
+    let at: u64 = 2
+    while jpeg_segment(file, mut at) is .Some((code, from, end)) {
+        let body = file[from..end]
+        if code == 0xc2 { progressive = true }
+        if code == 0xda {
+            if !progressive { return false }
+            // Colors come alone, and only they come for several planes at once.
+            if body.len() > 3 && (body[body.len() - 3] == 0 || body[0] > 1) && body[body.len() - 3] | body[body.len() - 2] > 0 { return true }
+        }
+        let i: u64 = 0
+        while code == 0xdb && i < body.len() && body[i] & 0xec == 0 {
+            let size: u64 = if body[i] >> 4 == 1 { 128 } else { 64 }
+            if i + 1 + size > body.len() { break }
+            let scale: Vec<u32> = [
+                if size == 128 { std.bytes.load_u16_be(body, i + 1 + k * 2).to_u32() } else { body[i + 1 + k].to_u32() }
+                for k in 0u64..64
+            ]
+            // No program is much coarser with the color of a block than with what is next to it.
+            let near = scale[1]
+            for k in 2u64..10 { near = std.num.min(near, scale[k]) }
+            if scale[0] > std.num.max(near, 1) * 4 { return true }
+            for v in scale { if v > LARGEST { return true } }
+            i += 1 + size
+        }
+    }
+    false
+}
+
+/// Reads the size of the picture and its planes. False when `image` couldn't show it anyway.
+priv fn read_frame(body: [u8], mut j: Jpeg) -> bool {
+    if body.len() < 6 || body[0] != 8 { return false }
+    let count = body[5].to_u64()
+    j.height = std.bytes.load_u16_be(body, 1).to_u32()
+    j.width = std.bytes.load_u16_be(body, 3).to_u32()
+    let pixels = j.width.to_u64() * j.height.to_u64()
+    if pixels == 0 || pixels > MAX_DECODED || count == 0 || count > 4 || body.len() < 6 + count * 3 { return false }
+    let across: u32 = 1
+    let down: u32 = 1
+    // Blocks of each plane in a unit.
+    let sizes: Vec<(u32, u32)> = []
+    for i in 0..count {
+        let (a, d) = ((body[7 + i * 3] >> 4).to_u32(), (body[7 + i * 3] & 15).to_u32())
+        let fits = a > 0 && a <= 4 && d > 0 && d <= 4
+        if body[8 + i * 3] > 3 || i == 0 && !fits { return false }
+        sizes.push(if fits { (a, d) } else { (1, 1) })
+        across = std.num.max(across, sizes[i].0)
+        down = std.num.max(down, sizes[i].1)
+    }
+    if sizes.view_of().any({ s => across % s.0 + down % s.1 > 0 }) {
+        // `image` has no such sizes, and damage made them. The first plane is the finest.
+        across = sizes[0].0
+        down = sizes[0].1
+        for i in 1..count { if across % sizes[i].0 + down % sizes[i].1 > 0 { sizes[i] = (1, 1) } }
+    }
+    let ids = plane_names(body[6..6 + count * 3])
+    j.cols = share(j.width, across * 8).to_u64()
+    j.rows = share(j.height, down * 8).to_u64()
+    for i in 0..count {
+        let (a, d) = sizes[i]
+        let row = j.cols * a.to_u64()
+        j.planes.push(Plane {
+            id: ids[i]
+            across: a
+            down: d
+            table: body[8 + i * 3].to_u64()
+            scale: []
+            blocks: Vec.filled<i16>(row * j.rows * d.to_u64() * 64, 0)
+            row
+            wide: share(j.width * a, across * 8).to_u64()
+            high: share(j.height * d, down * 8).to_u64()
+            last: 0
+            missing: [UNREAD; 64]
+            begun: [(0, 0); 64]
+            settled: [false; 64]
+            tries: [0; 64]
+        })
+    }
+    true
+}
+
+/// The names of the planes in a frame. When damage gave two the same one, the usual names that fit
+/// best.
+priv fn plane_names(planes: [u8]) -> Vec<u8> {
+    let names: Vec<u8> = [planes[i * 3] for i in 0..planes.len() / 3]
+    let twice = false
+    for i in 0..names.len() { for k in 0..i { twice = twice || names[k] == names[i] } }
+    if !twice { return names }
+    let best: [u8; 4] = [1, 2, 3, 4]
+    let most: u64 = 0
+    for usual in [best, [0, 1, 2, 3], [82, 71, 66, 65]] {
+        let same: u64 = 0
+        for i in 0..names.len() { if names[i] == usual[i] { same += 1 } }
+        if same > most {
+            best = usual
+            most = same
+        }
+    }
+    best[..names.len()].to_vec()
+}
+
+/// Whether another segment starts at the marker at `at`. Otherwise damage made it.
+priv fn ends_scan(file: [u8], at: u64) -> bool {
+    if at + 4 > file.len() { return false }
+    let from = at + 4
+    let end = at + 2 + std.bytes.load_u16_be(file, at + 2).to_u64()
+    if end <= from || end > file.len() { return false }
+    match file[at + 1] {
+        0xc4 => are_codes(file[from..end])
+        0xda => end - from == 4 + file[from].to_u64() * 2
+        0xdb => (end - from) % 65 == 0 || (end - from) % 129 == 0
+        0xdd => end - from == 2
+        0xd8 => file[at + 2] == 0xff
+        x if x == 0xfe || x >= 0xe0 && x < 0xf0 => end + 1 < file.len() && file[end] == 0xff
+        _ => false
+    }
+}
+
+/// The stretches of pixel data from `at` on that restart markers separate, each with its number.
+/// Leaves `at` at the next other marker.
+priv fn scan_parts(file: [u8], mut at: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let number: u64 = 0
+    let start = at
+    let open = true
+    let doubtful = false
+    let end = last_marker(file, 0xd9)
+    while at + 1 < file.len() {
+        let code = file[at + 1]
+        // Any other byte below 0xc0 was a zero before the damage.
+        if file[at] != 0xff || code < 0xc0 || code == 0xff {
+            at += 1
+            continue
+        }
+        if !(code >= 0xd0 && code <= 0xd7) {
+            if ends_scan(file, at) || at + 1 == end { break }
+            at += 1
+            continue
+        }
+        // How many parts further this marker is. It has only the last three bits of its number.
+        let step = (code.to_u64() + 8 - number % 8) % 8 + 1
+        if doubtful && step > 5 {
+            // The last marker wasn't one, or not the one it seemed.
+            number = number + step - 8
+            open = true
+            doubtful = false
+        } else {
+            if open { out.push((start, at, number)) }
+            // One that goes back isn't one: nothing is read up to the next.
+            open = step < 6
+            if open {
+                // One or two markers may be lost.
+                number += if step < 4 { step } else { 1 }
+                doubtful = step > 1
+            }
+        }
+        at += 2
+        start = at
+    }
+    if open { out.push((start, if at + 1 < file.len() { at } else { file.len() }, number)) }
+    out
+}
+
+/// Reads a scan. Says whether any of it made sense.
+priv fn read_scan(file: [u8], data: [(u64, u64, u64)], header: [u8], mut j: Jpeg) -> bool {
+    let count: u64 = if header.is_empty() { 0 } else { header[0].to_u64() }
+    if count == 0 || count > j.planes.len() || header.len() < 4 + count * 2 { return false }
+    let parts: Vec<Part> = []
+    for i in 0..count {
+        let found = for p in 0..j.planes.len() {
+            if j.planes[p].id == header[1 + i * 2] { break p }
+        } else { return false }
+        let tables = header[2 + i * 2]
+        if parts.view_of().any({ p => p.plane == found }) { return false }
+        parts.push(Part { plane: found, dc: ((tables >> 4) & 3).to_u64(), ac: (tables & 3).to_u64() })
+    }
+    let last = header[3 + count * 2]
+    let band = if j.progressive {
+        Band { from: header[1 + count * 2].to_u64(), to: header[2 + count * 2].to_u64(), refines: last >> 4 > 0, shift: (last & 15).to_u32() }
+    } else {
+        Band { from: 0, to: 63, refines: false, shift: 0 }
+    }
+    // Colors come alone in progressive files, and only they come for several planes at once.
+    if j.progressive && (band.from == 0 || count > 1) {
+        band.from = 0
+        band.to = 0
+    }
+    if band.to > 63 || band.from > band.to || band.shift > 13 { return false }
+    j.fits = true
+    let colors = band.from == 0 && !band.refines
+    for p in parts {
+        if j.scales[j.planes[p.plane].table].is_empty() { return false }
+        // The same may come again after a damaged scan.
+        let settled = !band.refines
+        for k in band.from..band.to + 1 { settled = settled && j.planes[p.plane].settled[k] }
+        // Each try takes time.
+        if settled || !band.refines && j.planes[p.plane].tries[band.from] > 2 { return false }
+        // More bits make sense only for what was read to the end.
+        for k in band.from..band.to + 1 {
+            if band.refines && j.planes[p.plane].missing[k] != (last >> 4).to_u32() { return false }
+        }
+    }
+    let alone = count == 1
+    if !colors && !band.refines { forget_band(mut j.planes[parts[0].plane], band) }
+    for p in parts {
+        if !band.refines { j.planes[p.plane].tries[band.from] += 1 }
+        if colors || j.planes[p.plane].scale.is_empty() { j.planes[p.plane].scale = j.scales[j.planes[p.plane].table].clone() }
+    }
+    if colors && (alone || count < j.planes.len()) { j.apart = true }
+    if !j.progressive { add_usual_codes(mut j) }
+    let first = parts[0].plane
+    let (cols, rows): (u64, u64) = if alone { (j.planes[first].wide, j.planes[first].high) } else { (j.cols, j.rows) }
+    let units = cols * rows
+    // The blocks of a unit: which part, and how far across and down.
+    let blocks: Vec<(u64, u64, u64)> = []
+    for i in 0..count {
+        let plane = j.planes[parts[i].plane]
+        let (across, down): (u32, u32) = if alone { (1, 1) } else { (plane.across, plane.down) }
+        for y in 0..down {
+            for x in 0..across { blocks.push((i, x.to_u64(), y.to_u64())) }
+        }
+    }
+    let any = false
+    // Whether nothing but filling bits is left over anywhere.
+    let clean = true
+    let unit: u64 = 0
+    for (from, to, number) in data {
+        let start = if j.interval > 0 { number * j.interval } else { unit }
+        if start < unit || start >= units { break }
+        if colors { fill_units(mut j, parts, blocks, cols, unit, start) }
+        unit = start
+        let stop = if j.interval > 0 { std.num.min(start + j.interval, units) } else { units }
+        let bytes = unstuffed(file[from..to])
+        let bits = BitReader { data: bytes.view_of(), at: 0, len: (bytes.len() - 8) * 8, progressive: j.progressive }
+        let last: [i32; 4] = [0; 4]
+        // Blocks to come without anything new.
+        let empty: u32 = 0
+        while unit < stop {
+            let read: u64 = 0
+            for (i, x, y) in blocks {
+                let part = parts[i]
+                let at = block_place(j.planes[part.plane], alone, unit, cols, x, y) * 64
+                let block = j.planes[part.plane].blocks.slice_mut(at, at + 64)
+                let ok = if !j.progressive {
+                    read_block(mut bits, mut block, mut last[i], j.dc[part.dc], j.ac[part.ac])
+                } else if band.from == 0 {
+                    read_color(mut bits, mut block, mut last[i], j.dc[part.dc], band)
+                } else {
+                    read_band(mut bits, mut block, mut empty, j.ac[part.ac], band)
+                }
+                if colors { j.planes[part.plane].last = last[i] * power(band.shift) }
+                if !ok {
+                    // The start of a block is worth showing too.
+                    for v in block { any = any || v != 0 }
+                    break
+                }
+                read += 1
+            }
+            any = any || read > 0 || colors
+            if read < blocks.len() {
+                if colors { fill_blocks(mut j, parts, blocks[read..], cols, unit) }
+                break
+            }
+            unit += 1
+        }
+        clean = clean && unit == stop && bits.at + 8 > bits.len
+        if j.interval > 0 && !colors { unit = stop }
+    }
+    for p in parts {
+        for k in band.from..band.to + 1 {
+            j.planes[p.plane].settled[k] = clean && unit == units || band.refines
+            if unit == units { j.planes[p.plane].missing[k] = band.shift } else { j.planes[p.plane].begun[k] = (unit, band.shift) }
+        }
+    }
+    if colors { fill_units(mut j, parts, blocks, cols, unit, units) }
+    any
+}
+
+/// Clears what a damaged scan brought, before the same comes again.
+priv fn forget_band(mut plane: Plane, band: Band) {
+    if plane.missing[band.from] == UNREAD && plane.begun[band.from].0 == 0 { return }
+    for i in 0..plane.blocks.len() / 64 {
+        for k in band.from..band.to + 1 { plane.blocks[i * 64 + k] = 0 }
+    }
+}
+
+/// Which block of a plane is at `(x, y)` in a unit, in a scan with `cols` units across.
+@inline
+priv fn block_place(plane: view Plane, alone: bool, unit: u64, cols: u64, x: u64, y: u64) -> u64 {
+    if alone { return unit / cols * plane.row + unit % cols }
+    (unit / cols * plane.down.to_u64() + y) * plane.row + unit % cols * plane.across.to_u64() + x
+}
+
+/// Gives units `from..to` the color of the last one that could be read.
+priv fn fill_units(mut j: Jpeg, parts: [Part], blocks: [(u64, u64, u64)], cols: u64, from: u64, to: u64) {
+    for unit in from..to { fill_blocks(mut j, parts, blocks, cols, unit) }
+}
+
+/// Gives these blocks of a unit the last color of their plane.
+priv fn fill_blocks(mut j: Jpeg, parts: [Part], blocks: [(u64, u64, u64)], cols: u64, unit: u64) {
+    for (i, x, y) in blocks {
+        let color = bounded(j.planes[parts[i].plane].last)
+        let at = block_place(j.planes[parts[i].plane], parts.len() == 1, unit, cols, x, y) * 64
+        let block = j.planes[parts[i].plane].blocks.slice_mut(at, at + 64)
+        for k in 0u64..64 { block[k] = 0 }
+        block[0] = color
+    }
+}
+
+@inline
+priv fn bounded(v: i32) -> i16 { std.num.clamp(v, -32768, 32767).to_i16() }
+
+/// A block of a file that isn't progressive. False when it doesn't make sense.
+priv fn read_block(mut bits: BitReader, mut block: [i16], mut last: i32, dc: view Codes, ac: view Codes) -> bool {
+    let .Some(size) = bits.symbol(dc) else { return false }
+    // A number that can't be is damage. The rest often makes sense again after a while.
+    last = std.num.clamp(last + bits.number(if size > 11 { 0 } else { size }), -32768, 32767)
+    for k in 0u64..64 { block[k] = 0 }
+    block[0] = bounded(last)
+    let k: u64 = 1
+    while k < 64 {
+        let .Some(symbol) = bits.symbol(ac) else { return false }
+        let size = symbol & 15
+        if size == 0 && symbol < 0xf0 { break }
+        k += (symbol >> 4).to_u64()
+        if size > 0 && k < 64 { block[k] = bounded(bits.number(size)) }
+        k += 1
+    }
+    bits.at <= bits.len
+}
+
+/// A block's color in a progressive file, or one more bit of it.
+priv fn read_color(mut bits: BitReader, mut block: [i16], mut last: i32, dc: view Codes, band: Band) -> bool {
+    if band.refines {
+        if bits.take(1) == 1 { block[0] = block[0] | power(band.shift).to_i16() }
+        return bits.at <= bits.len
+    }
+    let .Some(size) = bits.symbol(dc) else { return false }
+    if size > 11 { return false }
+    last = std.num.clamp(last + bits.number(size), -32768, 32767)
+    block[0] = bounded(last * power(band.shift))
+    bits.at <= bits.len
+}
+
+/// Some frequencies of a block in a progressive file, or one more bit of them.
+priv fn read_band(mut bits: BitReader, mut block: [i16], mut empty: u32, ac: view Codes, band: Band) -> bool {
+    if empty > 0 && !band.refines {
+        empty -= 1
+        return true
+    }
+    let bit = power(band.shift)
+    let k = band.from
+    while empty == 0 && k <= band.to {
+        let .Some(symbol) = bits.symbol(ac) else { return false }
+        let run = symbol >> 4
+        let size = symbol & 15
+        if size == 0 && run < 15 {
+            empty = (1u32 << run) + bits.take(run)
+            break
+        }
+        if size > 10 || band.refines && size > 1 { return false }
+        let v = if !band.refines { bits.number(size) * bit } else if size == 0 { 0 } else if bits.take(1) == 1 { bit } else { -bit }
+        if band.refines {
+            // The run counts only numbers that are still 0.
+            while k <= band.to {
+                if block[k] != 0 {
+                    refine(mut bits, mut block[k], bit)
+                } else if run == 0 {
+                    break
+                } else {
+                    run -= 1
+                }
+                k += 1
+            }
+        } else {
+            k += run.to_u64()
+        }
+        if k > band.to { return bits.at <= bits.len && band.refines && size == 0 }
+        if size > 0 { block[k] = bounded(v) }
+        k += 1
+    }
+    if empty > 0 {
+        if band.refines {
+            while k <= band.to {
+                if block[k] != 0 { refine(mut bits, mut block[k], bit) }
+                k += 1
+            }
+        }
+        empty -= 1
+    }
+    bits.at <= bits.len
+}
+
+@inline
+priv fn refine(mut bits: BitReader, mut v: i16, bit: i32) {
+    if bits.take(1) == 0 || v.to_i32() & bit != 0 { return }
+    v = bounded(if v > 0 { v.to_i32() + bit } else { v.to_i32() - bit })
+}
+
+/// Pixel data without the byte after each 0xff, and with 8 spare bytes.
+priv fn unstuffed(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 8)
+    let i: u64 = 0
+    while i < data.len() {
+        out.push(data[i])
+        // More than one 0xff counts as one.
+        while data[i] == 0xff && i + 1 < data.len() && data[i + 1] == 0xff { i += 1 }
+        i += if data[i] == 0xff { 2 } else { 1 }
+    }
+    out.push_bytes([0; 8])
+    out
+}
+
+/// Pixel data being written: a zero byte follows each 0xff, which would start a marker otherwise.
+priv struct BitWriter {
+    out: Vec<u8>
+    held: u64
+    used: u32
+}
+
+@inline
+priv fn BitWriter.put(mut w: BitWriter, bits: u32, len: u32) {
+    w.held = (w.held << len) | bits.to_u64()
+    w.used += len
+    while w.used >= 8 {
+        w.used -= 8
+        let byte = (w.held >> w.used).to_u8()
+        w.out.push(byte)
+        if byte == 255 { w.out.push(0) }
+    }
+    w.held = w.held & 0xff
+}
+
+/// Writes the size of `v` with `code`, then its bits.
+@inline
+priv fn BitWriter.number(mut w: BitWriter, run: u32, v: i32, color: bool) {
+    let size = 32 - v.abs().to_u32().leading_zeros()
+    if color { w.put(size, 4) } else { w.put_symbol((run << 4) | size) }
+    let bits = if v < 0 { v - 1 + power(size) } else { v }
+    if size > 0 { w.put(bits.to_u32(), size) }
+}
+
+/// The table for frequencies has 254 codes of 8 bits and two of 9.
+@inline
+priv fn BitWriter.put_symbol(mut w: BitWriter, symbol: u32) {
+    if symbol < 254 { w.put(symbol, 8) } else { w.put(symbol + 254, 9) }
+}
+
+/// The frequencies as a file that isn't progressive.
+priv fn plain_jpeg(j: view Jpeg) -> Vec<u8> {
+    let count = j.planes.len()
+    let w = BitWriter { out: [0xff, 0xd8], held: 0, used: 0 }
+    w.out.push_bytes(j.notes)
+    for i in 0..count {
+        w.out.push_bytes([0xff, 0xdb, 0, 131, 0x10 | i.to_u8()])
+        for k in 0u64..64 {
+            // A plane that never came is even.
+            let v = if j.planes[i].scale.is_empty() { 1 } else { std.num.clamp(j.planes[i].scale[k], 1, LARGEST) }
+            w.out.push_bytes([(v >> 8).to_u8(), v.to_u8()])
+        }
+    }
+    w.out.push_bytes([0xff, 0xc1, 0, (8 + count * 3).to_u8(), 8, (j.height >> 8).to_u8(), j.height.to_u8(), (j.width >> 8).to_u8(), j.width.to_u8(), count.to_u8()])
+    for i in 0..count { w.out.push_bytes([j.planes[i].id, ((j.planes[i].across << 4) | j.planes[i].down).to_u8(), i.to_u8()]) }
+    w.out.push_bytes([0xff, 0xc4, 0, 31, 0, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    for v in 0u8..12 { w.out.push(v) }
+    w.out.push_bytes([0xff, 0xc4, 1, 19, 0x10, 0, 0, 0, 0, 0, 0, 0, 254, 2, 0, 0, 0, 0, 0, 0, 0])
+    for v in 0u32..256 { w.out.push(v.to_u8()) }
+    if j.apart {
+        for i in 0..count {
+            write_scan_header(mut w, j, i, i + 1)
+            let last: i32 = 0
+            for y in 0..j.planes[i].high {
+                for x in 0..j.planes[i].wide { write_block(mut w, j.planes[i], y * j.planes[i].row + x, mut last) }
+            }
+            while w.used > 0 { w.put(1, 1) }
+        }
+    } else {
+        write_scan_header(mut w, j, 0, count)
+        let last: [i32; 4] = [0; 4]
+        for unit in 0..j.cols * j.rows {
+            for i in 0..count {
+                for y in 0..j.planes[i].down.to_u64() {
+                    for x in 0..j.planes[i].across.to_u64() {
+                        write_block(mut w, j.planes[i], block_place(j.planes[i], false, unit, j.cols, x, y), mut last[i])
+                    }
+                }
+            }
+        }
+        while w.used > 0 { w.put(1, 1) }
+    }
+    w.out.push_bytes([0xff, 0xd9])
+    w.out
+}
+
+priv fn write_scan_header(mut w: BitWriter, j: view Jpeg, from: u64, to: u64) {
+    w.out.push_bytes([0xff, 0xda, 0, (6 + (to - from) * 2).to_u8(), (to - from).to_u8()])
+    for i in from..to { w.out.push_bytes([j.planes[i].id, 0]) }
+    w.out.push_bytes([0, 63, 0])
+}
+
+/// Numbers outside what a file can hold come from damage.
+priv fn write_block(mut w: BitWriter, plane: view Plane, at: u64, mut last: i32) {
+    let block = plane.blocks[at * 64..at * 64 + 64]
+    let scale: u32 = if plane.scale.is_empty() { 1 } else { std.num.clamp(plane.scale[0], 1, LARGEST) }
+    let most = std.num.min(LARGEST / scale, 1023).to_i32()
+    let color = std.num.clamp(block[0].to_i32(), -most - 1, most)
+    w.number(0, color - last, true)
+    last = color
+    let run: u32 = 0
+    for k in 1u64..64 {
+        if block[k] == 0 {
+            run += 1
+            continue
+        }
+        while run > 15 {
+            w.put_symbol(0xf0)
+            run -= 16
+        }
+        w.number(run, std.num.clamp(block[k].to_i32(), -1023, 1023), false)
+        run = 0
+    }
+    if run > 0 { w.put_symbol(0) }
+}
+
+/// Where the last marker of this kind is, or 0.
+priv fn last_marker(file: [u8], code: u8) -> u64 {
+    let at = file.len()
+    while at > 1 {
+        at -= 1
+        if file[at] == code && file[at - 1] == 0xff { return at }
+    }
+    0
+}
+
+/// `file` with the end marker that it lacks.
+priv fn ended_jpeg(file: [u8]) -> Vec<u8> {
+    let out = file.to_vec()
+    out.push(0xff)
+    out.push(0xd9)
+    out
+}

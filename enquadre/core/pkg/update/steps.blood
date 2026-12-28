@@ -74,7 +74,6 @@ pub enum Action {
     /// Exchange two folders in one step (`renamex_np` with `RENAME_SWAP`). `Denied` when the user
     /// lacks permission.
     SwapFolders { a: str, b: str }
-    Copy { from: str, to: str }
     /// Delete a file or a folder with all it holds, if there.
     Remove { path: str }
     /// The update is in place: start `launch` and exit.
@@ -159,7 +158,7 @@ priv enum Step {
     TarPlace
     LicenseNew
     LicenseOld
-    LicenseCopy
+    LicensePlace
     Detach
     ForceDetach
     Clean
@@ -410,7 +409,7 @@ priv fn advance(mut i: Installer, reply: Reply) -> Action {
         .AppCopy | .AppTrust | .AppSwap | .AppClear | .AppAdmin | .AppLook | .AppTouch => next_app_swap(mut i, reply),
         .ImageFile | .ImageDownload | .ImageMode | .ImagePlace => next_image(mut i, reply),
         .TarStage | .TarDownload | .TarFolder | .TarTool | .TarFallbackTool | .TarUnpack | .TarBinary | .TarLooseBinary | .TarMode | .TarPlace => next_tar(mut i, reply),
-        .LicenseNew | .LicenseOld | .LicenseCopy => next_license(mut i, reply),
+        .LicenseNew | .LicenseOld | .LicensePlace => next_license(mut i, reply),
         .Detach => {
             if !(reply is .Exited { ok, .. } && ok) {
                 let args: Vec<str> = ["detach", "-force", "-quiet", i.mount.clone()]
@@ -917,10 +916,10 @@ priv fn next_tar(mut i: Installer, reply: Reply) -> Action {
 
 // ---- shared endings -----------------------------------------------------------------------------
 
-/// Refreshes the license beside the executable, if both copies exist.
+/// Refreshes the license beside the executable, if there is one and the package has a full one.
 priv fn check_license(mut i: Installer) -> Action {
     let path = i.license.clone()
-    expect(mut i, .LicenseNew, .Inspect { path, follow: true })
+    expect(mut i, .LicenseNew, .Inspect { path, follow: false })
 }
 
 priv fn next_license(mut i: Installer, reply: Reply) -> Action {
@@ -928,12 +927,12 @@ priv fn next_license(mut i: Installer, reply: Reply) -> Action {
     let to = join(i, i.folder, if i.site.platform == .Windows { "LICENSE.txt" } else { "LICENSE" })
     match i.step {
         .LicenseNew => {
-            if !reply.is_kind(.File) { return relaunch(mut i) }
-            expect(mut i, .LicenseOld, .Inspect { path: to, follow: true })
+            if !reply.is_full_file() { return relaunch(mut i) }
+            expect(mut i, .LicenseOld, .Inspect { path: to, follow: false })
         },
         .LicenseOld => {
             if !reply.is_kind(.File) { return relaunch(mut i) }
-            expect(mut i, .LicenseCopy, .Copy { from, to })
+            expect(mut i, .LicensePlace, .Rename { from, to })
         },
         _ => relaunch(mut i),
     }

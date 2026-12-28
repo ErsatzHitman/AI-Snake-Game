@@ -223,12 +223,18 @@ wait_for 8 shows_editor || bad 'Edit opens the editor'
 window=$(editor)
 eval "$(xdotool getwindowgeometry --shell "$window")"
 xdotool windowfocus "$window"
-sleep 0.8
-picture editor
 # The image is centered on the stage at 100 %.
 left=$((X + WIDTH / 2 - 150))
 top=$((Y + (136 + HEIGHT) / 2 - 100))
-convert "$work/editor.png" -crop "298x198+$((left + 1))+$((top + 1))" +repage "PNG24:$work/stage.png"
+# On a busy machine the window is there before its first picture.
+shows_area() {
+  picture editor
+  convert "$work/editor.png" -crop "298x198+$((left + 1))+$((top + 1))" +repage "PNG24:$work/stage.png"
+  part 298x198+601+101
+  [ "$(compare -metric AE "$work/expected.png" "$work/stage.png" null: 2>&1)" = 0 ]
+}
+wait_for 8 shows_area
+sleep 0.5
 is_part "$work/stage.png" 298x198+601+101 'Edit opens the editor, which shows the area as it is'
 
 # on_image X Y X Y: a drag in the pixels of the 300 by 200 image.

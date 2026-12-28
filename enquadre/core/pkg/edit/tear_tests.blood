@@ -498,3 +498,75 @@ test "no slider moves under a question" {
     slide_right(mut s, .Padding)
     assert s.drag == .None && s.editor.doc == before && s.size == size
 }
+
+test "a picture pasted with the image scrolled out of sight lands at its nearest edge" {
+    for away in [-100_000.0f32, 100_000.0] {
+        let s = open()
+        for _ in 0..10 { act(mut s, .Zoom(1)) }
+        run(mut s, .Wheel { dx: away, dy: 0.0, ctrl: false })
+        let seen = s.placement().rect
+        assert seen.right() <= 0.0 || seen.x >= 1000.0
+        let edge: f32 = if seen.x > 0.0 { 0.0 } else { 400.0 }
+        assert (s.visible_center().x - edge).abs() < 0.01
+        assert s.add_layer(s.now, 2, 2, [255; 16], .None) && s.editor.doc.shapes.len() == 1
+    }
+}
+
+test "a control that aims the picker elsewhere ends its drag" {
+    let controls: [Command; 5] = [.PressHex, .Act(.Picker), .Act(.EditFill(true)), .Act(.EditFill(false)), .Act(.GradientStop(1))]
+    for i in 0..5 {
+        let s = open()
+        act(mut s, .Tool(.Shapes))
+        act(mut s, .Picker)
+        run(mut s, .Slide { slider: .Hue, at: model.pt(50.0, 5.0), bounds: box(0.0, 0.0, 100.0, 10.0) })
+        let color = s.color
+        run(mut s, controls[i].clone())
+        assert s.drag == .None
+        pull(mut s, model.pt(90.0, 5.0))
+        assert s.color == color
+    }
+}
+
+test "escape lets go of a slider, whatever else it closes" {
+    let s = open()
+    act(mut s, .Tool(.Text))
+    draw(mut s, on(50.0, 50.0), on(50.0, 50.0))
+    type_text(mut s, "a")
+    slide_right(mut s, .Size)
+    press_name(mut s, "escape")
+    assert s.typing.is_none() && s.drag == .None
+    // The input method keeps its composition.
+    let s = open()
+    act(mut s, .Tool(.Text))
+    draw(mut s, on(50.0, 50.0), on(50.0, 50.0))
+    run(mut s, .MarkText { text: "日", range: .None, selected: .None })
+    slide_right(mut s, .Size)
+    assert !press_name(mut s, "escape").handled && s.drag == .None && s.typing is .Some(t) && t.marked.is_some()
+    let s = open()
+    slide_right(mut s, .Size)
+    act(mut s, .Shortcuts)
+    assert !press_name(mut s, "escape").shortcuts && s.drag == .None
+    let s = open()
+    run(mut s, .Settings(Settings { paddle: .Some(false), ..defaults() }))
+    act(mut s, .ReadText(.System))
+    slide_right(mut s, .Size)
+    run(mut s, .TextRead { request: s.copy_request, engine: .System, text: .None, error: .Some("no") })
+    assert s.ocr_prompt.is_some()
+    press_name(mut s, "escape")
+    assert s.ocr_prompt.is_none() && s.drag == .None
+}
+
+test "whatever the person does postpones the star reminder" {
+    let at = on(50.0, 50.0)
+    let uses: [Command; 5] = [.Release(at), .Wheel { dx: 0.0, dy: 60.0, ctrl: false }, .PressHex, .DismissOcr, .Discard(.Cancel)]
+    for i in 0..5 {
+        let saved = defaults()
+        saved.exports = 5
+        let s = Session.new(400, 300, "", saved, 0)
+        run_at(mut s, 9_000, uses[i].clone())
+        assert !run_at(mut s, 18_999, .Tick).star
+        // Only looking around doesn't.
+        run_at(mut s, 18_999, .Move { at, held: .None, shift: false })
+        assert run_at(mut s, 19_000, .Tick).star
+    }
+}

@@ -98,7 +98,26 @@ fn autostart_exec() -> Option<String> {
         return Some(format!("flatpak run {id}"));
     }
     let path = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| super::executable().ok())?;
-    Some(format!("\"{}\"", path.to_str()?))
+    Some(exec_line(path.to_str()?))
+}
+
+/// `path` as the one word of an `Exec` line. The Desktop Entry Specification wants quotes around it with
+/// a backslash before what a shell would read, `%` doubled, and then every backslash and line break escaped
+/// for the file.
+fn exec_line(path: &str) -> String {
+    let mut line = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '\\' => line.push_str(r"\\\\"),
+            '"' | '`' | '$' => line.extend([r"\\", c.encode_utf8(&mut [0; 4])]),
+            '%' => line.push_str("%%"),
+            '\n' => line.push_str(r"\n"),
+            '\t' => line.push_str(r"\t"),
+            '\r' => line.push_str(r"\r"),
+            c => line.push(c),
+        }
+    }
+    line + "\""
 }
 
 /// Only for an entry that starts this copy: moving the app turns it off.
@@ -173,5 +192,55 @@ mod tests {
         let why = |result: Result<Vec<String>>| result.unwrap_err().to_string();
         assert_eq!(why(read("cat >/dev/null; exit 1")), config::ocr_message(OcrProblem::Unreadable).unwrap());
         assert_eq!(why(read("")), config::ocr_message(OcrProblem::NoTesseract).unwrap());
+    }
+
+    /// What a desktop starts for an `Exec` line, as the Desktop Entry Specification reads it: escapes of
+    /// the file format first, then quotes, then field codes.
+    fn started_by(exec: &str) -> Option<Vec<String>> {
+        let mut text = String::new();
+        let mut chars = exec.chars();
+        while let Some(c) = chars.next() {
+            text.push(if c != '\\' { c } else {
+                match chars.next()? { 's' => ' ', 'n' => '\n', 't' => '\t', 'r' => '\r', '\\' => '\\', _ => return None }
+            });
+        }
+        let (mut words, mut word, mut is_quoted) = (Vec::new(), None::<String>, false);
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    is_quoted = !is_quoted;
+                    word.get_or_insert_default();
+                }
+                ' ' if !is_quoted => words.extend(word.take()),
+                // Neither may stand in quotes as it is.
+                '$' | '`' => return None,
+                '\\' if is_quoted => word.get_or_insert_default().push(chars.next().filter(|c| "\"`$\\".contains(*c))?),
+                '%' => match chars.next()? { '%' => word.get_or_insert_default().push('%'), _ => return None },
+                c => word.get_or_insert_default().push(c),
+            }
+        }
+        words.extend(word);
+        (!is_quoted).then_some(words)
+    }
+
+    /// "Start at login" starts this very copy, whatever its folder is called.
+    #[tear_pbt::test]
+    fn the_login_entry_starts_this_copy() {
+        use tear_pbt::prelude::*;
+        let odd = gens::constant_from(["a", " ", "\"", "'", "`", "$HOME", "\\", "\\n", "%", "%f", "%%", "100%", "(1)", "~", "=", ";", "#", "\n", "\t", "\r", "é漢👩‍👩‍👧"]);
+        property(gens::vec(odd, 1..=5), |_cx, bits| {
+            let path = format!("/opt/{}/Enquadre", bits.concat());
+            let line = exec_line(&path);
+            prop_assert_eq!(line.lines().count(), 1);
+            prop_assert_eq!(started_by(&line), Some(vec![path]), "{line}");
+        })
+        .check();
+    }
+
+    #[test]
+    fn a_login_entry_escapes_its_path() {
+        assert_eq!(exec_line("/opt/my apps/Enquadre"), r#""/opt/my apps/Enquadre""#);
+        assert_eq!(exec_line("/a\"b$c`d\\e%f\ng"), r#""/a\\"b\\$c\\`d\\\\e%%f\ng""#);
     }
 }

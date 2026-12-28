@@ -368,8 +368,6 @@ pub struct Model {
     newest: u64,
     /// The pointer is down.
     held: bool,
-    /// Whether that gesture is on the color picker's sliders.
-    picking: bool,
     /// Where the gesture was pressed on the stage, and whether the pointer moved since.
     pressed: Option<Pt>,
     moved: bool,
@@ -415,11 +413,20 @@ fn covered(view: &View) -> bool {
     view.shortcuts || view.discard.is_some() || view.ocr.is_some()
 }
 
+/// Commands that only look, but aim the pointer's next color elsewhere, so they finish its gesture.
+fn finishes(command: &Command) -> bool {
+    use Action as A;
+    matches!(
+        command,
+        Command::PressHex | Command::Act { action: A::SampleColor | A::Picker | A::EditFill { .. } | A::GradientStop { .. } }
+    )
+}
+
 /// Commands the pointer's gesture survives.
 fn keeps_gesture(command: &Command, before: &View) -> bool {
     match command {
         Command::Move { held, .. } => *held == Held::Left,
-        Command::Act { action: Action::SampleColor } => false,
+        command if finishes(command) => false,
         Command::Act { action } => looks_only(command) || matches!(action, Action::Delete if before.selected.is_none()),
         Command::InsertText { .. } | Command::MarkText { .. } | Command::PastedText { .. } => true,
         Command::PastedHex { .. } => before.picker.is_none(),
@@ -427,7 +434,7 @@ fn keeps_gesture(command: &Command, before: &View) -> bool {
         Command::Key { key, .. } if matches!(key.as_str(), "left" | "down") => {
             before.selected.is_none() || before.text.is_some() || before.discard.is_some() || before.ocr.is_some() || before.tool == Tool::ColorPicker
         }
-        Command::Key { key, .. } => key != "escape" || before.shortcuts || before.picker.is_some() || before.format_menu,
+        Command::Key { key, .. } => key != "escape",
         other => looks_only(other),
     }
 }
@@ -505,13 +512,14 @@ impl Model {
                 self.push(document, after.image);
                 self.seen.insert("delete");
             }
-            Some(command) if looks_only(command) && !(self.held && matches!(command, Command::Move { .. } | Command::Act { action: Action::SampleColor })) => {
+            Some(command) if looks_only(command) && !(self.held && (finishes(command) || matches!(command, Command::Move { .. }))) => {
                 expect_eq!("view-only-document", document, &before.output.document);
                 expect_eq!("view-only-pixels", after.image, before.image);
                 expect_eq!("view-only-selection", after.view.selected, before.view.selected);
             }
-            Some(Command::Key { key, .. }) if key == "escape" && self.held && !typing && !keeps_gesture(command.unwrap(), &before.view)
-                && before.view.discard.is_none() && before.view.ocr.is_none() =>
+            // With something open, Escape closes that and finishes the gesture instead.
+            Some(Command::Key { key, .. }) if key == "escape" && self.held && !typing && !covered(&before.view)
+                && before.view.picker.is_none() && !before.view.format_menu =>
             {
                 self.held = false;
                 self.seen.insert("cancel");
@@ -525,25 +533,19 @@ impl Model {
                     (None, _) => true,
                     (Some(_), None) => false,
                 };
-                // Closing the color picker lets go of its slider.
-                let view = &before.view;
-                let closes = self.picking && matches!(command, Some(Command::Key { key, .. }) if key == "escape")
-                    && (view.picker.is_some() || view.shortcuts || view.format_menu) && view.discard.is_none() && view.ocr.is_none();
-                let survives = !closes && command.is_some_and(|command| keeps_gesture(command, view));
+                let survives = command.is_some_and(|command| keeps_gesture(command, &before.view));
                 let release = matches!(command, Some(Command::Release { .. } | Command::Move { .. }));
                 if busy && (!same_text || (self.held && !survives && !release && !typing)) {
                     self.settle(&before)?;
                     if self.held { self.seen.insert("interrupted-gesture"); }
                 }
                 match command {
-                    Some(Command::Slide { slider, .. }) => {
+                    Some(Command::Slide { .. }) => {
                         (self.held, self.pressed, self.moved) = (!covered(&before.view), None, false);
-                        self.picking = self.held && matches!(slider, Slider::Hue | Slider::Shade);
                     }
                     Some(Command::Press { at, .. }) => {
                         (self.pressed, self.moved) = (Some(*at), false);
-                        let covered = covered(&before.view);
-                        (self.held, self.picking) = (!covered, self.picking && covered);
+                        self.held = !covered(&before.view);
                     }
                     Some(_) if survives => {}
                     _ => self.held = false,

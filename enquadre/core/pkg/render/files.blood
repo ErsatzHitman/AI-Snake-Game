@@ -29,7 +29,10 @@ pub fn encode(source: image.Image, format: Format, quality: u32) -> Vec<u8> fail
     match format {
         // `image` refuses larger ones.
         .Png => if source.w.to_u64() * source.h.to_u64() > MAX_DECODED { large_png(source.w, source.h, source.pixels) } else { image.png_encode(source)? }
-        .Webp => image.webp_encode(source)?
+        .Webp => {
+            let is_large = source.w.to_u64() * source.h.to_u64() > MAX_DECODED && source.w <= 16384 && source.h <= 16384
+            if is_large { large_webp(source.w, source.h, source.pixels) } else { image.webp_encode(source)? }
+        }
         .Jpeg => {
             let q = std.num.clamp(quality, 1, 100)
             let flat = if is_opaque(source.pixels) { source } else { on_white(source) }
@@ -141,18 +144,75 @@ const LIMITS: image.Caps = image.Caps { max_pixels: MAX_DECODED, max_chunks: 655
 /// Reads a pasted or opened picture. An animation gives its first frame.
 pub fn decode(bytes: [u8]) -> image.Image fails { image.Error } { upright(bytes, decode_as_stored(bytes)?) }
 
+/// Opens a WebP file, or what comes before its damage. `tidy` is the file with a right header.
+priv fn opened_webp(bytes: [u8], tidy: [u8]) -> image.Image fails { image.Error } {
+    let whole = try opened(tidy)
+    if whole is .Ok(out) { return move out }
+    if without_double_codes(tidy) is .Some(plain) {
+        let out = try opened(plain)
+        if out is .Ok(out) { return move out }
+    }
+    let size = image.inspect(tidy, LIMITS)?
+    // What is lost reads as zeros. A pixel takes 4 bytes at most, or hardly ever more.
+    let zeros = std.num.min(size.w.to_u64() * size.h.to_u64() * 4 + 64, 1 << 26)
+    let out: Option<image.Image> = .None
+    let (good, bad): (u64, u64) = (0, bytes.len() + 1)
+    let end = bytes.len()
+    // The longest start that opens, nearly.
+    for _ in 0u32..9 {
+        // Without a header there is no picture yet.
+        let longer = tidy_webp(bytes[..end], zeros).unwrap_or([])
+        let found = try image.inspect(longer, LIMITS)
+        let shown = try opened(longer)
+        if shown is .Ok(shown) {
+            out = .Some(move shown)
+            good = end
+        } else if found is .Ok(_) {
+            bad = end
+        } else {
+            good = end
+        }
+        if bad - good < 2 { break }
+        end = (good + bad) / 2
+    }
+    let .Some(out) = move out else { fail image.Error.Malformed }
+    out
+}
+
 priv fn decode_as_stored(bytes: [u8]) -> image.Image fails { image.Error } {
     if tidy_png(bytes) is .Some(file) { return opened(file)? }
-    if tidy_webp(bytes) is .Some(file) { return opened(file)? }
+    if tidy_webp(bytes, 0) is .Some(file) {
+        let out = opened_webp(bytes, file)?
+        if !has_webp_alpha(file) { make_opaque(mut out) }
+        return move out
+    }
     if bytes.starts_with(b"\xff\xd8") {
-        // Some cameras leave out the end marker. After it, anything is ignored.
-        let whole = if bytes.ends_with(b"\xff\xd9") { try opened(bytes) } else { try opened(ended_jpeg(bytes)) }
-        if whole is .Ok(out) { return move out }
-        let _ = image.inspect(bytes, LIMITS)?
-        let .Some(file) = mended_jpeg(bytes) else { fail image.Error.Malformed }
+        // Without its end marker, `image` would show a progressive file in squares, or none.
+        let cut = !(last_marker(bytes, 0xd9) > last_marker(bytes, 0xda))
+        if !cut && !has_odd_headers(bytes) {
+            let whole = try opened(bytes)
+            if whole is .Ok(out) { return move out }
+        }
+        let .Some(file) = mended_jpeg(bytes) else { return opened(ended_jpeg(bytes))? }
         return opened(file)?
     }
-    opened(bytes)?
+    let whole = try opened(bytes)
+    if whole is .Err(_) && bytes.starts_with(b"BM") {
+        let file = bmp_with_places(bytes)
+        let again = try opened(file)
+        if again is .Ok(out) { return move out }
+        let size = image.inspect(file, LIMITS)?
+        if mended_bmp(file, size.w, size.h) is .Some(out) { return move out }
+    }
+    whole?
+}
+
+priv fn make_opaque(mut out: image.Image) {
+    let i: u64 = 3
+    while i < out.pixels.len() {
+        out.pixels[i] = 255
+        i += 4
+    }
 }
 
 priv fn opened(bytes: [u8]) -> image.Image fails { image.Error } {
@@ -202,23 +262,28 @@ priv fn gif_byte(file: [u8], at: u64) -> u64 { if at < file.len() { file[at].to_
 priv fn gif_side(file: [u8], at: u64) -> u32 { (gif_byte(file, at) | (gif_byte(file, at + 1) << 8)).to_u32() }
 
 /// A PNG file with only the chunks that make up the picture, or `None` for another format. `image`
-/// refuses an empty `tRNS` chunk, bytes after the end and a missing end. Other readers don't.
+/// refuses an empty `tRNS` chunk, bytes after the end and a missing or damaged end. Other readers
+/// don't.
 priv fn tidy_png(file: [u8]) -> Option<Vec<u8>> {
     if file.len() < 8 || !std.bytes.eq(file[..8], b"\x89PNG\x0d\x0a\x1a\x0a") { return .None }
     let out: Vec<u8> = Vec.with_capacity(file.len() + 12)
     out.push_bytes(file[..8])
     let at: u64 = 8
+    let any = false
     while at + 12 <= file.len() {
-        let len = std.bytes.load_u32_be(file, at).to_u64()
+        let end = at + std.bytes.load_u32_be(file, at).to_u64() + 12
         let name = file[at + 4..at + 8]
-        if std.bytes.eq(name, b"IEND") { break }
-        let end = at + len + 12
+        let pixels = std.bytes.eq(name, b"IDAT")
+        // The pixel data is in one piece, and nothing matters after it.
+        if any && !pixels { break }
+        any = pixels
+        let needed = pixels || std.bytes.eq(name, b"IHDR") || std.bytes.eq(name, b"PLTE") || end > at + 12 && std.bytes.eq(name, b"tRNS")
         if end > file.len() {
             // A cut chunk: leave it for `image` to refuse.
-            if name[0] & 0x20 == 0 { out.push_bytes(file[at..]) }
+            if needed { out.push_bytes(file[at..]) }
             break
         }
-        if name[0] & 0x20 == 0 || len > 0 && std.bytes.eq(name, b"tRNS") { out.push_bytes(file[at..end]) }
+        if needed { out.push_bytes(file[at..end]) }
         at = end
     }
     out.push_bytes(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")

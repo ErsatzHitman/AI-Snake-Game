@@ -263,6 +263,7 @@ pub fn preferred_size(width: u32, height: u32, scale: f32) -> model.Size {
 pub fn Session.update(mut s: Session, now: u64, command: Command) {
     let answer = command is .Answer { .. }
     begin(mut s, now, answer)
+    if is_use(s, command) { s.last_input = s.now }
     // A move asks for its pixel itself.
     let still = s.hover_sample.is_some() && !answer && !(command is .Move { .. })
     let sampled: Option<model.Document> = if still { .Some(s.editor.doc.clone()) } else { .None }
@@ -319,11 +320,9 @@ pub fn Session.update(mut s: Session, now: u64, command: Command) {
             if s.hex_focused && s.picker.is_some() { hex_key(mut s, stroke, text ?? "") } else { press_key(mut s, stroke) }
         }
         .InsertText { text, range } => {
-            input(mut s)
             if edit_text(mut s, { mut e, mut buffer => e.replace_text(mut buffer, range, text) }) { changed(mut s) }
         }
         .MarkText { text, range, selected } => {
-            input(mut s)
             if edit_text(mut s, { mut e, mut buffer => e.replace_and_mark(mut buffer, range, text, selected) }) { changed(mut s) }
         }
         .UnmarkText => {
@@ -341,7 +340,10 @@ pub fn Session.update(mut s: Session, now: u64, command: Command) {
                 paste_hex(mut s, text)
             }
         }
-        .PressHex => press_hex(mut s)
+        .PressHex => {
+            end_gesture(mut s)
+            press_hex(mut s)
+        }
         .BlurHex => s.hex_focused = false
         .Act(action) => {
             apply(mut s, action)
@@ -379,7 +381,7 @@ pub fn Session.add_layer(mut s: Session, now: u64, width: u32, height: u32, pixe
     let ok = is_image(pixels, width, height)
     // The discard question covers the stage.
     if ok && !(dropped.is_some() && s.discard.is_some()) {
-        input(mut s)
+        s.last_input = s.now
         let center = if dropped is .Some(at) { s.to_work(near(at)) } else { s.visible_center() }
         end_gesture(mut s)
         finish_text(mut s)
@@ -487,8 +489,16 @@ priv fn changed(mut s: Session) {
     s.revision += 1
 }
 
-/// Notes user input, which postpones the star reminder by [[STAR_IDLE]].
-priv fn input(mut s: Session) { s.last_input = s.now }
+/// Whether the person does something, which postpones the star reminder by [[STAR_IDLE]]. Only
+/// moving the pointer isn't it.
+priv fn is_use(s: Session, command: Command) -> bool {
+    match command {
+        .Press { .. } | .Release(_) | .Slide { .. } | .Wheel { .. } | .Key { .. } | .InsertText { .. } | .MarkText { .. } | .PastedText(_)
+            | .PastedHex(_) | .PressHex | .Act(_) | .Discard(_) | .DismissOcr => true
+        .Move { .. } => s.drag != .None
+        _ => false
+    }
+}
 
 /// Shows `label` in the Copy button or header notice for a moment.
 priv fn confirm(mut s: Session, label: str) {

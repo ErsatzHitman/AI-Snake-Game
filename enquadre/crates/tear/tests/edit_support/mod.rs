@@ -1,6 +1,8 @@
 //! An editor with the real renderer behind it, and generators the edit tests share.
 #![allow(dead_code)]
 
+pub mod window;
+
 use enquadre_core::{
     edit::{Action, Command, Editor, Held, Host, Scene, Settings, Tool, TrayItem, View, pixel},
     model::{Background, Document, Frame, Kind, Pt, Rect, RedactStyle, Rgb, Shape, Size, pt},

@@ -53,7 +53,7 @@ pub fn save_new(image: &Image, folder: &Path, stem: &str, format: Format, qualit
 /// Saves at `path`, over what is there. That stays as it is until the new file is complete.
 pub fn save(image: &Image, path: &Path, format: Format, quality: u8) -> io::Result<()> {
     let bytes = encode(image, format, quality)?;
-    let path = &through_link(path);
+    let path = &store::through_links(path);
     let old = fs::metadata(path).ok();
     if old.as_ref().is_some_and(|old| !old.is_file()) {
         // A device or a pipe has nothing to keep.
@@ -85,12 +85,6 @@ pub fn save(image: &Image, path: &Path, format: Format, quality: u8) -> io::Resu
     store::replace(file, path)
 }
 
-/// Where a link leads, even to nothing yet, so that a save keeps the link.
-fn through_link(path: &Path) -> PathBuf {
-    let place = fs::canonicalize(path).or_else(|_| fs::read_link(path).map(|target| path.parent().unwrap_or(Path::new("")).join(target)));
-    place.unwrap_or_else(|_| path.to_owned())
-}
-
 /// Runs the after-capture command on `file` and waits for it: the link it printed, or what it said
 /// was wrong.
 pub fn run(command: &str, file: &Path) -> Result<Option<String>, String> {
@@ -114,16 +108,21 @@ pub fn run(command: &str, file: &Path) -> Result<Option<String>, String> {
     config::command_outcome(out.status.success(), &out.stdout, &out.stderr).map_err(|trap| trap.to_string())?
 }
 
-/// The shell line for a path that isn't text, which the core can't hold: it quotes another name, and
-/// the path then takes its place.
+/// The shell line for a path that isn't text, which the core can't hold. Characters that the command has
+/// none of stand in for its bytes that aren't ASCII: all that means something to a shell is.
 #[cfg(not(windows))]
 fn raw_line(command: &str, file: &Path) -> Result<std::ffi::OsString, String> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    const STAND_IN: &str = "\u{f8ff}file\u{f8ff}";
-    let line = config::shell_line(Platform::HOST, command, Path::new(STAND_IN)).map_err(|trap| trap.to_string())?.line;
-    let path = file.as_os_str().as_bytes().split(|byte| *byte == b'\'').collect::<Vec<_>>().join(&br"'\''"[..]);
-    let parts: Vec<_> = line.split(STAND_IN).map(str::as_bytes).collect();
-    Ok(std::ffi::OsString::from_vec(parts.join(&path[..])))
+    let page = |c: char| c as u32 >> 8;
+    let private = (0xe0..0xf8).find(|&free| !command.chars().any(|c| page(c) == free)).ok_or("The command can't be read.")?;
+    let stand_in = |&byte: &u8| if byte.is_ascii() { Some(byte.into()) } else { char::from_u32(private << 8 | u32::from(byte)) };
+    let path: String = file.as_os_str().as_bytes().iter().filter_map(stand_in).collect();
+    let line = config::shell_line(Platform::HOST, command, Path::new(&path)).map_err(|trap| trap.to_string())?.line;
+    let mut out = Vec::new();
+    for c in line.chars() {
+        if page(c) == private { out.push(c as u32 as u8) } else { out.extend(c.encode_utf8(&mut [0; 4]).bytes()) }
+    }
+    Ok(std::ffi::OsString::from_vec(out))
 }
 
 /// Runs the after-capture command on a copied image, as a file that is gone afterwards.
@@ -231,10 +230,14 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let folder = tempfile::tempdir().unwrap();
         let out = folder.path().join("out");
-        property(gens::tuple((odd_path(), bool::arbitrary())), |cx, (path, is_placed)| {
+        // Also where another shell reads the path a second and a third time.
+        let commands = gens::constant_from([
+            "printf %s {file} > OUT; echo", "exec > OUT; printf %s", "sh -c 'printf %s \"{file}\" > OUT'", "eval \"printf %s {file}\" > OUT",
+            "env -i sh -c \"sh -c 'printf %s {file} > OUT'\"",
+        ]);
+        property(gens::tuple((odd_path(), commands)), |cx, (path, command)| {
             cx.collect(if path.to_str().is_some() { "text" } else { "not text" });
-            let out = out.display();
-            let command = if is_placed { format!("printf %s {{file}} > {out}; echo") } else { format!("exec > {out}; printf %s") };
+            let command = command.replace("OUT", &out.display().to_string());
             prop_assert_eq!(run(&command, &path), Ok(None));
             prop_assert_eq!(fs::read(folder.path().join("out")).unwrap(), path.as_os_str().as_bytes().to_vec());
         })
@@ -291,6 +294,8 @@ mod tests {
         let file = folder.path().join(std::ffi::OsStr::from_bytes(b"it's \xff.png"));
         fs::write(&file, "https://example.com/a").unwrap();
         assert_eq!(run("cat", &file), Ok(Some("https://example.com/a".into())));
+        // Quoted once more for the shell inside, where the quote of the name counted twice.
+        assert_eq!(run("sh -c 'cat \"{file}\"'", &file), Ok(Some("https://example.com/a".into())));
     }
 
     /// Not a test by itself: `a_save_that_fails_leaves_the_file_there` runs it in a process that can't
@@ -383,5 +388,61 @@ mod tests {
         out.unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+
+    /// A save goes to the end of a chain of links, and every link stays.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn a_save_keeps_every_link() {
+        let link = gens::constant_from(["plain", "deeper", "absolute", "around"]);
+        property(gens::tuple((gens::vec(link, 1..=4), bool::arbitrary())), |cx, (links, is_there)| {
+            cx.collect(if is_there { "old file" } else { "nothing yet" });
+            let folder = tempfile::tempdir().unwrap();
+            fs::create_dir(folder.path().join("deep")).unwrap();
+            let end = folder.path().join("end.png");
+            if is_there {
+                fs::write(&end, "old").unwrap();
+            }
+            let mut last = end.clone();
+            let mut made = Vec::new();
+            for (n, kind) in links.iter().enumerate() {
+                let name = last.file_name().unwrap().to_str().unwrap();
+                let was_deep = last.parent() != Some(folder.path());
+                let is_deep = *kind == "deeper";
+                let link = folder.path().join(if is_deep { "deep" } else { "" }).join(format!("link{n}.png"));
+                let target = match (*kind, was_deep) {
+                    ("absolute", _) => last.clone(),
+                    ("around", true) => format!("deep/../deep/{name}").into(),
+                    ("around", false) => format!("deep/../{name}").into(),
+                    (_, true) if is_deep => name.into(),
+                    (_, true) => format!("deep/{name}").into(),
+                    (_, false) if is_deep => format!("../{name}").into(),
+                    (_, false) => PathBuf::from(name),
+                };
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                made.push((link.clone(), target));
+                last = link;
+            }
+            save(&image(5), &last, Format::Png, 100).unwrap();
+            for (link, target) in made {
+                prop_assert_eq!(fs::read_link(&link).ok(), Some(target), "{} is no link any more", link.display());
+            }
+            prop_assert_eq!(open(&end).unwrap(), image(5));
+        })
+        .cover("nothing yet", 20.)
+        .check();
+    }
+
+    /// The middle link of a chain to a file that isn't there yet became the image.
+    #[cfg(unix)]
+    #[test]
+    fn a_chain_of_links_to_nothing_stays() {
+        let folder = tempfile::tempdir().unwrap();
+        let place = |name: &str| folder.path().join(name);
+        std::os::unix::fs::symlink("b.png", place("a.png")).unwrap();
+        std::os::unix::fs::symlink("c.png", place("b.png")).unwrap();
+        save(&image(5), &place("a.png"), Format::Png, 100).unwrap();
+        assert!(place("a.png").is_symlink() && place("b.png").is_symlink() && !place("c.png").is_symlink());
+        assert_eq!(open(&place("c.png")).unwrap(), image(5));
     }
 }

@@ -159,15 +159,19 @@ struct Frame {
     floats: Vec<f32>,
     slices: Vec<(*mut c_void, usize)>,
     told: Vec<Vec<u8>>,
-    /// What the sink does with the handle it was called about.
-    meanwhile: Option<(&'static Export, u64)>,
+    /// What the sink does with the handle it was called about, and whether that traps.
+    meanwhile: Option<(&'static Export, u64, bool)>,
     at: [usize; 4],
     /// Keeps the slices alive.
     storage: Vec<Vec<u32>>,
+    fenced: Vec<Fenced>,
     /// Whether some slice is null with a length, which must trap.
     is_broken: bool,
     text: Vec<String>,
 }
+
+/// The result of a call from a sink that trapped.
+const TRAPPED: i128 = i128::MIN;
 
 thread_local! {
     static REENTERED: Cell<Option<i128>> = const { Cell::new(None) };
@@ -176,13 +180,16 @@ thread_local! {
 extern "C" fn collect(context: *mut c_void, bytes: *const u8, len: usize) {
     let frame = unsafe { &mut *context.cast::<Frame>() };
     frame.told.push(if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec() });
-    if let Some((export, handle)) = frame.meanwhile.take() {
+    if let Some((export, handle, traps)) = frame.meanwhile.take() {
         let mut inner = Frame { handles: vec![handle], numbers: vec![0; 16], floats: vec![1.; 16], ..Frame::default() };
         for _ in 0..4 {
             inner.slice(b"{}".to_vec());
         }
+        if traps {
+            inner.slices.fill((std::ptr::null_mut(), 3));
+        }
         let result = unsafe { (export.call)(&mut inner) };
-        REENTERED.set(Some(result));
+        REENTERED.set(Some(if traps && trap().is_some() { TRAPPED } else { result }));
     }
 }
 
@@ -239,11 +246,55 @@ impl Frame {
     }
 
     fn slice(&mut self, bytes: Vec<u8>) {
-        let len = bytes.len();
-        let mut words = vec![0u32; len.div_ceil(4) + 1];
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast(), len) };
-        self.slices.push((words.as_mut_ptr().cast(), len));
-        self.storage.push(words);
+        let fenced = Fenced::new(&bytes);
+        self.slices.push((fenced.bytes.cast(), bytes.len()));
+        self.fenced.push(fenced);
+    }
+}
+
+/// A copy of some bytes that ends where memory ends: one byte read or written past it stops the process.
+struct Fenced {
+    bytes: *mut u8,
+    all: *mut u8,
+    size: usize,
+}
+
+const PAGE: usize = 1 << 16;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mmap(at: *mut c_void, len: usize, protection: i32, flags: i32, file: i32, offset: i64) -> *mut c_void;
+    fn mprotect(at: *mut c_void, len: usize, protection: i32) -> i32;
+    fn munmap(at: *mut c_void, len: usize) -> i32;
+}
+
+impl Fenced {
+    fn new(bytes: &[u8]) -> Fenced {
+        let room = bytes.len().next_multiple_of(PAGE);
+        let size = room + PAGE;
+        #[cfg(target_os = "linux")]
+        let all = unsafe {
+            // Readable and writable, private, no file.
+            let all = mmap(std::ptr::null_mut(), size, 3, 0x22, -1, 0).cast::<u8>();
+            assert!(all as isize != -1 && mprotect(all.add(room).cast(), PAGE, 0) == 0);
+            all
+        };
+        #[cfg(not(target_os = "linux"))]
+        let all = unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align(size, PAGE).unwrap()) };
+        unsafe {
+            let at = all.add(room - bytes.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+            Fenced { bytes: at, all, size }
+        }
+    }
+}
+
+impl Drop for Fenced {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        unsafe { munmap(self.all.cast(), self.size) };
+        #[cfg(not(target_os = "linux"))]
+        unsafe { std::alloc::dealloc(self.all, std::alloc::Layout::from_size_align(self.size, PAGE).unwrap()) };
     }
 }
 
@@ -438,13 +489,13 @@ fn closes(name: &str) -> bool {
 
 /// Makes the call and checks it against the table: open handles of the right kind work, others are
 /// refused, and nothing but a null slice with a length traps.
-fn make(call: &Call, table: &mut Table, meanwhile: Option<&'static Export>) -> Result<&'static str, String> {
+fn make(call: &Call, table: &mut Table, meanwhile: Option<(&'static Export, bool)>) -> Result<&'static str, String> {
     let export = &EXPORTS[call.export];
     let kind = kind_of(export.name);
     let mut frame = frame(call, table);
     let handle = frame.handles.first().copied();
     let is_open = handle.is_some_and(|handle| table.open.get(&handle) == Some(&kind));
-    frame.meanwhile = meanwhile.zip(handle).filter(|(inner, _)| kind_of(inner.name) == kind);
+    frame.meanwhile = meanwhile.zip(handle).filter(|((inner, _), _)| kind_of(inner.name) == kind).map(|((inner, traps), handle)| (inner, handle, traps));
     REENTERED.set(None);
     let start = Instant::now();
     let result = unsafe { (export.call)(&mut frame) };
@@ -456,11 +507,12 @@ fn make(call: &Call, table: &mut Table, meanwhile: Option<&'static Export>) -> R
     if frame.is_broken {
         return if trap.is_some() || (handle.is_some() && !is_open) { Ok("null") } else { fail("a null slice with a length passed") };
     }
-    if let Some(trap) = trap {
+    // The number is that of the last call on this thread, which may be the one from the sink.
+    if let Some(trap) = trap && REENTERED.get() != Some(TRAPPED) {
         return fail(&trap);
     }
     // The sink runs with the handle still in use or already given back, and may close it in the second case.
-    let is_closed_inside = meanwhile.is_some_and(|inner| closes(inner.name)) && REENTERED.get() == Some(1);
+    let is_closed_inside = meanwhile.is_some_and(|(inner, _)| closes(inner.name)) && REENTERED.get() == Some(1);
     if frame.told.len() > 1 {
         return fail("the sink ran twice");
     }
@@ -551,6 +603,9 @@ fn the_table_lists_every_export() {
 
 #[tear_pbt::test]
 fn no_call_breaks_the_core_or_another_handle() {
+    if !is_alone("no_call_breaks_the_core_or_another_handle") {
+        return;
+    }
     property(calls(25), |cx, calls| {
         let mut table = Table::default();
         // A handle nobody touches must come through everything.
@@ -593,6 +648,9 @@ fn bindings_that_read_are_not_shared() {
 /// Every export in turn, so that none is missed by chance.
 #[tear_pbt::test]
 fn every_export_takes_any_argument() {
+    if !is_alone("every_export_takes_any_argument") {
+        return;
+    }
     let picks = gens::vec(gens::tuple((u8::arbitrary(), u16::arbitrary())), 16..=16);
     property(picks, |_cx, picks| {
         let mut table = Table::default();
@@ -617,26 +675,32 @@ fn every_export_takes_any_argument() {
         close(table);
     })
     .runs(60)
+    // Each run calls every export.
+    .total_generation_timeout_ms(Some(180_000))
     .check();
 }
 
 #[tear_pbt::test]
 fn a_sink_that_calls_back_harms_nothing() {
-    property(gens::tuple((calls(20), gens::vec(gens::usize_range(0..=999), 20..=20))), |cx, (calls, inner)| {
+    if !is_alone("a_sink_that_calls_back_harms_nothing") {
+        return;
+    }
+    property(gens::tuple((calls(20), gens::vec(gens::tuple((gens::usize_range(0..=999), gens::u8_range(0..=2))), 20..=20))), |cx, (calls, inner)| {
         let mut table = Table::default();
-        for (call, inner) in calls.iter().zip(inner) {
+        for (call, (inner, how)) in calls.iter().zip(inner) {
             let kind = kind_of(EXPORTS[call.export].name);
             let same: Vec<&Export> = EXPORTS.iter().filter(|export| export.args.starts_with('h') && kind_of(export.name) == kind).collect();
             let inner = (!same.is_empty()).then(|| same[inner % same.len()]);
-            if let Err(problem) = make(call, &mut table, inner) {
+            if let Err(problem) = make(call, &mut table, inner.map(|inner| (inner, how == 0))) {
                 panic!("{:?} inside {problem}", inner.map(|inner| inner.name));
             }
-            cx.collect(match REENTERED.get() { None => "no call", Some(0) => "refused", Some(_) => "worked" });
+            cx.collect(match REENTERED.get() { None => "no call", Some(TRAPPED) => "trapped", Some(0) => "refused", Some(_) => "worked" });
         }
         close(table);
     })
     .cover("refused", 3.)
     .cover("worked", 3.)
+    .cover("trapped", 3.)
     .runs(200)
     .check();
 }
@@ -702,6 +766,9 @@ fn editor() -> edit::Editor {
 /// is closed by one of them at most.
 #[tear_pbt::test]
 fn threads_share_all_handles_safely() {
+    if !is_alone("threads_share_all_handles_safely") {
+        return;
+    }
     let threads = gens::vec(calls(12), 2..=4);
     property(gens::tuple((calls(10), threads)), |cx, (before, threads)| {
         let mut table = Table::default();
@@ -780,7 +847,8 @@ fn every_binding_works_on_another_thread() {
     .check();
 }
 
-/// Whether this is the process of its own that `test` starts here, where no other test has handles.
+/// Whether this is the process of its own that `test` starts here, where no other test has handles. A
+/// handle with one bit flipped can be one that another test has open.
 fn is_alone(test: &str) -> bool {
     if std::env::var_os("TEST_ALONE").is_some() {
         return true;
@@ -797,7 +865,10 @@ fn many_handles_at_once() {
     if !is_alone("many_handles_at_once") {
         return;
     }
-    let burst = gens::tuple((gens::usize_range(1..=8000), gens::usize_range(1..=9)));
+    // Mostly large ones that mostly stay open, or 10000 at once are too rare.
+    let count = gens::frequency([(2, gens::usize_range(6000..=8000)), (1, gens::usize_range(1..=8000))]);
+    let keep = gens::frequency([(2, gens::constant(1)), (1, gens::usize_range(1..=9))]);
+    let burst = gens::tuple((count, keep));
     property(gens::vec(burst, 1..=5), |cx, bursts| {
         let free = export("enq_update_sha256_free");
         let mut open: Vec<(u64, u32)> = Vec::new();
@@ -829,6 +900,25 @@ fn many_handles_at_once() {
     .cover("over 10000", 5.)
     .runs(12)
     .check();
+}
+
+/// A slot counts how often it was used and is given up when the count is full: an old handle never
+/// means something new.
+#[test]
+fn a_worn_out_slot_is_given_up() {
+    if !is_alone("a_worn_out_slot_is_given_up") {
+        return;
+    }
+    let free = export("enq_update_sha256_free");
+    let close = |handle| unsafe { (free.call)(&mut Frame { handles: vec![handle], ..Frame::default() }) };
+    let first = unsafe { enq_update_sha256_new() };
+    assert_eq!(close(first), 1);
+    for n in 0..(1 << 20) + 9 {
+        let handle = unsafe { enq_update_sha256_new() };
+        assert!(handle != 0 && handle != first, "after {n}");
+        assert_eq!(close(handle), 1);
+    }
+    assert_eq!(close(first), 0);
 }
 
 #[test]
