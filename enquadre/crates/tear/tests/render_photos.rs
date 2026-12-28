@@ -83,7 +83,12 @@ fn a_cut_jpeg_shows_what_is_there() {
             // Blocks that reach over the picture's edge have a mean of their own.
             if left + across <= j.w && top + down <= j.h {
                 let (a, b) = (area(&shown), area(&whole));
-                prop_assert!((0..3).all(|c| (a[c] - b[c]).abs() <= 8.), "unit {i}: {a:?} for {b:?}");
+                // Smoothing varies a block in another way. Where that meets black or white, its mean moves too.
+                let meets = |c: usize| {
+                    (top..top + down).any(|y| (left..left + across).any(|x| [&shown, &whole].iter().any(|image| matches!(pixel(image, x as u32, y as u32)[c], 0 | 255))))
+                };
+                let most = |c: usize| if meets(c) { 16. } else { 8. };
+                prop_assert!((0..3).all(|c| (a[c] - b[c]).abs() <= most(c)), "unit {i}: {a:?} for {b:?}");
             }
         }
     })

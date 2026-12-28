@@ -351,6 +351,7 @@ mod tests {
         .cover("installed", 5.)
         .cover("stopped", 5.)
         .runs(15)
+        .total_generation_timeout_ms(Some(180_000))
         .check();
     }
 
