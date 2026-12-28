@@ -330,7 +330,7 @@ mod tests {
         // macOS has no names that aren't text.
         let name = name.map(|bits| if cfg!(target_os = "macos") { String::from_utf8_lossy(&bits.concat()).into_owned().into() } else { std::ffi::OsString::from_vec(bits.concat()) });
         let runtime = gens::option(gens::tuple((name.clone(), gens::constant_from([0o700, 0o755]))));
-        property(gens::tuple((name.clone(), runtime, name)), |cx, (app, runtime, temp)| {
+        let test = property(gens::tuple((name.clone(), runtime, name)), |cx, (app, runtime, temp)| {
             let folder = tempfile::Builder::new().prefix("t").rand_bytes(3).tempdir().unwrap();
             let make = |name: &std::ffi::OsStr, mode| {
                 let path = folder.path().join(name);
@@ -355,9 +355,9 @@ mod tests {
             prop_assert!(UnixListener::bind(&socket).is_ok(), "{}", socket.display());
         })
         .cover("beside the settings", 10.)
-        .cover("elsewhere", 10.)
-        .cover("not text", if cfg!(target_os = "macos") { 0. } else { 20. })
-        .check();
+        .cover("elsewhere", 10.);
+        let test = if cfg!(target_os = "macos") { test } else { test.cover("not text", 20.) };
+        test.check();
     }
 
     /// Something is wrong with the folder or the lock file. The app starts all the same, unless one runs.

@@ -351,7 +351,7 @@ mod tests {
             "cat {file} > OUT; echo", "exec > OUT; cat", "sh -c 'cat \"{file}\" > OUT'", "eval 'cat \"{file}\"' > OUT",
             "env -i sh -c \"sh -c 'cat \\\"{file}\\\" > OUT'\"", "x={file}; cat \"$x\" > OUT",
         ]);
-        property(gens::tuple((odd_name(), commands, gens::bool())), |cx, (name, command, changes)| {
+        let test = property(gens::tuple((odd_name(), commands, gens::bool())), |cx, (name, command, changes)| {
             let folder = tempfile::tempdir().unwrap();
             let out = folder.path().join("out");
             let file = folder.path().join(&name);
@@ -372,10 +372,12 @@ mod tests {
             prop_assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2, "{command}");
         })
         .cover("odd", 20.)
-        .cover("not text", if cfg!(target_os = "macos") { 0. } else { 3. })
         .cover("plain", 5.)
-        .runs(100)
-        .check();
+        .total_generation_timeout_ms(Some(180_000))
+        .runs(100);
+        // macOS has no such names.
+        let test = if cfg!(target_os = "macos") { test } else { test.cover("not text", 3.) };
+        test.check();
     }
 
     /// A save during the command is newer than what the command made.
