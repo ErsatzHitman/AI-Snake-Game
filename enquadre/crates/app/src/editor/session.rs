@@ -13,7 +13,7 @@ use crate::{
     paddle, platform, site, store,
 };
 use enquadre_core::{
-    config::{self, Platform},
+    config,
     edit::{self, Action, Catalog, Command, Editor, Effect, Held, OcrEngine, PreviewMode, Scene, Slider, View},
     model::{Kind, Pt, Rect, Size, pt},
     render::{self, Image, Job, Preset, Renderer},
@@ -727,7 +727,7 @@ impl Ui {
 
 /// A file in the save folder, named after the time.
 pub fn new_file(format: render::Format) -> Ask {
-    let folder = log::answer(store::load().save_folder(Platform::HOST, &store::home()));
+    let folder = Some(store::save_folder(&store::load()));
     let stem = log::answer(config::capture_stem(platform::local_time())).unwrap_or_else(|| "Enquadre capture".into());
     Ask::Save { folder, name: format!("{stem}.{}", format.extension()) }
 }

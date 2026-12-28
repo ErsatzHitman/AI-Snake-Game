@@ -25,7 +25,7 @@ priv fn tidy_webp(file: [u8], more: u64) -> Option<Vec<u8>> {
         } else if chunk.starts_with(b"VP8L") {
             push_webp_chunk(mut out, chunk, more)
             break
-        } else if chunk.starts_with(b"VP8 ") {
+        } else if is_lossy(chunk) {
             if alpha is .Some(shape) {
                 if body.len() < 10 { return .None }
                 let w = (std.bytes.load_u16_le(body, 6) & 0x3fff).to_u32().wrapping_sub(1)
@@ -37,7 +37,7 @@ priv fn tidy_webp(file: [u8], more: u64) -> Option<Vec<u8>> {
                 push_webp_canvas(mut out, 0x10, canvas)
                 push_webp_chunk(mut out, shape, 0)
             }
-            push_webp_chunk(mut out, chunk, more)
+            push_lossy(mut out, chunk, more)
             break
         } else if chunk.starts_with(b"ANMF") {
             let .Some(frame) = tidy_webp_frame(chunk, more) else { return .None }
@@ -58,6 +58,18 @@ priv fn tidy_webp(file: [u8], more: u64) -> Option<Vec<u8>> {
 priv fn webp_chunk(file: [u8], at: u64) -> Option<[u8]> from { file } {
     if at + 8 > file.len() { return .None }
     .Some(file[at..std.num.min(at + 8 + std.bytes.load_u32_le(file, at + 4).to_u64(), file.len())])
+}
+
+/// Whether a chunk holds a lossy picture, by its name or the mark inside in case the name is damaged.
+priv fn is_lossy(chunk: [u8]) -> bool {
+    if chunk.starts_with(b"VP8 ") { return true }
+    !chunk.starts_with(b"ALPH") && !chunk.starts_with(b"ANMF") && chunk.len() >= 18 && std.bytes.eq(chunk[11..14], b"\x9d\x01\x2a")
+}
+
+priv fn push_lossy(mut out: Vec<u8>, chunk: [u8], more: u64) {
+    let named = chunk.to_vec()
+    for i in 0u64..4 { named[i] = b"VP8 "[i] }
+    push_webp_chunk(mut out, named, more)
 }
 
 priv fn push_webp_chunk(mut out: Vec<u8>, chunk: [u8], more: u64) {
@@ -115,9 +127,15 @@ priv fn tidy_webp_frame(frame: [u8], more: u64) -> Option<Vec<u8>> {
     let at: u64 = 24
     while true {
         let .Some(chunk) = webp_chunk(frame, at) else { return .None }
-        let last = chunk.starts_with(b"VP8 ") || chunk.starts_with(b"VP8L")
-        if last || chunk.starts_with(b"ALPH") { push_webp_chunk(mut out, chunk, if last { more } else { 0 }) }
-        if last { break }
+        if chunk.starts_with(b"VP8L") {
+            push_webp_chunk(mut out, chunk, more)
+            break
+        }
+        if is_lossy(chunk) {
+            push_lossy(mut out, chunk, more)
+            break
+        }
+        if chunk.starts_with(b"ALPH") { push_webp_chunk(mut out, chunk, 0) }
         at += (chunk.len() + 1) / 2 * 2
     }
     let size = (out.len() - 8).to_u32()

@@ -246,6 +246,44 @@ fn a_button_shows_its_state_on_itself() {
     .check();
 }
 
+/// The icon and the label of each button are inside it, clear of its edges, and an icon alone is in its middle.
+#[tear_pbt::test(runs = 10)]
+fn a_button_holds_its_icon_and_label() {
+    property((gens::f32_range(0.75..=3.), buttons()), |_, (scale, buttons)| {
+        let (width, height) = (1000, 300);
+        let output = Output { last: Some(Rect::new(0, 0, width, 100)), ..Output::display(width, height, scale) };
+        let mut session = session(Options { buttons, ..Options::default() }, &output, &vec![0; (width * height * 4) as usize]);
+        session.key(&press("r")).unwrap();
+        let bar = session.state().unwrap().bar.unwrap();
+        let shown = frame(&mut session, &output);
+        // Only what is written on the bar is this light, on the colored button more than on the others.
+        let light = |x: i32, y: i32| {
+            let least = if has(bar.copy, x, y) { 150 } else { 90 };
+            shown[((y * width + x) * 4) as usize..][..3].iter().all(|c| *c > least)
+        };
+        let all = [bar.copy, bar.save, bar.edit];
+        let mut inks: [Option<Rect>; 3] = [None; 3];
+        for y in bar.frame.top..bar.frame.bottom {
+            for x in (bar.frame.left..bar.frame.right).filter(|x| light(*x, y)) {
+                let n = all.iter().position(|on| has(*on, x, y));
+                prop_assert!(n.is_some(), "({x}, {y}) is written beside the buttons {all:?}");
+                let ink = &mut inks[n.unwrap()];
+                let r = ink.unwrap_or(Rect::new(x, y, x + 1, y + 1));
+                *ink = Some(Rect::new(r.left.min(x), r.top.min(y), r.right.max(x + 1), r.bottom.max(y + 1)));
+            }
+        }
+        for (on, ink) in all.into_iter().zip(inks) {
+            let ink = ink.unwrap_or_else(|| panic!("nothing on {on:?}"));
+            let gaps = [ink.left - on.left, on.right - ink.right, ink.top - on.top, on.bottom - ink.bottom].map(|gap| gap as f32 / scale);
+            prop_assert!(gaps.iter().all(|gap| *gap > 4.), "{gaps:?} around {ink:?} in {on:?}");
+            if buttons == Buttons::IconOnly {
+                prop_assert!((gaps[0] - gaps[1]).abs() < 3. && (gaps[2] - gaps[3]).abs() < 3., "{gaps:?} around {ink:?} in {on:?}");
+            }
+        }
+    })
+    .check();
+}
+
 /// The badge over the corner of an area reads differently for each size, and only then.
 #[tear_pbt::test(runs = 16)]
 fn the_badge_tells_the_size() {
@@ -379,6 +417,27 @@ fn the_magnifiers_middle_is_the_pixel_under_the_pointer() {
         let i = ((top + cell * 15 / 2) * SIDE + left + cell * 15 / 2) as usize * 4;
         let from = (py * SIDE + px) as usize * 4;
         prop_assert_eq!(&shown[i..i + 3], &pixels[from..from + 3], "at ({x}, {y})");
+        // Around it lie its neighbors, black past the edge.
+        let at = |x: i32, y: i32| &shown[(y * SIDE + x) as usize * 4..][..3];
+        for i in 0..15 * 15 {
+            let (col, row) = (i % 15, i / 15);
+            let (nx, ny) = (px + col - 7, py + row - 7);
+            let seen = (0..SIDE).contains(&nx) && (0..SIDE).contains(&ny);
+            let pixel = if seen { &pixels[(ny * SIDE + nx) as usize * 4..][..3] } else { &[0; 3] };
+            prop_assert_eq!(at(left + col * cell + cell / 2, top + row * cell + cell / 2), pixel, "cell {col}, {row} at ({x}, {y})");
+        }
+        // The frame is the same on every side, and so is the marker around the middle.
+        let line = (scale.round() as i32).max(1);
+        for (left, top, side, lines) in [(left, top, cell * 15, 2 * line), (left + 7 * cell, top + 7 * cell, cell, line)] {
+            for d in 0..lines {
+                let color = at(left + d, top + d);
+                let sides = |i: i32| [(left + i, top + d), (left + d, top + i), (left + i, top + side - 1 - d), (left + side - 1 - d, top + i)];
+                let even = (d..side - d).flat_map(sides).all(|(x, y)| at(x, y) == color);
+                prop_assert!(even, "line {d} of the frame of {side} at ({x}, {y})");
+            }
+        }
+        let around = [at(left, top), at(left + line, top + line), at(left + 7 * cell, top + 7 * cell)];
+        prop_assert!(around[0] == ACCENT && around[1] != ACCENT, "{around:?}");
     })
     .cover("beyond", 5.)
     .check();

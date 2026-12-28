@@ -455,9 +455,123 @@ fn a_changed_signature_never_passes() {
     .check();
 }
 
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for part in bytes.chunks(3) {
+        let bits = part.iter().chain([&0; 2]).take(3).fold(0, |bits, &byte| bits << 8 | byte as usize);
+        text.extend((0..4).map(|i| if i <= part.len() { BASE64[bits >> (18 - 6 * i) & 63] as char } else { '=' }));
+    }
+    text
+}
+
+fn unbase64(text: &str) -> Vec<u8> {
+    let bits: Vec<u8> = text.bytes().filter_map(|c| BASE64.iter().position(|&d| d == c)).flat_map(|n| (0..6).rev().map(move |i| (n >> i & 1) as u8)).collect();
+    bits.as_chunks::<8>().0.iter().map(|byte| byte.iter().fold(0, |byte, bit| byte << 1 | bit)).collect()
+}
+
+/// Adds the order of the curve's group: the equation of the signature still holds.
+fn add_order(scalar: &mut [u8]) {
+    let mut order = [0u8; 32];
+    order[..16].copy_from_slice(&0x14de_f9de_a2f7_9cd6_5812_631a_5cf5_d3ed_u128.to_le_bytes());
+    order[31] = 0x10;
+    let mut carry = 0;
+    for (byte, add) in scalar.iter_mut().zip(order) {
+        let sum = u16::from(*byte) + u16::from(add) + carry;
+        (*byte, carry) = (sum as u8, sum >> 8);
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Forge {
+    /// Flips a bit of the key, the signature or the comment's signature.
+    Flip(usize, usize),
+    /// Another number for the same scalar.
+    Order(usize),
+    /// A point of small order, by its number, for the key or a signature's point; with a scalar of 0.
+    Small(usize, usize, bool),
+    /// The signature of another text, or of another comment.
+    Other(usize),
+    Lines(&'static str),
+    Cut(usize),
+}
+
+/// The core accepts exactly the signatures that minisign itself accepts.
+#[tear_pbt::test]
+fn signatures_pass_as_minisign_says() {
+    let forge = gens::one_of(vec![
+        gens::tuple((gens::usize_range(0..=2), gens::usize_range(0..=599))).map(|(what, bit)| Forge::Flip(what, bit)),
+        gens::usize_range(1..=2).map(Forge::Order),
+        gens::tuple((gens::usize_range(0..=2), gens::usize_range(0..=4), bool::arbitrary())).map(|(what, n, zero)| Forge::Small(what, n, zero)),
+        gens::usize_range(1..=2).map(Forge::Other),
+        gens::constant_from(["\r\n", "\n\n", "\r", " \n", "\n "]).map(Forge::Lines),
+        gens::usize_range(0..=5).map(Forge::Cut),
+    ]);
+    property(gens::tuple((gens::vec(forge, 0..=3), odd_text())), |cx, (forges, more)| {
+        let sums = format!("{}  {ASSET}\n{more}", "a".repeat(64));
+        let comment = "enquadre-release:v0.2.0";
+        let signature = sign(&sums, comment);
+        let lines: Vec<&str> = signature.lines().collect();
+        let mut parts = [unbase64(&public_key()), unbase64(lines[1]), unbase64(lines[3])];
+        let (mut end, mut kept) = ("\n", 4);
+        // Where the point starts in each.
+        const POINTS: [usize; 3] = [10, 10, 0];
+        for forge in &forges {
+            match *forge {
+                Forge::Flip(what, bit) => {
+                    let bytes = &mut parts[what];
+                    let bit = bit % (bytes.len() * 8);
+                    bytes[bit / 8] ^= 1 << (bit % 8);
+                }
+                Forge::Order(what) => add_order(&mut parts[what][POINTS[what] + 32..]),
+                Forge::Small(what, n, has_no_scalar) => {
+                    // The identity, the point of order 2, those of order 4, and one that is no canonical number.
+                    let point = |low: u8, middle: u8, high: u8| -> Vec<u8> { std::iter::once(low).chain([middle; 30]).chain([high]).collect() };
+                    let point = [point(1, 0, 0), point(0xec, 0xff, 0x7f), point(0, 0, 0), point(0, 0, 0x80), point(0xee, 0xff, 0x7f)][n].clone();
+                    parts[what][POINTS[what]..][..32].copy_from_slice(&point);
+                    if what > 0 && has_no_scalar {
+                        parts[what][POINTS[what] + 32..].fill(0);
+                    }
+                }
+                Forge::Other(what) => {
+                    let other = if what == 1 { sign("other", comment) } else { sign(&sums, "enquadre-release:v0.1.0") };
+                    parts[what] = unbase64(other.lines().nth(what * 2 - 1).unwrap());
+                }
+                Forge::Lines(with) => end = with,
+                Forge::Cut(n) => kept = n,
+            }
+        }
+        let key = base64(&parts[0]);
+        let mut lines = vec![lines[0].to_owned(), base64(&parts[1]), lines[2].to_owned(), base64(&parts[2]), "more".into()];
+        lines.truncate(kept);
+        let signature = lines.join(end);
+        // Minisign reads a key of any algorithm, and then checks with its own, and it takes spaces after a
+        // line. The core refuses both.
+        let is_known = parts[0].starts_with(b"Ed") || parts[0].starts_with(b"ED");
+        let is_exact = !signature.lines().take(4).any(|line| line.ends_with([' ', '\r']));
+        let says = is_known && is_exact && minisign::PublicKey::from_base64(&key).is_ok_and(|key| {
+            minisign::SignatureBox::from_string(&signature)
+                .is_ok_and(|signature| minisign::verify(&key, &signature, std::io::Cursor::new(&sums), true, false, false).is_ok())
+        });
+        let passes = match verify_sums(&key, &version("0.2.0"), &sums, &signature, ASSET) {
+            Ok(_) => true,
+            Err(Error::Refused(why)) => !why.contains("ignature") && !why.contains("key"),
+            Err(Error::Trap(trap)) => panic!("{trap}"),
+        };
+        cx.collect(if says { "passes" } else { "refused" });
+        prop_assert_eq!(passes, says, "{forges:?} {signature:?}");
+    })
+    .cover("refused", 30.)
+    .cover("passes", 5.)
+    .runs(300)
+    .check();
+}
+
 // ---- kinds of installs --------------------------------------------------------------------------
 
-/// The original's classification of an executable's path.
+/// The original's classification of an executable's path. But a program is only of the
+/// Flatpak, snap or AppImage that it is in, whatever the variables say.
 fn model_method(platform: Platform, exe: &str, found: &InstallContext) -> InstallMethod {
     let normal = |path: &str| {
         let path = path.replace('\\', "/");
@@ -467,11 +581,16 @@ fn model_method(platform: Platform, exe: &str, found: &InstallContext) -> Instal
         }
     };
     let exe = normal(exe);
+    let is_inside = |folder: &str| {
+        let folder = normal(folder);
+        let folder = folder.trim_end_matches('/');
+        !folder.is_empty() && exe.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+    };
     let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| exe.starts_with(prefix));
     match platform {
-        Platform::Linux if !found.flatpak_id.is_empty() || found.flatpak_info_exists || starts(&["/app/"]) => InstallMethod::Flatpak,
-        Platform::Linux if !found.snap.is_empty() || starts(&["/snap/"]) => InstallMethod::Snap,
-        Platform::Linux if !found.appimage.is_empty() => InstallMethod::AppImage,
+        Platform::Linux if starts(&["/app/"]) => InstallMethod::Flatpak,
+        Platform::Linux if is_inside(&found.snap) || starts(&["/snap/"]) => InstallMethod::Snap,
+        Platform::Linux if !found.appimage.is_empty() && is_inside(&found.appdir) => InstallMethod::AppImage,
         Platform::Linux if exe.contains("/linuxbrew/") || exe.contains("/Cellar/") => InstallMethod::HomebrewFormula,
         Platform::Linux if starts(&["/usr/"]) && !starts(&["/usr/local/"]) => InstallMethod::DistroPackage,
         Platform::Linux if starts(&["/bin/", "/sbin/", "/nix/store/", "/gnu/store/", "/run/current-system/"]) => InstallMethod::DistroPackage,
@@ -501,6 +620,24 @@ fn model_method(platform: Platform, exe: &str, found: &InstallContext) -> Instal
     }
 }
 
+/// A terminal or an editor that is a snap, an AppImage or a Flatpak hands its variables to all it starts. They say
+/// nothing about this copy.
+#[tear_pbt::test]
+fn variables_of_another_app_change_nothing() {
+    let exe = gens::constant_from(["/opt/enquadre/Enquadre", "/home/me/bin/Enquadre", "/usr/bin/enquadre", "/home/linuxbrew/bin/Enquadre", "/nix/store/x/bin/Enquadre", "/tmp/.mount_Other/Enquadre"]);
+    let other = |values: &'static [&'static str]| gens::constant_from(values.to_vec()).map(String::from);
+    let others = gens::tuple((other(&["", "/snap/code/170", "/snap/code/170/"]), other(&["", "/home/me/Editor.AppImage"]), other(&["", "com.example.Editor"])));
+    property(gens::tuple((exe, others)), |cx, (exe, (snap, appimage, flatpak_id))| {
+        cx.collect(if snap.is_empty() && appimage.is_empty() && flatpak_id.is_empty() { "none" } else { "inherited" });
+        let info = |found: &InstallContext| install_info(Platform::Linux, exe, found).unwrap();
+        let appdir = if appimage.is_empty() { "" } else { "/tmp/.mount_EditorX" }.into();
+        let found = InstallContext { snap, appimage, appdir, flatpak_id, ..InstallContext::default() };
+        prop_assert_eq!(info(&found), info(&InstallContext::default()));
+    })
+    .cover("inherited", 30.)
+    .check();
+}
+
 #[tear_pbt::test]
 fn installs_are_told_apart_as_before() {
     let bits = [
@@ -514,11 +651,19 @@ fn installs_are_told_apart_as_before() {
     };
     let variable = || gens::frequency([(6, gens::constant(String::new())), (1, path())]);
     let roots = gens::constant_from(["", "D:\\Scoop\\", "D:/Scoop", "/", "\\\\"].map(String::from));
-    let found = gens::tuple((variable(), bool::arbitrary(), variable(), variable(), roots, path(), bool::arbitrary()));
+    let packages = gens::tuple((variable(), variable(), variable(), gens::u8_range(0..=4)));
+    let found = gens::tuple((variable(), packages, roots, path(), bool::arbitrary()));
     let platform = gens::constant_from([Platform::Windows, Platform::MacOs, Platform::Linux]);
     property(gens::tuple((platform, path(), found)), |cx, (platform, exe, found)| {
-        let (flatpak_id, flag, snap, appimage, scoop, home, homebrew_cask_present) = found;
-        let found = InstallContext { flatpak_id, flatpak_info_exists: flag && snap.len() == 1, snap, appimage, scoop_global: scoop.clone(), scoop, home, homebrew_cask_present };
+        let (flatpak_id, (mut snap, mut appimage, mut appdir, own), scoop, home, homebrew_cask_present) = found;
+        // Often enough it really is that package.
+        let folder = exe.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned();
+        match own {
+            0 => snap = folder,
+            1 | 2 => (appimage, appdir) = ("/home/me/Enquadre.AppImage".into(), folder),
+            _ => {}
+        }
+        let found = InstallContext { flatpak_id, snap, appimage, appdir, scoop_global: scoop.clone(), scoop, home, homebrew_cask_present };
         let info = install_info(platform, &exe, &found).unwrap();
         cx.collect(format!("{:?}", info.method));
         prop_assert_eq!(info.method, model_method(platform, &exe, &found));
@@ -526,6 +671,8 @@ fn installs_are_told_apart_as_before() {
     .cover("HomebrewCask", 1.)
     .cover("DistroPackage", 1.)
     .cover("Scoop", 1.)
+    .cover("AppImage", 1.)
+    .cover("Snap", 1.)
     .runs(500)
     .check();
 }

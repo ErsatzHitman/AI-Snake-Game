@@ -131,9 +131,9 @@ fn a_dropped_drag_leaves_nothing_behind() {
         still.act(Action::Tool { tool: Tool::Crop });
         prop_assert_eq!(tools(&mut window.stage), tools(&mut still.stage));
     })
-    .cover("slider", 4.)
-    .cover("drawing", 5.)
-    .cover("moving", 1.)
+    .cover("slider", 10.)
+    .cover("drawing", 15.)
+    .cover("moving", 5.)
     .check();
 }
 

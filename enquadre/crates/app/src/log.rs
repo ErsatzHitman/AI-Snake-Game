@@ -2,12 +2,15 @@
 //! event, appended by one writer thread per process. The core decides what is written and when;
 //! this owns the file, the clock and the thread. While the log is off, a call costs one atomic load.
 
+#[cfg(unix)]
+use crate::raw::Raw;
 use crate::store;
 use enquadre_core::{
     Trap,
     config::{self, DebugFlag, Event, Journal, LogRequest, LogTarget, Moment, Platform, QUEUE_CAPACITY, SLOW_IO_US, Summary, Writes},
 };
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::Path,
@@ -18,6 +21,8 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(unix)]
+use std::path::PathBuf;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LOGGER: Mutex<Option<Logger>> = Mutex::new(None);
@@ -47,9 +52,10 @@ impl Drop for Guard {
 /// Opens the log if the flag or the variable asks for one. Call it once, before other threads
 /// start: it exports the variable for child processes.
 pub fn init(flag: Option<&DebugFlag>, role: &str) -> Guard {
-    if let Some(request) = LogRequest::new(flag, std::env::var_os(config::DEBUG_VARIABLE).as_deref()) {
+    let variable = std::env::var_os(config::DEBUG_VARIABLE);
+    if let Some(request) = request(flag, variable.as_deref()) {
         let cwd = std::env::current_dir().ok();
-        match config::log_target(Platform::HOST, &request, &store::folder(), cwd.as_deref()) {
+        match target(request, &store::folder(), cwd.as_deref()) {
             Ok(Some(target)) => match Logger::open(&target, role) {
                 Ok(logger) => {
                     if target.announce {
@@ -67,6 +73,38 @@ pub fn init(flag: Option<&DebugFlag>, role: &str) -> Guard {
         }
     }
     Guard
+}
+
+type Request<'a> = (Option<&'a DebugFlag>, Option<&'a OsStr>);
+
+fn request<'a>(flag: Option<&'a DebugFlag>, variable: Option<&'a OsStr>) -> Option<Request<'a>> {
+    (flag.is_some() || variable.is_some()).then_some((flag, variable))
+}
+
+fn target((flag, variable): Request, folder: &Path, cwd: Option<&Path>) -> Result<Option<LogTarget>, Trap> {
+    let ask = |flag: Option<&DebugFlag>, variable: Option<&OsStr>, folder: &Path, cwd: Option<&Path>| match LogRequest::new(flag, variable) {
+        Some(request) => config::log_target(Platform::HOST, &request, folder, cwd),
+        None => Ok(None),
+    };
+    // Not every path is text.
+    #[cfg(unix)]
+    {
+        let named = if let Some(DebugFlag::Path(path)) = flag { Some(path) } else { None };
+        let texts = [named.map(|path| path.as_os_str()), variable, Some(folder.as_os_str()), cwd.map(Path::as_os_str)];
+        if let Some(raw) = Raw::apart_from_os(&texts.map(Option::unwrap_or_default)) {
+            let text = |path: &OsStr| PathBuf::from(raw.os_text(path));
+            let flag = named.map(|path| DebugFlag::Path(text(path.as_os_str()))).or(flag.cloned());
+            let (variable, cwd) = (variable.map(text), cwd.map(|cwd| text(cwd.as_os_str())));
+            let target = ask(flag.as_ref(), variable.as_ref().map(|path| path.as_os_str()), &text(folder.as_os_str()), cwd.as_deref())?;
+            return Ok(target.map(|target| LogTarget {
+                path: raw.path(target.path),
+                previous: raw.path(target.previous),
+                lock: target.lock.map(|lock| raw.path(lock)),
+                ..target
+            }));
+        }
+    }
+    ask(flag, variable, folder, cwd)
 }
 
 /// Writes what is queued and ends the log. Call it before `process::exit`; twice is fine.
@@ -285,6 +323,16 @@ mod tests {
     use super::*;
     use tear_pbt::prelude::*;
 
+    /// What TEAR found: a log in a folder that isn't text went to one with another name.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_goes_into_a_folder_that_is_not_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let folder = Path::new(OsStr::from_bytes(b"/app/\xff"));
+        let target = target((Some(&DebugFlag::Default), None), folder, None).unwrap().unwrap();
+        assert_eq!(target.path.parent(), Some(folder));
+    }
+
     #[test]
     fn a_log_holds_every_event_in_order_and_rotates_when_alone() {
         let folder = tempfile::tempdir().unwrap();
@@ -319,6 +367,36 @@ mod tests {
         file.set_len(17 << 20).unwrap();
         assert!(rotate(&target, target.lock.as_deref().unwrap()).is_some());
         assert!(target.previous.exists() && !target.path.exists());
+    }
+
+    /// The log is the file that was asked for, whatever bytes its path has.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn the_log_is_where_it_was_asked_for() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let bits = gens::constant_from([&b"/"[..], b"a", b"\xff", b"\xe9t\xe9", "é漢".as_bytes(), "\u{e0ff}".as_bytes(), b" ", b"log.jsonl"]);
+        let path = gens::vec(bits, 1..=4).map(|bits| PathBuf::from(OsString::from_vec(bits.concat())));
+        let kind = gens::constant_from(["flag", "default", "inherited"]);
+        property(gens::tuple((path.clone(), path.clone(), path, kind)), |cx, (named, folder, cwd, kind)| {
+            cx.collect(if [&named, &folder, &cwd].iter().all(|path| path.to_str().is_some()) { "text" } else { "not text" });
+            let (folder, cwd) = (Path::new("/app").join(folder.strip_prefix("/").unwrap_or(&folder)), Path::new("/cwd").join(cwd.strip_prefix("/").unwrap_or(&cwd)));
+            let flag = match kind {
+                "flag" => Some(DebugFlag::Path(named.clone())),
+                "default" => Some(DebugFlag::Default),
+                _ => None,
+            };
+            let variable = (kind == "inherited").then_some(named.as_os_str());
+            let Some(target) = target((flag.as_ref(), variable), &folder, Some(&cwd)).unwrap() else { return prop_assert_eq!(kind, "inherited") };
+            let same = |path: &Path| path.components().collect::<PathBuf>();
+            if kind == "default" {
+                prop_assert_eq!(target.path.parent().map(same), Some(same(&folder)));
+            } else {
+                prop_assert_eq!(same(&target.path), same(&cwd.join(&named)));
+            }
+            config::should_rotate(&target, true, 1 << 30).unwrap();
+        })
+        .cover("not text", 20.)
+        .check();
     }
 
     /// Several processes write one log at once, some with odd names: every line is whole, and each

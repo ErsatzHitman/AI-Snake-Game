@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod damage;
+pub mod forms;
 pub mod jpeg;
 
 use enquadre_core::{

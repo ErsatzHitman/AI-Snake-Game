@@ -68,7 +68,8 @@ pub fn spec<S: 'static>(title: &'static str, size: (f32, f32), view: fn(&S, &mut
 
 /// The app of a process, known to the desktop as Enquadre.
 pub fn app<S: 'static>(spec: AppSpec<S>) -> App<S> {
-    App::new(spec).app_id(site::APP_ID)
+    // The core decides which keys work without a modifier (Insert).
+    App::new(spec).app_id(site::APP_ID).allow_unmodified_shortcuts()
 }
 
 /// The window-wide defaults: text color, focus ring and tooltips. Call it at the start of every view.
@@ -108,6 +109,23 @@ pub fn keycaps(keys: &str) -> [String; 1] {
 /// default springs are off, and what should move says so (`offset_motion`, `opacity_motion`).
 pub fn window() -> El {
     col().w_full().h_full().fill(rgb(BG)).motion(Spring::NONE)
+}
+
+/// The column of a window that is `height` high, and higher when its content is. The window needs
+/// `App::fit_content_height`.
+pub fn fitted_window(height: f32) -> El {
+    col().w_full().min_h(height).fill(rgb(BG)).motion(Spring::NONE)
+}
+
+/// Shows the last change in a window that has its content's height by now, as the system would make it.
+#[cfg(test)]
+pub fn fit<S: 'static>(window: &mut rune::Runtime<S>) -> (f32, f32) {
+    window.core_mut().host.set_fit_height(true);
+    window.frame(0.1);
+    let size = (window.viewport().0, window.content_height());
+    window.set_viewport(size, 1.);
+    window.frame(0.1);
+    size
 }
 
 pub fn control_shadow() -> Shadow {
@@ -231,6 +249,8 @@ pub fn shortcut_field<S: 'static>(field: &ShortcutField, settings: &Settings, ho
         .label(format!("Capture shortcut, {main}"))
         .focusable(true)
         .items_center()
+        .flex_wrap()
+        .shrink()
         .gap(6.)
         .radius(8.)
         .cursor(Cursor::Pointer)
@@ -256,7 +276,8 @@ pub fn shortcut_field<S: 'static>(field: &ShortcutField, settings: &Settings, ho
                 .child(text(*label).font(sans(13., MEDIUM))),
         );
     }
-    let line = row().items_center().justify_between().min_h(40.).child(label("Capture shortcut")).child(caps);
+    // Many keys go below the label.
+    let line = row().items_center().justify_between().flex_wrap().min_h(40.).child(label("Capture shortcut")).child(caps);
 
     // The way back to the default sits on the line below with any problem, because the welcome window has
     // no room beside the caps.
@@ -296,15 +317,14 @@ fn record<S>(s: &mut S, host: ShortcutHost<S>, event: &KeyEvent, tx: &mut Tx) ->
         tx.blur();
         return true;
     }
-    let Some(press) = shortcuts::key_press(event, tx) else { return true };
-    match config::accelerator(Platform::HOST, &press) {
-        Ok(Ok(keys)) => {
+    match shortcuts::recorded(event, tx) {
+        Some(Ok(keys)) => {
             *(host.field)(s) = ShortcutField::default();
             tx.blur();
             (host.save)(s, keys, tx);
         }
-        Ok(Err(problem)) => (host.field)(s).problem = Some(problem),
-        Err(trap) => (host.field)(s).problem = Some(trap.to_string()),
+        Some(Err(problem)) => (host.field)(s).problem = Some(problem),
+        None => {}
     }
     true
 }

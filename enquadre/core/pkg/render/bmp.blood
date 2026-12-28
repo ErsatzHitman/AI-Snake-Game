@@ -5,21 +5,28 @@ namespace render
 /// `file` with its pixels after its header and palette.
 priv fn bmp_with_places(file: [u8]) -> Vec<u8> {
     let out = file.to_vec()
-    if file.len() < 70 { return out }
+    if file.len() < 26 { return out }
     let size = std.bytes.load_u32_le(file, 14)
-    let masks = std.bytes.load_u32_le(file, 30) == 3
-    let bits = std.bytes.load_u16_le(file, 28).to_u64()
-    let used = std.num.min(std.bytes.load_u32_le(file, 46).to_u64(), 256)
+    // The oldest header has short numbers and three bytes for a color.
+    let old = size == 12
+    if !old && file.len() < 54 { return out }
+    let masks = !old && std.bytes.load_u32_le(file, 30) == 3
+    let bits = std.bytes.load_u16_le(file, if old { 24 } else { 28 }).to_u64()
+    let used = if old { 0 } else { std.num.min(std.bytes.load_u32_le(file, 46).to_u64(), 256) }
     let colors: u64 = if bits > 8 { 0 } else if used == 0 { 1u64 << bits.to_u32() } else { used }
-    let end = if size == 40 && masks { 66 } else { size.to_u64() + 14 + colors * 4 }
+    let end = if size == 40 && masks { 66 } else { size.to_u64() + 14 + colors * (if old { 3 } else { 4 }) }
     let at = std.bytes.load_u32_le(file, 10).to_u64()
     if at >= end || end > file.len() { return out }
-    let height = std.bytes.load_u32_le(file, 22)
+    let width = if old { std.bytes.load_u16_le(file, 18).to_u32() } else { std.bytes.load_u32_le(file, 18) }
+    let height = if old { std.bytes.load_u16_le(file, 20).to_u32() } else { std.bytes.load_u32_le(file, 22) }
     let rows = (if height > 0x7fffffff { height.wrapping_neg() } else { height }).to_u64()
-    let stride = (std.bytes.load_u32_le(file, 18).to_u64() * bits + 31) / 32 * 4
+    let stride = (width.to_u64() * bits + 31) / 32 * 4
     // Either place may be the damaged one.
     let right = colors == 0 && (rows == 0 || (file.len() - at) / rows == stride && (file.len() - at) % rows == 0)
-    let place = if right { at } else { end }
+    // Some writers leave a few bytes free before the pixels.
+    let gap = (file.len() - end).saturating_sub(stride * rows)
+    let packed = !old && !masks && std.bytes.load_u32_le(file, 30) != 0
+    let place = if right { at } else if gap < 16 && !packed { end + gap } else { end }
     for shift in [0u32, 8, 16, 24] { out[10 + (shift / 8).to_u64()] = (place >> shift).to_u8() }
     // What follows the masks doesn't matter here.
     if size > 56 && colors == 0 { out[14] = if masks { 56 } else { 40 } }
@@ -28,7 +35,7 @@ priv fn bmp_with_places(file: [u8]) -> Vec<u8> {
 
 /// The picture of a `w` x `h` bitmap that `image` refuses, or `None` when nothing is left.
 priv fn mended_bmp(file: [u8], w: u32, h: u32) -> Option<image.Image> {
-    if file.len() < 70 { return .None }
+    if file.len() < 54 { return .None }
     match std.bytes.load_u32_le(file, 30) {
         1 | 2 => mended_runs(file, w, h)
         3 => masked_bmp(file, w, h)
@@ -39,7 +46,7 @@ priv fn mended_bmp(file: [u8], w: u32, h: u32) -> Option<image.Image> {
 /// A bitmap whose masks say which bits of a pixel hold each channel.
 priv fn masked_bmp(file: [u8], w: u32, h: u32) -> Option<image.Image> {
     let bits = std.bytes.load_u16_le(file, 28).to_u32()
-    if bits != 16 && bits != 32 { return .None }
+    if bits != 16 && bits != 32 || file.len() < 70 { return .None }
     let masks: [u32; 4] = [0; 4]
     // Only longer headers have a mask for the fourth channel.
     let count: u64 = if std.bytes.load_u32_le(file, 14) < 56 { 3 } else { 4 }

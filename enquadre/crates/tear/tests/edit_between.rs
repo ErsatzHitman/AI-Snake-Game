@@ -174,6 +174,8 @@ fn the_star_reminder_never_interrupts_a_task() {
         ("button", vec![act(Action::Shortcuts), act(Action::Shortcuts)]),
         ("key", vec![Command::Key { key: "p".into(), ctrl: false, shift: false, alt: false, text: None }]),
         ("hex", vec![Command::PressHex]),
+        ("pasted color", vec![Command::PastedHex { text: "#123456".into() }]),
+        ("pasted text", vec![Command::PastedText { text: "a".into() }]),
         ("engine", vec![Command::DismissOcr]),
         ("discard", vec![Command::Discard { choice: DiscardChoice::Cancel }]),
     ];

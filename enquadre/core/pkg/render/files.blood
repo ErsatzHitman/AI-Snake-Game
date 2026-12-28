@@ -180,7 +180,11 @@ priv fn opened_webp(bytes: [u8], tidy: [u8]) -> image.Image fails { image.Error 
 }
 
 priv fn decode_as_stored(bytes: [u8]) -> image.Image fails { image.Error } {
-    if tidy_png(bytes) is .Some(file) { return opened(file)? }
+    if tidy_png(bytes) is .Some(file) {
+        let whole = try opened(file)
+        if whole is .Err(_) && mended_png(bytes) is .Some(plain) { return opened(plain)? }
+        return whole?
+    }
     if tidy_webp(bytes, 0) is .Some(file) {
         let out = opened_webp(bytes, file)?
         if !has_webp_alpha(file) { make_opaque(mut out) }
@@ -188,9 +192,13 @@ priv fn decode_as_stored(bytes: [u8]) -> image.Image fails { image.Error } {
     }
     if bytes.starts_with(b"\xff\xd8") {
         // Without its end marker, `image` would show a progressive file in squares, or none.
-        let cut = !(last_marker(bytes, 0xd9) > last_marker(bytes, 0xda))
-        if !cut && !has_odd_headers(bytes) {
-            let whole = try opened(bytes)
+        if jpeg_end(bytes) is .Some(end) {
+            // Phones append a second picture or a video.
+            let photo = bytes[..end]
+            if has_odd_headers(photo) {
+                if mended_jpeg(photo) is .Some(file) { return opened(file)? }
+            }
+            let whole = try opened(photo)
             if whole is .Ok(out) { return move out }
         }
         let .Some(file) = mended_jpeg(bytes) else { return opened(ended_jpeg(bytes))? }
@@ -260,35 +268,6 @@ priv fn clear_around_gif_frame(file: [u8], mut out: image.Image) {
 priv fn gif_byte(file: [u8], at: u64) -> u64 { if at < file.len() { file[at].to_u64() } else { 0 } }
 
 priv fn gif_side(file: [u8], at: u64) -> u32 { (gif_byte(file, at) | (gif_byte(file, at + 1) << 8)).to_u32() }
-
-/// A PNG file with only the chunks that make up the picture, or `None` for another format. `image`
-/// refuses an empty `tRNS` chunk, bytes after the end and a missing or damaged end. Other readers
-/// don't.
-priv fn tidy_png(file: [u8]) -> Option<Vec<u8>> {
-    if file.len() < 8 || !std.bytes.eq(file[..8], b"\x89PNG\x0d\x0a\x1a\x0a") { return .None }
-    let out: Vec<u8> = Vec.with_capacity(file.len() + 12)
-    out.push_bytes(file[..8])
-    let at: u64 = 8
-    let any = false
-    while at + 12 <= file.len() {
-        let end = at + std.bytes.load_u32_be(file, at).to_u64() + 12
-        let name = file[at + 4..at + 8]
-        let pixels = std.bytes.eq(name, b"IDAT")
-        // The pixel data is in one piece, and nothing matters after it.
-        if any && !pixels { break }
-        any = pixels
-        let needed = pixels || std.bytes.eq(name, b"IHDR") || std.bytes.eq(name, b"PLTE") || end > at + 12 && std.bytes.eq(name, b"tRNS")
-        if end > file.len() {
-            // A cut chunk: leave it for `image` to refuse.
-            if needed { out.push_bytes(file[at..]) }
-            break
-        }
-        if needed { out.push_bytes(file[at..end]) }
-        at = end
-    }
-    out.push_bytes(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
-    .Some(move out)
-}
 
 /// Reads a Windows clipboard bitmap: a BMP file without its 14-byte file header.
 pub fn decode_dib(dib: [u8]) -> image.Image fails { image.Error } {

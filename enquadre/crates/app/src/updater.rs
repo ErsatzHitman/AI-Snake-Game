@@ -54,11 +54,13 @@ pub fn install_info() -> &'static InstallInfo {
             let probes = log::answer(update::cask_probes(&var("HOMEBREW_PREFIX"), site::VERSION)).unwrap_or_default();
             probes.iter().any(|probe| Path::new(&probe.dir).is_dir() && !Path::new(&probe.app).exists())
         };
+        // As the path of the executable is, without links.
+        let folder = |name| Path::new(&var(name)).canonicalize().map_or_else(|_| var(name), |folder| text(&folder));
         let found = InstallContext {
             flatpak_id: var("FLATPAK_ID"),
-            flatpak_info_exists: cfg!(target_os = "linux") && Path::new("/.flatpak-info").exists(),
-            snap: var("SNAP"),
+            snap: folder("SNAP"),
             appimage: var("APPIMAGE"),
+            appdir: folder("APPDIR"),
             scoop: var("SCOOP"),
             scoop_global: var("SCOOP_GLOBAL"),
             home: var("HOME"),
@@ -77,6 +79,18 @@ pub fn install_info() -> &'static InstallInfo {
 /// An environment variable, empty if unset.
 fn var(name: &str) -> String {
     env::var_os(name).map(|value| value.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The AppImage this copy runs from. The variable alone doesn't tell: a terminal that is an AppImage hands
+/// its own to all it starts. Quick.
+pub fn appimage() -> Option<String> {
+    (install_info().method == InstallMethod::AppImage).then(|| var("APPIMAGE"))
+}
+
+/// The id of the Flatpak this copy is in, as [`appimage`].
+#[cfg(target_os = "linux")]
+pub fn flatpak() -> Option<String> {
+    (install_info().method == InstallMethod::Flatpak).then(|| var("FLATPAK_ID")).filter(|id| !id.is_empty())
 }
 
 fn text(path: &Path) -> String {
@@ -100,7 +114,7 @@ fn this_copy() -> Site {
         method: install_info().method,
         has_uninstaller: exe.parent().is_some_and(|folder| folder.join("Uninstall.exe").is_file()),
         exe: text(&exe),
-        appimage: var("APPIMAGE"),
+        appimage: appimage().unwrap_or_default(),
         updates_dir: text(&updates_folder()),
         system_root: var("SystemRoot"),
         home: var("HOME"),

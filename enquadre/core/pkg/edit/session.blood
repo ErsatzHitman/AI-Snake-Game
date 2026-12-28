@@ -529,6 +529,7 @@ priv fn close(mut s: Session) {
 }
 
 priv fn answer_discard(mut s: Session, choice: DiscardChoice) {
+    if s.discard.is_none() { return }
     if choice is .Cancel { s.discard = .None } else { close(mut s) }
 }
 
@@ -790,7 +791,8 @@ priv fn set_tool(mut s: Session, tool: Tool) {
         s.editor.doc.frame.enabled = true
         s.editor.commit()
     }
-    if tool != s.tool && !(tool is .Select) { s.selected = .None }
+    // Sampling hides the selection of the tool it goes back to.
+    if tool != (s.sampling_return ?? s.tool) && !(tool is .Select) { s.selected = .None }
     s.sampling_return = .None
     s.hover_sample = .None
     s.picker = .None
@@ -810,6 +812,11 @@ priv fn fill_of(kind: model.Kind) -> Option<u32> {
         _ => .None
     }
 }
+
+/// Whether the color and the size of a shape show. Redactions have neither.
+priv fn takes_color(kind: model.Kind) -> bool { !(kind is .Redact { .. } | .Spotlight(_) | .Image { .. }) }
+
+priv fn takes_size(kind: model.Kind) -> bool { takes_color(kind) && !(kind is .Highlight(_)) }
 
 priv fn takes_fill(kind: model.Kind) -> bool { kind is .Rectangle { .. } | .Circle { .. } | .Text { .. } }
 
@@ -874,6 +881,7 @@ priv fn pick(mut s: Session, color: u32, commit: bool) {
     let highlighted = if s.selected_shape() is .Some(shape) { shape.kind is .Highlight(_) } else { false }
     if s.tool is .Highlight || highlighted { s.highlight = color } else { s.color = color }
     let .Some(i) = s.selection() else { return }
+    if !takes_color(s.editor.doc.shapes[i].kind) { return }
     s.editor.edit()
     s.editor.doc.shapes[i].color = model.rgb(color)
     if commit { commit_unless_typing(mut s) }

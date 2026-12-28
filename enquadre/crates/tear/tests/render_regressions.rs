@@ -8,6 +8,7 @@ use enquadre_core::{
 };
 use render_common::{
     damage::FILES,
+    forms::animated,
     jpeg::{Colors, Jpeg, Tables},
     *,
 };
@@ -537,4 +538,87 @@ fn a_jpeg_with_many_scans_opens_soon() {
     let start = std::time::Instant::now();
     decode(&file).unwrap();
     assert!(start.elapsed().as_secs() < 10);
+}
+
+/// Phones append a smaller picture and a video. The bytes of a start of a scan come up in any video.
+#[test]
+fn a_photo_with_pictures_and_a_video_after_it_opens() {
+    let (whole, file) = photo();
+    let black = encode(24, 16, &[0, 0, 0, 255].repeat(24 * 16), Format::Jpeg, 90).unwrap().unwrap();
+    assert_eq!(opens(&[&file[..], &black, &[0xff, 0xda]].concat()), whole);
+    // Even one that looks like a scan of this photo.
+    assert_eq!(opens(&[&file[..], &[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 1, 2, 3], &[0xff, 0xd9]].concat()), whole);
+}
+
+#[test]
+fn a_damaged_photo_takes_nothing_from_the_next_one() {
+    let (_, mut file) = photo();
+    let at = file.len() * 3 / 4;
+    file[at..at + 2].copy_from_slice(&[0xff, 0xc5]);
+    let shown = opens(&file);
+    let black = encode(24, 16, &[0, 0, 0, 255].repeat(24 * 16), Format::Jpeg, 90).unwrap().unwrap();
+    assert_eq!(opens(&[&file[..], &black].concat()), shown);
+}
+
+/// A longer number becomes smaller. It was cut off beside the disc.
+#[test]
+fn a_long_step_number_stays_on_its_disc() {
+    let paper = painted(60, 60, |_, _| [128, 128, 128, 255]);
+    let step = Shape { size: 4., ..plain(Kind::Step { at: pt(30., 30.), number: 1000 }) };
+    let out = compose(&paper, &job(60, 60, 0, false, vec![step]));
+    for (x, y) in (0..60).flat_map(|y| (0..60).map(move |x| (x, y))) {
+        if (x as f32 - 29.5).hypot(y as f32 - 29.5) > 16. {
+            assert_eq!(pixel(&out, x, y), [128, 128, 128, 255], "({x}, {y})");
+        }
+    }
+}
+
+/// The pixels are all there, and what follows them in their data is not.
+#[test]
+fn a_png_with_a_damaged_end_of_its_data_opens() {
+    // One white pixel in a stored block, cut into chunks. The checksum of the data is in the last.
+    let whole = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01\x01\0\0\0\0\x37\x6e\xf9\x24\
+        \0\0\0\x02IDAT\x78\x01\xec\x1a\x7e\xd2\0\0\0\x02IDAT\x01\x02\x8b\xee\xed\xd7\0\0\0\x02IDAT\0\xfd\xbf\xf7\x33\x1b\
+        \0\0\0\x02IDAT\xff\x03\x76\xd6\x11\x72\0\0\0\x02IDAT\0\0\x7c\xfb\xbd\xba\0\0\0\x02IDAT\x08\0\xb4\x22\x37\xb2\
+        \0\0\0\x01IDAT\x04\x2f\x55\xb9\xf1\0\0\0\0IEND\xae\x42\x60\x82";
+    let want = opens(whole);
+    for at in [107, 111, 112, 121] {
+        let mut file = whole.to_vec();
+        file[at] ^= 1;
+        assert_eq!(opens(&file), want, "{at}");
+    }
+}
+
+#[test]
+fn a_png_with_a_damaged_transparency_chunk_opens() {
+    let good = png(b"\0\0\0\x06tRNS\0\0\0\0\0\0\0\0\0\0");
+    assert_eq!(opens(&good).pixels, RED);
+}
+
+/// The name of the picture's chunk in the first frame.
+#[test]
+fn an_animated_webp_with_a_damaged_chunk_name_opens() {
+    let file = FILES[1].1;
+    let whole = animated(23, 17, file, file);
+    let at = whole.windows(4).position(|w| w == b"VP8 ").unwrap();
+    for i in 0..4 {
+        let mut damaged = whole.clone();
+        damaged[at + i] = 0;
+        assert_eq!(opens(&damaged), opens(&whole), "{i}");
+    }
+}
+
+/// A header that places the pixels inside itself, in a small file and with the oldest header.
+#[test]
+fn a_small_bitmap_with_a_wrong_place_opens() {
+    let old = [&b"BM\x25\0\0\0\0\0\0\0\x21\0\0\0\x0c\0\0\0\x01\0\x01\0\x01\0\x01\0"[..], &[0, 0, 0, 9, 8, 7], &[0x55], &[0x80, 0, 0, 0]].concat();
+    let new = [&b"BM\x3a\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0"[..], &[0; 24], &[9, 8, 7, 0]].concat();
+    for whole in [old, new] {
+        assert_eq!(opens(&whole).pixels, [7, 8, 9, 255]);
+        for place in [0, 3] {
+            let mut file = whole.clone();
+            file[10] = place;
+            assert_eq!(opens(&file).pixels, [7, 8, 9, 255], "{place}");
+        }
+    }
 }

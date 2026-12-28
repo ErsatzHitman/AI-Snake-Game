@@ -366,6 +366,8 @@ pub struct Model {
     saves: Vec<(u64, Document)>,
     /// The newest save that finished.
     newest: u64,
+    /// The text recognition under way.
+    reading: Option<u64>,
     /// The pointer is down.
     held: bool,
     /// Where the gesture was pressed on the stage, and whether the pointer moved since.
@@ -402,7 +404,8 @@ fn looks_only(command: &Command) -> bool {
         ),
         Command::Wheel { .. } | Command::Viewport { .. } | Command::Tick | Command::Settings { .. } | Command::SliderBounds { .. }
         | Command::Confirm { .. } | Command::OcrButton { .. } | Command::ImageCopied { .. } | Command::ImageSaved { .. }
-        | Command::UnmarkText | Command::BlurHex | Command::PressHex | Command::DismissOcr | Command::Discard { .. } | Command::Close => true,
+        | Command::UnmarkText | Command::BlurHex | Command::PressHex | Command::DismissOcr | Command::Discard { .. } | Command::Close
+        | Command::TextRead { .. } => true,
         Command::Move { held, .. } => *held == Held::None,
         _ => false,
     }
@@ -422,6 +425,12 @@ fn finishes(command: &Command) -> bool {
     )
 }
 
+/// Whether Enter reads the text or finishes the crop, which ends a gesture.
+fn runs_something(before: &View) -> bool {
+    let hex = before.picker.as_ref().is_some_and(|picker| picker.focused);
+    !hex && before.discard.is_none() && (before.ocr.is_some() || (before.tool == Tool::Crop && before.text.is_none()))
+}
+
 /// Commands the pointer's gesture survives.
 fn keeps_gesture(command: &Command, before: &View) -> bool {
     match command {
@@ -434,7 +443,7 @@ fn keeps_gesture(command: &Command, before: &View) -> bool {
         Command::Key { key, .. } if matches!(key.as_str(), "left" | "down") => {
             before.selected.is_none() || before.text.is_some() || before.discard.is_some() || before.ocr.is_some() || before.tool == Tool::ColorPicker
         }
-        Command::Key { key, .. } => key != "escape",
+        Command::Key { key, .. } => key != "escape" && !(matches!(key.as_str(), "enter" | "space") && runs_something(before)),
         other => looks_only(other),
     }
 }
@@ -588,6 +597,15 @@ impl Model {
             if let Effect::SaveImage { snapshot, .. } = effect {
                 self.saves.push((*snapshot, document.clone()));
             }
+            if let Effect::ReadText { request, .. } = effect {
+                self.reading = Some(*request);
+            }
+        }
+        if let Some(Command::TextRead { .. }) = command {
+            self.reading = None;
+        }
+        if after.view.ocr.is_some() {
+            self.seen.insert("question");
         }
         if let Some(Command::ImageSaved { snapshot, ok, .. }) = command
             && let Some(i) = self.saves.iter().position(|save| save.0 == *snapshot)
@@ -727,7 +745,8 @@ fn predicted(action: &Action, before: &Report, after: &Report) -> Result<(), Fai
         Action::Color { color } if before.view.tool != Tool::Frame && before.view.tool != Tool::ColorPicker => {
             let filling = before.view.tray.iter().any(|item| matches!(item, enquadre_core::edit::TrayItem::Ink { editing_fill: true, .. }));
             if filling { return Ok(()) }
-            if let Some(i) = selected {
+            // Boxes that hide or light have no color.
+            if let Some(i) = selected && !matches!(expected.shapes[i].kind, Kind::Redact { .. } | Kind::Spotlight { .. } | Kind::Image { .. }) {
                 expected.shapes[i].color = Rgb { r: (color >> 16) as u8, g: (color >> 8) as u8, b: *color as u8 };
             }
         }
@@ -1058,6 +1077,16 @@ impl Test for Session {
         }
         for (snapshot, _) in w.state.saves.iter().rev().take(3) {
             choices.push(send(Command::ImageSaved { snapshot: *snapshot, ask: false, ok: true }));
+        }
+        if let Some(request) = w.state.reading {
+            let read = |text: Option<&str>, error: Option<&str>| {
+                let (text, error) = (text.map(String::from), error.map(String::from));
+                send(Command::TextRead { request, engine: OcrEngine::System, text, error })
+            };
+            choices.extend([read(None, Some("no engine")).weight(4), read(Some("found"), None)]);
+        }
+        if view.ocr.is_some() || view.discard.is_some() {
+            choices.extend([key("enter", false).weight(2), key("tab", false), key("escape", false).weight(2)]);
         }
         if !shapes.is_empty() {
             choices.push(tagged("Pick", vec![("of", g::int(0, 9))]).weight(6));

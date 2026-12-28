@@ -1,7 +1,7 @@
 //! `tray.sock`, beside the settings or in a private folder where that path is too long.
 
 use super::{super::config, Request, trouble};
-use crate::{log, store};
+use crate::{log, raw::Raw, store};
 use enquadre_core::update::{self, Config, MAX_IPC_BYTES, Platform, Release, TrayDispatch, TraySight, tray_dispatch};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions, TryLockError},
@@ -36,19 +36,22 @@ fn is_private(folder: &Path) -> bool {
 }
 
 fn socket_path() -> Option<PathBuf> {
-    let text = |path: &Path| path.to_string_lossy().into_owned();
+    socket_by(&store::file("tray.sock"), std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from), &std::env::temp_dir())
+}
+
+fn socket_by(preferred: &Path, runtime: Option<PathBuf>, temp: &Path) -> Option<PathBuf> {
+    // Not every path is text.
+    let raw = Raw::apart_from_os(&[preferred.as_os_str(), runtime.as_deref().unwrap_or(Path::new("")).as_os_str(), temp.as_os_str()])?;
+    let text = |path: &Path| raw.os_text(path);
     let private = |folder: Option<PathBuf>| folder.filter(|folder| is_private(folder)).map(|folder| text(&folder)).unwrap_or_default();
-    let own = std::env::temp_dir().join(format!("enquadre-{}", user()));
-    let ask = |own: &str| {
-        let runtime = private(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from));
-        log::answer(update::tray_socket(&text(&store::file("tray.sock")), &runtime, own)).flatten()
-    };
+    let own = temp.join(format!("enquadre-{}", user()));
+    let ask = |own: &str| log::answer(update::tray_socket(&text(preferred), &private(runtime.clone()), own)).flatten();
     // Make a folder only when nothing else will do.
     ask("").or_else(|| {
         let _ = DirBuilder::new().mode(0o700).create(&own);
         ask(&private(Some(own)))
     })
-    .map(PathBuf::from)
+    .map(|path| raw.path(path))
 }
 
 pub fn stop() {
@@ -306,16 +309,88 @@ mod tests {
                         }
                     });
                 }
-                let trays: Vec<_> = (0..200).map(|_| single_instance(&path, false).inspect(|lock| lock.unlock().unwrap())).collect();
+                let trays: Vec<_> = (0..200).map(|_| single_instance(&path, false).map(drop)).collect();
                 is_over.store(true, Ordering::Relaxed);
                 assert_eq!(trays.iter().filter(|tray| tray.is_none()).count(), 0, "trays that did not start");
             });
             let first = single_instance(&path, false).unwrap();
             prop_assert!(is_held(&path) && single_instance(&path, false).is_none());
-            first.unlock().unwrap();
+            drop(first);
         })
         .runs(20)
         .check();
+    }
+
+    /// The socket's path fits, and it is in the app's folder or in one that is this user's alone, whatever
+    /// bytes the folders have.
+    #[tear_pbt::test]
+    fn the_socket_is_in_a_folder_of_this_user() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let name = gens::vec(gens::constant_from([&b"me"[..], b"\xff", b"\xe9t\xe9", "é漢".as_bytes(), "\u{e0ff}".as_bytes(), &[b'x'; 20], &[b'x'; 40], &[b'x'; 60], &[b'x'; 75]]), 1..=3);
+        let name = name.map(|bits| std::ffi::OsString::from_vec(bits.concat()));
+        let runtime = gens::option(gens::tuple((name.clone(), gens::constant_from([0o700, 0o755]))));
+        property(gens::tuple((name.clone(), runtime, name)), |cx, (app, runtime, temp)| {
+            let folder = tempfile::Builder::new().prefix("t").rand_bytes(3).tempdir().unwrap();
+            let make = |name: &std::ffi::OsStr, mode| {
+                let path = folder.path().join(name);
+                let _ = fs::create_dir(&path);
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                path
+            };
+            let is_text = app.to_str().is_some() && temp.to_str().is_some();
+            let (app, temp) = (make(&app, 0o755), make(&temp, 0o777));
+            let runtime = runtime.map(|(name, mode)| make(&name, mode));
+            let socket = socket_by(&app.join("tray.sock"), runtime.clone(), &temp);
+            let Some(socket) = socket else {
+                // Even the last one is too long.
+                prop_assert!(temp.as_os_str().len() > 60, "none in {}", temp.display());
+                return cx.collect("none");
+            };
+            cx.collect(if socket.parent() == Some(&app) { "beside the settings" } else { "elsewhere" });
+            cx.collect(if is_text { "text" } else { "not text" });
+            prop_assert!(socket.as_os_str().as_bytes().len() <= 95);
+            prop_assert!(socket.parent() == Some(&app) || is_private(socket.parent().unwrap()), "{}", socket.display());
+            prop_assert_eq!(socket_by(&app.join("tray.sock"), runtime, &temp).as_ref(), Some(&socket));
+            prop_assert!(UnixListener::bind(&socket).is_ok(), "{}", socket.display());
+        })
+        .cover("beside the settings", 10.)
+        .cover("elsewhere", 10.)
+        .cover("not text", 20.)
+        .check();
+    }
+
+    /// Something is wrong with the folder or the lock file. The app starts all the same, unless one runs.
+    #[tear_pbt::test]
+    fn a_tray_starts_unless_one_runs() {
+        use crate::tray::single_instance;
+        let scene = gens::constant_from(["nothing yet", "left over", "a file for the folder", "a folder for the lock", "a link to nowhere", "another runs"]);
+        property(scene, |cx, scene| {
+            cx.collect(scene);
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("app/tray.lock");
+            if scene == "a file for the folder" {
+                fs::write(folder.path().join("app"), "").unwrap();
+            } else if scene != "nothing yet" {
+                fs::create_dir(folder.path().join("app")).unwrap();
+            }
+            match scene {
+                "left over" => fs::write(&path, "").unwrap(),
+                "a folder for the lock" => fs::create_dir(&path).unwrap(),
+                "a link to nowhere" => std::os::unix::fs::symlink("/no/such/lock", &path).unwrap(),
+                _ => {}
+            }
+            let other = (scene == "another runs").then(|| single_instance(&path, false).unwrap());
+            prop_assert_eq!(single_instance(&path, false).is_some(), other.is_none());
+        })
+        .runs(30)
+        .check();
+    }
+
+    /// What TEAR found: without a lock file the app ended without a word.
+    #[test]
+    fn a_tray_starts_without_a_lock_file() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(crate::tray::single_instance(&file.path().join("tray.lock"), false).is_some());
     }
 
     #[test]

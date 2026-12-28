@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 /// Reads a PNG, JPEG, WebP, BMP or GIF file.
@@ -154,6 +155,28 @@ pub fn run_on_image(command: &str, image: &Image) -> Result<Option<String>, Stri
     run(command, &path)
 }
 
+/// A process that ends while a command still has its picture leaves it to a later [`clean_up`].
+const SCRATCH_LIFE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Deletes the pictures of commands that nobody waits for any more.
+pub fn clean_up() {
+    clean_up_in(&std::env::temp_dir());
+}
+
+fn clean_up_in(temp: &Path) {
+    for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let is_scratch = name.to_str().and_then(|name| name.strip_prefix("Enquadre-")?.split_once('-')).is_some_and(|(pid, n)| {
+            pid.parse().ok().zip(n.parse().ok()).is_some_and(|(pid, n)| config::scratch_folder(pid, n).is_ok_and(|scratch| *name == *scratch))
+        });
+        // Of the entry itself, not of where a link leads.
+        let Some(data) = entry.metadata().ok().filter(|data| is_scratch && data.is_dir()) else { continue };
+        if data.modified().is_ok_and(|time| time.elapsed().is_ok_and(|age| age >= SCRATCH_LIFE)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// A folder only this user can read, removed on drop.
 struct Scratch(PathBuf);
 
@@ -232,6 +255,78 @@ mod tests {
         assert!(run_on_image("ls -ld \"$(dirname {file})\" | grep -q '^drwx------'", &image(1)).unwrap().is_none());
         assert_eq!(run("echo no >&2; false;", Path::new("/x")).unwrap_err(), "no");
         assert_eq!(run("true", Path::new("/x")).unwrap(), None);
+    }
+
+    /// Not a test by itself: `an_abandoned_picture_goes_a_day_later` runs it as a tray that is killed.
+    #[cfg(unix)]
+    #[test]
+    fn a_command() {
+        if std::env::var_os("TEST_COMMAND").is_some() {
+            let _ = run_on_image("echo; exec sleep 5; #", &image(1));
+        }
+    }
+
+    /// The picture that a command got when its process was killed goes a day later, and nothing else in the
+    /// temporary folder does.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn an_abandoned_picture_goes_a_day_later() {
+        use std::time::{Instant, SystemTime};
+        let names = ["Enquadre-12-0", "Enquadre-4294967295-7", "Enquadre-012-0", "Enquadre-12", "Enquadre-12-0-1", "Enquadre-+1-0", "Enquadre-4294967296-0", "enquadre-12-0", "enquadre-1000", "Enquadre-a-b", "x-Enquadre-1-0"];
+        let entry = gens::tuple((gens::usize_range(0..=names.len() - 1), gens::constant_from(["folder", "folder", "file", "link"]), gens::constant_from([0, 23, 25, 1000])));
+        property(gens::tuple((gens::vec(entry, 0..=6), gens::constant_from([1, 30]))), |cx, (entries, hours)| {
+            let folder = tempfile::tempdir().unwrap();
+            let (temp, mine) = (folder.path().join("tmp"), folder.path().join("mine"));
+            fs::create_dir(&temp).unwrap();
+            fs::create_dir(&mine).unwrap();
+            fs::write(mine.join("picture"), "").unwrap();
+            let age = |path: &Path, hours: u64| fs::File::open(path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            let mut child = child.args(["files::tests::a_command", "--exact"]).env("TEST_COMMAND", "").env("TMPDIR", &temp).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let start = Instant::now();
+            let abandoned = loop {
+                let found = fs::read_dir(&temp).unwrap().flatten().map(|entry| entry.path()).find(|path| path.join(config::SCRATCH_FILE).exists());
+                if let Some(found) = found {
+                    break found;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "the command never began");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            child.kill().unwrap();
+            child.wait().unwrap();
+            age(&abandoned, hours);
+            let mut kept = Vec::new();
+            for (name, kind, hours) in entries {
+                let path = temp.join(names[name]);
+                if fs::symlink_metadata(&path).is_ok() {
+                    continue;
+                }
+                match kind {
+                    "folder" => fs::create_dir(&path).unwrap(),
+                    "file" => fs::write(&path, "").unwrap(),
+                    _ => std::os::unix::fs::symlink(&mine, &path).unwrap(),
+                }
+                if kind != "link" {
+                    age(&path, hours);
+                }
+                if name > 1 || kind != "folder" || hours < 24 {
+                    kept.push(path);
+                } else {
+                    cx.collect("another one goes");
+                }
+            }
+            clean_up_in(&temp);
+            prop_assert_eq!(abandoned.exists(), hours < 24);
+            for path in kept {
+                prop_assert!(fs::symlink_metadata(&path).is_ok(), "{} is gone", path.display());
+            }
+            prop_assert!(mine.join("picture").exists());
+            let left = fs::read_dir(&temp).unwrap().flatten().filter(|entry| entry.file_name() == "Enquadre-4294967295-7" && entry.file_type().unwrap().is_dir());
+            prop_assert!(left.flat_map(|entry| entry.metadata().unwrap().modified()).all(|time| time.elapsed().unwrap() < SCRATCH_LIFE));
+        })
+        .cover("another one goes", 5.)
+        .runs(25)
+        .check();
     }
 
     /// A file name that is hard on a shell.

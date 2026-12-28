@@ -675,8 +675,6 @@ fn every_export_takes_any_argument() {
         close(table);
     })
     .runs(60)
-    // Each run calls every export.
-    .total_generation_timeout_ms(Some(180_000))
     .check();
 }
 

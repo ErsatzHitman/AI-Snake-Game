@@ -1,7 +1,7 @@
 //! Linux: X11 and Wayland.
 
 use super::{Error, Result, Shot, common};
-use crate::{log, site};
+use crate::{log, site, updater};
 use enquadre_core::{
     capture::Rect,
     config::{self, Installation, OcrProblem, Trigger},
@@ -94,10 +94,10 @@ fn autostart_file() -> Option<PathBuf> {
 /// The entry's `Exec`. The path of a Flatpak only exists in its sandbox, and an AppImage's program sits
 /// in a mount that is gone after it ends; Rune's login item knows neither.
 fn autostart_exec() -> Option<String> {
-    if let Ok(id) = std::env::var("FLATPAK_ID") {
+    if let Some(id) = updater::flatpak() {
         return Some(format!("flatpak run {id}"));
     }
-    let path = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| super::executable().ok())?;
+    let path = updater::appimage().map(PathBuf::from).or_else(|| super::executable().ok())?;
     Some(exec_line(path.to_str()?))
 }
 
@@ -120,10 +120,17 @@ fn exec_line(path: &str) -> String {
     line + "\""
 }
 
-/// Only for an entry that starts this copy: moving the app turns it off.
+/// Only for an entry that starts this copy: moving the app turns it off. So does the desktop's own list.
 pub fn starts_at_login() -> bool {
     let (Some(file), Some(exec)) = (autostart_file(), autostart_exec()) else { return false };
-    fs::read_to_string(file).is_ok_and(|text| text.lines().any(|line| line.strip_prefix("Exec=") == Some(&exec)))
+    fs::read_to_string(file).is_ok_and(|entry| starts(&entry, &exec))
+}
+
+fn starts(entry: &str, exec: &str) -> bool {
+    let lines = || entry.lines().map(str::trim).skip_while(|line| *line != "[Desktop Entry]").skip(1).take_while(|line| !line.starts_with('['));
+    let value = |name: &str| lines().filter_map(|line| line.split_once('=')).filter(|(key, _)| key.trim_end() == name).last().map(|(_, value)| value.trim_start());
+    let is_own = value("Exec").and_then(|line| line.strip_prefix(exec)).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+    is_own && value("Hidden") != Some("true") && value("X-GNOME-Autostart-enabled") != Some("false")
 }
 
 pub fn set_start_at_login(on: bool) -> Result<()> {
@@ -164,9 +171,8 @@ pub fn open(target: &OsStr) -> Result<()> {
 }
 
 pub fn desktop_command(trigger: Trigger) -> Option<String> {
-    let text = |name| std::env::var(name).ok();
     let executable = super::executable().ok().and_then(|path| path.into_os_string().into_string().ok());
-    let installation = Installation { flatpak: text("FLATPAK_ID"), appimage: text("APPIMAGE"), executable };
+    let installation = Installation { flatpak: updater::flatpak(), appimage: updater::appimage(), executable };
     log::answer(config::desktop_command(&installation, trigger)).flatten()
 }
 
@@ -236,6 +242,83 @@ mod tests {
             prop_assert_eq!(started_by(&line), Some(vec![path]), "{line}");
         })
         .check();
+    }
+
+    /// The menu's check mark says whether the desktop will start this copy, also after the desktop's own
+    /// settings or a hand changed the entry.
+    #[tear_pbt::test]
+    fn the_login_switch_tells_the_truth() {
+        use tear_pbt::prelude::*;
+        let exec = "\"/opt/my apps/Enquadre\"";
+        let line = |lines: &'static [&'static str]| gens::constant_from(lines.to_vec());
+        let entry = gens::tuple((
+            line(&["Exec=OWN", "Exec=OWN", "Exec = OWN", "Exec=OWN --debug", "Exec=\"/opt/Other\"", "TryExec=OWN", "#Exec=OWN", ""]),
+            line(&["", "", "Hidden=false", "Hidden=true", "Hidden = true"]),
+            line(&["", "X-GNOME-Autostart-enabled=true", "X-GNOME-Autostart-enabled=true", "X-GNOME-Autostart-enabled=false"]),
+            line(&["", "[Desktop Action Other]\nExec=OWN\nHidden=true", "[Desktop Action Other]\nExec=/bin/other"]),
+        ));
+        property(gens::tuple((entry, bool::arbitrary())), |cx, ((run, hidden, gnome, more), is_last)| {
+            let mut lines = [run, hidden, gnome];
+            if is_last {
+                lines.reverse();
+            }
+            let text = format!("# mine\n[Desktop Entry]\nType=Application\n{}\n\n{more}\n", lines.join("\n")).replace("OWN", exec);
+            let is_on = ["Exec=OWN", "Exec = OWN", "Exec=OWN --debug"].contains(&run) && !hidden.ends_with("true") && !gnome.ends_with("false");
+            cx.collect(if is_on { "on" } else { "off" });
+            prop_assert_eq!(starts(&text, exec), is_on, "{text}");
+        })
+        .cover("on", 10.)
+        .cover("off", 10.)
+        .check();
+    }
+
+    /// Not a test by itself: `another_apps_variables_start_nothing` runs it in an environment of its own.
+    #[test]
+    fn a_copy() {
+        if std::env::var_os("TEST_COPY").is_some() {
+            println!("\nlogin {}\nshortcut {}", autostart_exec().unwrap(), desktop_command(Trigger::Main).unwrap());
+        }
+    }
+
+    /// "Start at login" and the desktop's shortcut start this copy, not the AppImage or Flatpak of a terminal or
+    /// an editor that this copy was started from.
+    #[tear_pbt::test]
+    fn another_apps_variables_start_nothing() {
+        use tear_pbt::prelude::*;
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let own = exe.parent().unwrap().to_owned();
+        property(gens::tuple((gens::constant_from(["none", "other", "own"]), bool::arbitrary())), |cx, (from, is_linked)| {
+            cx.collect(from);
+            let folder = tempfile::tempdir().unwrap();
+            let link = folder.path().join("mount");
+            std::os::unix::fs::symlink(&own, &link).unwrap();
+            let mut command = Command::new(&exe);
+            command.args(["platform::os::tests::a_copy", "--exact", "--nocapture"]).env("TEST_COPY", "");
+            let image = "/home/me/My App.AppImage";
+            match from {
+                "own" => command.env("APPIMAGE", image).env("APPDIR", if is_linked { &link } else { &own }),
+                "other" => command.env("APPIMAGE", image).env("APPDIR", folder.path()).env("SNAP", folder.path()).env("FLATPAK_ID", "com.example.Terminal"),
+                _ => command.env_remove("APPIMAGE").env_remove("APPDIR"),
+            };
+            let out = command.output().unwrap();
+            let out = String::from_utf8(out.stdout).unwrap();
+            let line = |name: &str| out.lines().find_map(|line| line.strip_prefix(name)).unwrap().to_owned();
+            let want = if from == "own" { image } else { exe.to_str().unwrap() };
+            prop_assert_eq!(started_by(&line("login ")), Some(vec![want.to_owned()]));
+            let shell = Command::new("sh").args(["-c", &format!("printf '%s\\n' {}", line("shortcut "))]).output().unwrap();
+            prop_assert_eq!(String::from_utf8(shell.stdout).unwrap(), format!("{want}\n--capture\n"));
+        })
+        .runs(12)
+        .check();
+    }
+
+    /// What TEAR found: an entry that the desktop's settings had turned off counted as on.
+    #[test]
+    fn a_login_entry_can_be_turned_off_elsewhere() {
+        let entry = |more: &str| format!("[Desktop Entry]\nExec=\"/a\"\n{more}\n");
+        assert!(starts(&entry("X-GNOME-Autostart-enabled=true"), "\"/a\""));
+        assert!(!starts(&entry("X-GNOME-Autostart-enabled=false"), "\"/a\""));
+        assert!(!starts(&entry("Hidden=true"), "\"/a\""));
     }
 
     #[test]

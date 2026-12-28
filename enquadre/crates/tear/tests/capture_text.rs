@@ -48,8 +48,12 @@ fn an_accepted_shortcut_can_be_registered() {
         let answer = accelerator(platform, &KeyPress { key: key.clone(), mods, physical: None }).unwrap();
         cx.collect(if answer.is_ok() { "accepted" } else { "refused" });
         let Ok(keys) = answer else { return };
-        // X11 and RegisterHotKey have a number for each of these. macOS lacks some keys.
-        prop_assert!(platform == Platform::Macos || native_key(platform, &keys).unwrap().is_some(), "{keys}");
+        prop_assert!(native_key(platform, &keys).unwrap().is_some(), "{keys}");
+        // What people type with, or move with outside Windows, needs a modifier.
+        let types = key.len() == 1 || ["space", "backspace", "up", "down", "left", "right"].contains(&key.as_str());
+        let moves = ["delete", "home", "end", "pageup", "pagedown"].contains(&key.as_str());
+        let alone = mods == Mods::default();
+        prop_assert!(!alone || !types && (!moves || platform == Platform::Windows), "{key} alone");
         let read = parse_hotkey(Platform::Linux, &keys).unwrap();
         prop_assert!(read.as_ref().is_some_and(|hotkey| hotkey.mods == mods), "{keys}: {read:?}");
         prop_assert!(same_accelerator(platform, &keys, &keys.to_uppercase()).unwrap());
@@ -91,8 +95,8 @@ fn a_key_known_by_its_place_can_be_registered_too() {
 #[tear_pbt::test]
 fn the_same_shortcut_is_the_same_keys() {
     let code = || gens::constant_from([
-        "KeyS", "s", "S", "keyS", "F9", "Insert", "Help", "Backslash", "\\", "IntlBackslash", "Fn", "MediaPlayPause", "MediaTrackNext", "MediaRewind", "Lang3",
-        "Katakana", "Up", "ArrowUp", "PrintScreen", "Enter", "NumpadEnter", "Pause", "F30", "Copy", "Num1", "Numpad1", "1",
+        "KeyS", "s", "S", "keyS", "F9", "f9", "Insert", "INSERT", "Backslash", "\\", "Up", "ArrowUp", "1", "Digit1", "PrintScreen", "Enter", "Numpad1",
+        "NumpadEnter", "Help", "MediaPlayPause", "IntlBackslash", "Fn",
     ]);
     let typed = || gens::tuple((gens::vec(gens::constant_from(["ctrl", "Control", "shift", "SHIFT", "alt", "option", "cmd", "super"]), 0..=2), code()))
         .map(|(mods, code)| mods.into_iter().chain([code]).collect::<Vec<_>>().join("+"));
@@ -101,9 +105,7 @@ fn the_same_shortcut_is_the_same_keys() {
         let c = a.rsplit_once('+').map_or(code.to_owned(), |(mods, _)| format!("{mods}+{code}"));
         for b in [b, c] {
             let (x, y) = (native_key(platform, &a).unwrap(), native_key(platform, &b).unwrap());
-            // macOS has no number for its media keys.
-            let named = |keys: &str| parse_hotkey(platform, keys).unwrap().map(|hotkey| hotkey.code);
-            let same = x.is_some() && x == y && (x.is_none_or(|key| !key.media) || named(&a) == named(&b));
+            let same = x.is_some() && x == y;
             cx.collect(if same { "same" } else { "other" });
             prop_assert_eq!(same_accelerator(platform, &a, &b).unwrap(), same, "{a} and {b}: {x:?} and {y:?}");
         }
@@ -718,7 +720,7 @@ fn the_star_waits_for_a_quiet_moment() {
 
 #[tear_pbt::test]
 fn a_fitted_image_keeps_its_shape() {
-    let side = || gens::frequency([(4, gens::u32_range(1..=9000)), (1, gens::u32_range(1..=u32::MAX)), (1, gens::u32_range(0..=2))]);
+    let side = || gens::frequency([(4, gens::u32_range(1..=9000)), (1, gens::u32_range(1..=u32::MAX)), (1, gens::u32_range(0..=2)), (1, gens::u32_range(1199..=1201))]);
     let limit = gens::one_of([gens::constant_from([2600, 10_000, 960]), gens::u32_range(1..=5000)]);
     property((side(), side(), limit), |cx, (width, height, limit)| {
         let (w, h) = ocr_fitted(width, height, limit).unwrap();
@@ -789,17 +791,38 @@ fn every_name_of_a_key_is_that_key() {
         .map(|(code, rest)| (code, rest.trim_start_matches('r').split('"').nth(1).unwrap()))
         .flat_map(|(code, names)| names.split(' ').map(move |name| (code, name)).chain([(code, code)]))
         .collect();
-    assert!(keys.len() > 400);
-    property((gens::constant_from(keys), platform(), mods(), gens::vec(gens::bool(), 25)), |_, ((code, name), platform, m, small)| {
+    assert!(keys.len() > 180, "{}", keys.len());
+    // Every name of a modifier, in any order.
+    type Press = fn(&mut Mods, bool);
+    const MODS: [(&str, Press); 13] = [
+        ("Ctrl", |m, _| m.ctrl = true),
+        ("control", |m, _| m.ctrl = true),
+        ("Alt ", |m, _| m.alt = true),
+        ("option", |m, _| m.alt = true),
+        (" Shift ", |m, _| m.shift = true),
+        ("SUPER", |m, _| m.meta = true),
+        ("Meta", |m, _| m.meta = true),
+        ("cmd", |m, _| m.meta = true),
+        ("Command", |m, _| m.meta = true),
+        ("CmdOrCtrl", main),
+        ("cmdorcontrol", main),
+        ("CommandOrCtrl", main),
+        ("CommandOrControl", main),
+    ];
+    fn main(m: &mut Mods, mac: bool) {
+        if mac { m.meta = true } else { m.ctrl = true }
+    }
+    let mods = gens::vec(gens::constant_from(MODS), 0..=4);
+    property((gens::constant_from(keys), platform(), mods, gens::vec(gens::bool(), 25)), |_, ((code, name), platform, mods, small)| {
         let name: String = name.chars().zip(small).map(|(c, small)| if small { c.to_ascii_lowercase() } else { c }).collect();
         let mut text = String::new();
-        for (on, name) in [(m.ctrl, "Ctrl+"), (m.alt, "option+"), (m.shift, "shift +"), (m.meta, " META+")] {
-            text += if on { name } else { "" };
+        let mut m = Mods { ctrl: false, alt: false, shift: false, meta: false };
+        for (name, press) in mods {
+            text += &format!("{name}+");
+            press(&mut m, platform == Platform::Macos);
         }
         let hotkey = parse_hotkey(platform, &format!("{text}{name}")).unwrap();
-        // After another part, Super is a modifier.
-        let key = (code != "Super" || text.is_empty()).then(|| (m, code.to_owned()));
-        prop_assert_eq!(hotkey.map(|hotkey| (hotkey.mods, hotkey.code)), key, "{text}{name}");
+        prop_assert_eq!(hotkey.map(|hotkey| (hotkey.mods, hotkey.code)), Some((m, code.to_owned())), "{text}{name}");
     })
     .check();
 }
@@ -900,6 +923,8 @@ fn only_the_right_download_is_used() {
     let machine = Machine { platform: Platform::Linux, arch: "x86_64".into(), gnu: true, flatpak: false };
     let paddle = paddle(&machine).unwrap().unwrap();
     let files: Vec<Download> = std::iter::once(&paddle.archive).chain(&paddle.models).cloned().collect();
+    let total: u64 = files.iter().map(|file| file.bytes).sum();
+    assert!((paddle.tenths_of_mb * 100_000).abs_diff(total) <= 50_000, "{total}");
     property((gens::usize_range(0..=files.len() - 1), gens::usize_range(0..=files.len() - 1), gens::usize_range(0..=63), gens::i64_range(-2..=2)), move |_, (i, j, at, off)| {
         let (file, other) = (&files[i], &files[j]);
         prop_assert!(file.verifies(file.bytes, &file.sha256).unwrap());

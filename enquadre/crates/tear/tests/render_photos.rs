@@ -42,7 +42,8 @@ fn a_cut_jpeg_shows_what_is_there() {
         let Written { file, data, units } = j.write();
         let whole = opens(&file);
         let cut = data + (file.len() - data) * at as usize / 1000;
-        let ready = units.iter().filter(|end| **end <= cut).count();
+        // The zero after a unit's last byte belongs to it.
+        let ready = units.iter().filter(|end| **end + usize::from(file[**end - 1] == 0xff) <= cut).count();
         // The first scan of each plane has its rough colors.
         if ready == 0 || j.steps.is_some() && j.apart && j.planes() > 1 {
             decode(&file[..cut]).unwrap();
@@ -285,4 +286,67 @@ fn png_animations_open_as_their_still_picture() {
     })
     .runs(100)
     .check();
+}
+
+/// Phones append a second picture, a video or both to a photo.
+#[tear_pbt::test]
+fn what_follows_a_photo_changes_nothing() {
+    let part = gens::one_of([
+        jpeg().map(|j| j.write().file).label("picture"),
+        jpeg().map(|j| { let mut f = j.write().file; f.truncate(f.len() - 2); f }).label("cut picture"),
+        gens::bytes_len(1..=60).label("bytes"),
+        // What a long video holds by chance.
+        gens::constant_from([&[0xff, 0xda][..], &[0xff, 0xd9], &[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 1, 2, 3], &[0xff, 0xc4, 0, 3, 0], &[0xff, 0xd0]]).map(<[u8]>::to_vec).label("marker"),
+    ]);
+    property(gens::tuple((jpeg(), gens::vec(part, 1..=4))), |cx, (j, parts)| {
+        let file = j.write().file;
+        let more = [&file[..], &parts.concat()].concat();
+        let place = |code: u8| more.windows(2).rposition(|two| two == [0xff, code]);
+        cx.collect(if place(0xda) > place(0xd9) { "looks cut" } else { "looks whole" });
+        same(&opens(&more), &opens(&file), 0, "the photo");
+    })
+    .cover("looks cut", 20.)
+    .runs(200)
+    .check();
+}
+
+/// The second picture of a file doesn't fill the gaps of a damaged first one.
+#[tear_pbt::test]
+fn a_damaged_photo_takes_nothing_from_the_next_picture() {
+    let damage = gens::vec(gens::tuple((u32::arbitrary(), gens::u8_range(0..=0xfe))), 1..=4);
+    property(gens::tuple((jpeg(), jpeg(), damage, gens::usize_range(0..=3))), |cx, (j, next, damage, gap)| {
+        if (j.w, j.h) == (next.w, next.h) {
+            return;
+        }
+        let Written { mut file, data, .. } = j.write();
+        for (at, to) in damage {
+            let at = data + at as usize % (file.len() - 2 - data);
+            // Neither a new marker nor a lost one.
+            if file[at] != 0xff && file[at - 1] != 0xff {
+                file[at] = to;
+            }
+        }
+        let shown = opens(&file);
+        cx.collect(if first_difference(&shown, &opens(&j.write().file), 0).is_some() { "damaged" } else { "as before" });
+        let both = [&file[..], &vec![0; gap], &next.write().file].concat();
+        same(&opens(&both), &shown, 0, "the photo");
+    })
+    .cover("damaged", 30.)
+    .runs(150)
+    .check();
+}
+
+/// The restart marker is the last thing that arrived: what is missing has the last color, not gray.
+#[test]
+fn a_cut_after_a_restart_marker_keeps_the_color() {
+    let image = Image { width: 16, height: 33, pixels: [240, 240, 240, 255].repeat(16 * 33) };
+    let plain = encode(16, 33, &image.pixels, Format::Jpeg, 90).unwrap().unwrap();
+    let frame = plain.windows(2).position(|two| two == [0xff, 0xda]).unwrap();
+    // A restart after every unit, so the first one ends where its data does.
+    let mut file = [&plain[..frame], &[0xff, 0xdd, 0, 4, 0, 1]].concat();
+    let data = frame + 2 + usize::from(plain[frame + 3]);
+    file.extend(&plain[frame..data]);
+    let whole = |more: &[u8]| opens(&[&file[..], &plain[data..plain.len() - 2], more].concat());
+    let (without, with) = (whole(&[]), whole(&[0xff, 0xd0]));
+    same(&with, &without, 0, "the picture");
 }

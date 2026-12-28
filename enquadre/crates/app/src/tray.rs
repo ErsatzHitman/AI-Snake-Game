@@ -5,7 +5,7 @@
 //! what they found back with [`AppHandle::update`].
 
 use crate::{
-    child, log, output, paddle, platform, site, store, theme,
+    child, files, log, output, paddle, platform, shortcuts, site, store, theme,
     updater::{self, Request},
 };
 use enquadre_core::{
@@ -15,7 +15,7 @@ use enquadre_core::{
 };
 use rune::{AppHandle, AppSpec, ShortcutError, ShortcutId, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, el};
 use std::{
-    fs::File,
+    fs::{File, TryLockError},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -45,6 +45,7 @@ pub fn run(relaunched: bool) {
     let Some(_lock) = single_instance(&store::file("tray.lock"), relaunched) else { return log::mark("tray.already_running") };
     updater::clean_up();
     paddle::clean_up();
+    output::start(files::clean_up);
     let nothing = |_: &Tray, _: &mut rune::Cx<Tray>| el();
     let app = theme::app(AppSpec::without_init("Enquadre", (1., 1.), nothing)).windowless().accessory().on_reopen(|tray, _, _| {
         capture(&tray.app, Trigger::Main, None);
@@ -69,21 +70,27 @@ pub fn run(relaunched: bool) {
     updater::stop_serving();
 }
 
-/// One tray per user: a second one would fight the first over the shortcuts. The lock is held for the
-/// life of the process.
-pub fn single_instance(path: &Path, relaunched: bool) -> Option<File> {
-    let _ = std::fs::create_dir_all(path.parent()?);
-    let file = File::create(path).ok()?;
+/// Keeps a second tray from starting, if there is a file to lock.
+pub struct Alone(#[expect(dead_code, reason = "held for its lock")] Option<store::Locked>);
+
+/// One tray per user: a second one would fight the first over the shortcuts. `None` when one runs.
+pub fn single_instance(path: &Path, relaunched: bool) -> Option<Alone> {
+    if let Some(folder) = path.parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    // A file that isn't this user's can still be locked. Without any, two trays are better than none.
+    let Ok(file) = File::create(path).or_else(|_| File::open(path)) else { return Some(Alone(None)) };
     // Settings holds the lock for an instant when it looks for a tray, and the tray that is exiting for
     // its update gets a moment to let go.
     let until = Instant::now() + Duration::from_millis(if relaunched { 3000 } else { 200 });
-    while file.try_lock().is_err() {
-        if Instant::now() > until {
-            return None;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(Alone(Some(store::Locked(file)))),
+            Err(TryLockError::Error(_)) => return Some(Alone(None)),
+            Err(TryLockError::WouldBlock) if Instant::now() > until => return None,
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(5)),
         }
-        thread::sleep(Duration::from_millis(5));
     }
-    Some(file)
 }
 
 impl Tray {
@@ -236,7 +243,7 @@ impl Tray {
     // ---- Shortcuts
 
     fn register(&self, keys: &str, trigger: Trigger) -> Result<ShortcutId, ShortcutError> {
-        self.app.register_shortcut(keys.parse()?, move |tray: &mut Tray, _: &mut Tx| {
+        self.app.register_shortcut(shortcuts::registered(keys)?, move |tray: &mut Tray, _: &mut Tx| {
             log::trace("hotkey-received");
             capture(&tray.app, trigger, None);
         })

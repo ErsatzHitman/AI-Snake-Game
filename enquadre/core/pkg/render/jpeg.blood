@@ -186,6 +186,31 @@ priv fn jpeg_segment(file: [u8], mut at: u64) -> Option<(u8, u64, u64)> {
     .None
 }
 
+/// Where the picture ends, after its end marker. `None` when it has none.
+priv fn jpeg_end(file: [u8]) -> Option<u64> {
+    let at: u64 = 2
+    while jpeg_segment(file, mut at) is .Some((code, _, _)) { if code == 0xda { break } }
+    let found: Option<u64> = .None
+    let checks: u32 = 0
+    while at + 1 < file.len() {
+        let code = file[at + 1]
+        if file[at] != 0xff || code < 0xc0 || code == 0xff || code >= 0xd0 && code <= 0xd7 {
+            at += 1
+            continue
+        }
+        if found.is_none() && code == 0xd9 { found = .Some(at + 2) }
+        if found.is_some() && code == 0xd8 { break }
+        // Another part of the picture, if damage made that end marker.
+        if found is .Some(end) && (code == 0xc4 || code == 0xda) && ends_scan(file, at) {
+            checks += 1
+            if checks > 4 || is_whole_jpeg(file[..end]) { break }
+            found = .None
+        }
+        at += 2
+    }
+    found
+}
+
 /// A JPEG that `image` reads, with everything that is left of `file`. Where that stops making sense,
 /// the last color goes on until the next restart marker. `None` when nothing is left.
 priv fn mended_jpeg(file: [u8]) -> Option<Vec<u8>> {
@@ -194,7 +219,22 @@ priv fn mended_jpeg(file: [u8]) -> Option<Vec<u8>> {
     mended_with(file, false)
 }
 
+/// Whether every bit of the picture is there.
+priv fn is_whole_jpeg(file: [u8]) -> bool {
+    let .Some(j) = read_jpeg(file, true) else { return false }
+    for plane in j.planes { for left in plane.missing { if left > 0 { return false } } }
+    true
+}
+
 priv fn mended_with(file: [u8], forget: bool) -> Option<Vec<u8>> {
+    let .Some(j) = read_jpeg(file, forget) else { return .None }
+    if j.progressive {
+        for i in 0..j.planes.len() { smooth(mut j.planes[i]) }
+    }
+    .Some(plain_jpeg(j))
+}
+
+priv fn read_jpeg(file: [u8], forget: bool) -> Option<Jpeg> {
     let j = Jpeg {
         dc: [Codes.empty() for _ in 0u32..4]
         ac: [Codes.empty() for _ in 0u32..4]
@@ -225,6 +265,11 @@ priv fn mended_with(file: [u8], forget: bool) -> Option<Vec<u8>> {
             }
             0xdb => read_scales(body, mut j)
             0xc0 | 0xc1 | 0xc2 => {
+                // Another picture in the same file. The same frame once more is damage.
+                if any && body.len() > 6 && body[0] == 8 && body.len() == 6 + body[5].to_u64() * 3 {
+                    let size = std.bytes.load_u32_be(body, 1)
+                    if size != (j.height << 16 | j.width) { break }
+                }
                 if j.planes.is_empty() {
                     if !read_frame(body, mut j) { return .None }
                     j.progressive = code == 0xc2
@@ -246,10 +291,7 @@ priv fn mended_with(file: [u8], forget: bool) -> Option<Vec<u8>> {
         before = at
     }
     if !any && (forget || !j.fits) { return .None }
-    if j.progressive {
-        for i in 0..j.planes.len() { smooth(mut j.planes[i]) }
-    }
-    .Some(plain_jpeg(j))
+    .Some(move j)
 }
 
 /// Guesses the first frequencies that a progressive file hasn't brought yet from the colors around
@@ -506,6 +548,13 @@ priv fn ends_scan(file: [u8], at: u64) -> bool {
     }
 }
 
+/// Whether the next picture comes, maybe after some zeros.
+priv fn starts_jpeg(file: [u8], at: u64) -> bool {
+    let from = at
+    while from < file.len() && file[from] == 0 { from += 1 }
+    file[from..].starts_with(b"\xff\xd8\xff")
+}
+
 /// The stretches of pixel data from `at` on that restart markers separate, each with its number.
 /// Leaves `at` at the next other marker.
 priv fn scan_parts(file: [u8], mut at: u64) -> Vec<(u64, u64, u64)> {
@@ -523,7 +572,7 @@ priv fn scan_parts(file: [u8], mut at: u64) -> Vec<(u64, u64, u64)> {
             continue
         }
         if !(code >= 0xd0 && code <= 0xd7) {
-            if ends_scan(file, at) || at + 1 == end { break }
+            if ends_scan(file, at) || at + 1 == end || code == 0xd9 && starts_jpeg(file, at + 2) { break }
             at += 1
             continue
         }
@@ -631,6 +680,7 @@ priv fn read_scan(file: [u8], data: [(u64, u64, u64)], header: [u8], mut j: Jpeg
                 let part = parts[i]
                 let at = block_place(j.planes[part.plane], alone, unit, cols, x, y) * 64
                 let block = j.planes[part.plane].blocks.slice_mut(at, at + 64)
+                let before = last[i]
                 let ok = if !j.progressive {
                     read_block(mut bits, mut block, mut last[i], j.dc[part.dc], j.ac[part.ac])
                 } else if band.from == 0 {
@@ -638,7 +688,8 @@ priv fn read_scan(file: [u8], data: [(u64, u64, u64)], header: [u8], mut j: Jpeg
                 } else {
                     read_band(mut bits, mut block, mut empty, j.ac[part.ac], band)
                 }
-                if colors { j.planes[part.plane].last = last[i] * power(band.shift) }
+                // After a restart marker without data, `last` is no color of the picture.
+                if colors && (ok || last[i] != before) { j.planes[part.plane].last = last[i] * power(band.shift) }
                 if !ok {
                     // The start of a block is worth showing too.
                     for v in block { any = any || v != 0 }
@@ -704,7 +755,10 @@ priv fn bounded(v: i32) -> i16 { std.num.clamp(v, -32768, 32767).to_i16() }
 priv fn read_block(mut bits: BitReader, mut block: [i16], mut last: i32, dc: view Codes, ac: view Codes) -> bool {
     let .Some(size) = bits.symbol(dc) else { return false }
     // A number that can't be is damage. The rest often makes sense again after a while.
-    last = std.num.clamp(last + bits.number(if size > 11 { 0 } else { size }), -32768, 32767)
+    let more = bits.number(if size > 11 { 0 } else { size })
+    // Half a number is no color.
+    if bits.at > bits.len { return false }
+    last = std.num.clamp(last + more, -32768, 32767)
     for k in 0u64..64 { block[k] = 0 }
     block[0] = bounded(last)
     let k: u64 = 1
@@ -727,9 +781,11 @@ priv fn read_color(mut bits: BitReader, mut block: [i16], mut last: i32, dc: vie
     }
     let .Some(size) = bits.symbol(dc) else { return false }
     if size > 11 { return false }
-    last = std.num.clamp(last + bits.number(size), -32768, 32767)
+    let more = bits.number(size)
+    if bits.at > bits.len { return false }
+    last = std.num.clamp(last + more, -32768, 32767)
     block[0] = bounded(last * power(band.shift))
-    bits.at <= bits.len
+    true
 }
 
 /// Some frequencies of a block in a progressive file, or one more bit of them.

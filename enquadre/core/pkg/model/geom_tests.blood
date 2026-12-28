@@ -35,9 +35,8 @@ test "pixels round half away from zero, clamp and survive any float" {
     assert far.pixels(std.u32.MAX, 0) == PixelRect { x0: std.u32.MAX, y0: 0, x1: std.u32.MAX, y1: 0 }
 }
 
-test "inset stops at an empty rect" {
+test "grow moves every side out" {
     let r = Rect { x: 0.0, y: 0.0, w: 10.0, h: 3.0 }
-    assert inset(r, 2.0) == Rect { x: 2.0, y: 2.0, w: 6.0, h: 0.0 }
     assert r.grow(2.0) == Rect { x: -2.0, y: -2.0, w: 14.0, h: 7.0 }
 }
 

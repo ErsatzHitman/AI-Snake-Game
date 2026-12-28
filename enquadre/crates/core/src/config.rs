@@ -274,7 +274,12 @@ impl Settings {
     }
 
     pub fn record_saved(&mut self, platform: Platform, path: &Path) -> Result<(), Trap> {
-        *self = ask(enq_config_record_saved, json!({ "platform": platform, "settings": self, "path": text(path) }))?;
+        let Some(path) = path.to_str() else {
+            // The settings are text: they would name another file and folder.
+            self.last_save = None;
+            return Ok(());
+        };
+        *self = ask(enq_config_record_saved, json!({ "platform": platform, "settings": self, "path": path }))?;
         Ok(())
     }
 
@@ -382,8 +387,6 @@ pub struct Hotkey {
 pub struct NativeKey {
     pub mods: u32,
     pub key: u32,
-    /// A macOS media key, which only an event tap sees.
-    pub media: bool,
 }
 
 pub fn default_hotkey(platform: Platform) -> Result<String, Trap> {
@@ -777,6 +780,9 @@ pub fn log_target(
 
 /// Whether to move the log aside first. `alone` tells that the lock could be taken exclusively.
 pub fn should_rotate(target: &LogTarget, alone: bool, bytes: u64) -> Result<bool, Trap> {
+    // As text: a path may not be.
+    let same = |path: &PathBuf| PathBuf::from(text(path).into_owned());
+    let target = LogTarget { path: same(&target.path), previous: same(&target.previous), lock: target.lock.as_ref().map(same), ..*target };
     ask(enq_config_should_rotate, json!({ "target": target, "alone": alone, "bytes": bytes }))
 }
 
@@ -1396,7 +1402,7 @@ mod tests {
             for platform in ALL {
                 hotkey_label(platform, &text).unwrap();
                 let native = native_key(platform, &text).unwrap();
-                assert_eq!(same_accelerator(platform, &text, &text).unwrap(), native.is_some() || parse_hotkey(platform, &text).unwrap().is_some() && platform != Platform::Windows);
+                assert_eq!(same_accelerator(platform, &text, &text).unwrap(), native.is_some());
                 quick_accelerator(platform, &odd, Trigger::Copy).unwrap();
                 file_name(platform, Path::new(&text)).unwrap();
                 odd.save_folder(platform, Path::new("/h")).unwrap();

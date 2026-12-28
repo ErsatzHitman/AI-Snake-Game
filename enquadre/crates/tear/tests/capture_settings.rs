@@ -343,7 +343,8 @@ fn path() -> Gen<String> {
     let part = gens::constant_from(["/", "/", "//", "a", "b.png", ".", "..", "~", "~", "é 日", " ", ".hidden", "...", "a\nb", "\\", "C:"]);
     let parts = gens::vec(part, 0..=7).map(|parts| parts.concat()).label("parts");
     let below_home = parts.clone().map(|path| format!("~/{path}"));
-    gens::frequency([(5, parts), (1, below_home), (1, gens::string().max_len(12))])
+    let short = gens::constant_from(["/.", "/..", "./", "a/.", "/./.", "~/.", "//."]).map(str::to_owned);
+    gens::frequency([(5, parts), (1, below_home), (1, short), (1, gens::string().max_len(12))])
 }
 
 /// The standard library splits by the rules of the system it runs on, so Linux paths need Linux or macOS.
@@ -368,8 +369,9 @@ fn paths_split_as_the_system_splits_them() {
 
         s.record_saved(Platform::Linux, path).unwrap();
         prop_assert_eq!(s.last_save.as_deref(), Some(text.as_str()));
-        let folder = if asks { path.parent().map(Path::to_owned) } else { Some(path.to_owned()) };
-        prop_assert_eq!(s.folder.map(Into::into), folder);
+        let fits = |folder: &Path| !folder.to_str().unwrap().contains('\n') && !folder.to_str().unwrap().ends_with('\r');
+        let folder = if asks && path.parent().is_none_or(fits) { path.parent() } else { Some(path) };
+        prop_assert_eq!(s.folder.as_deref().map(Path::new), folder);
     })
     .cover("expanded", 5.)
     .check();
@@ -411,7 +413,8 @@ fn the_save_folder_is_a_fixed_place() {
         let settings = Settings { folder: folder.clone(), ..Settings::default() };
         for platform in [Platform::Linux, Platform::Macos] {
             let saved = settings.save_folder(platform, Path::new(home)).unwrap();
-            prop_assert!(saved.starts_with("/"), "{folder:?} is {saved:?}");
+            // As text: to Windows, `//a` is another computer.
+            prop_assert!(saved.to_str().unwrap().starts_with('/'), "{folder:?} is {saved:?}");
             let configured = settings.configured_folder(platform, Path::new(home)).unwrap();
             prop_assert!(configured.is_none_or(|folder| folder == saved));
         }
@@ -421,12 +424,33 @@ fn the_save_folder_is_a_fixed_place() {
     .check();
 }
 
+/// Where the settings window says saves go is where they go.
+#[tear_pbt::test]
+fn the_window_names_the_folder_saves_go_to() {
+    let folder = gens::constant_from(["pics", "~/pics", "/tmp/a b", "C:\\pics", "é/日", "~"]).map(str::to_owned);
+    let platform = gens::constant_from([Platform::Linux, Platform::Macos, Platform::Windows]);
+    property((gens::option(folder), gens::bool(), platform), |cx, (folder, ask_save, platform)| {
+        let settings = Settings { folder, ask_save, ..Settings::default() };
+        let label = settings.folder_label(platform).unwrap();
+        let home = Path::new(if platform == Platform::Windows { r"C:\Users\me" } else { "/home/me" });
+        // The dialog of Windows has a folder of its own.
+        let own = platform == Platform::Windows && ask_save && settings.folder.is_none();
+        prop_assert_eq!(label == "Windows default", own);
+        if !own {
+            cx.collect("named");
+            let named = Settings { folder: Some(label), ..settings.clone() };
+            prop_assert_eq!(named.save_folder(platform, home).unwrap(), settings.save_folder(platform, home).unwrap());
+        }
+    })
+    .check();
+}
+
 /// A save made with a dialog is the last one, and the next one starts in its folder; a fixed folder
 /// stays. Both are still there after the file was written and read.
 #[cfg(unix)]
 #[tear_pbt::test]
 fn a_save_is_remembered() {
-    let place = gens::one_of([path().map(|path| format!("/{path}")), gens::constant_from(["/a.png", "/a/~/b.png", "/a /b.png", "/a/b\\c.png", "/é日/x.png"]).map(str::to_owned)]);
+    let place = gens::one_of([path().map(|path| format!("/{path}")), gens::constant_from(["/a.png", "/a/~/b.png", "/a /b.png", "/a/b\\c.png", "/é日/x.png", "/a\nb/c.png", "/a\r/b.png", "/a\rb/c.png"]).map(str::to_owned)]);
     property((place, gens::bool(), gens::option(gens::constant_from(["~/pics", "/srv"]).map(str::to_owned))), |cx, (path, ask_save, folder)| {
         let mut settings = Settings { ask_save, folder, ..Settings::default() };
         let home = Path::new("/home/me");
@@ -439,12 +463,18 @@ fn a_save_is_remembered() {
         if !ask_save {
             return prop_assert_eq!(folder, before);
         }
-        // The settings are a file of lines, so a folder with a line break can't be kept.
-        let Some(parent) = Path::new(&path).parent().filter(|folder| !folder.to_string_lossy().contains(['\n', '\r'])) else { return cx.collect("no folder") };
+        let Some(parent) = Path::new(&path).parent() else { return cx.collect("no folder") };
+        // The settings are a file of lines. A folder that doesn't fit one leaves the one before.
+        let name = parent.to_str().unwrap();
+        if name.contains('\n') || name.ends_with('\r') {
+            cx.collect("line break");
+            return prop_assert_eq!(folder, before);
+        }
         cx.collect("kept");
         prop_assert_eq!(folder, parent, "{text}");
     })
     .cover("kept", 10.)
+    .cover("line break", 2.)
     .check();
 }
 

@@ -2,9 +2,12 @@
 //! app's processes write it, so a change is always read, merged and replaced under the lock, and a
 //! reader sees the old file or the new one, never half of it.
 
+#[cfg(unix)]
+use crate::raw::Raw;
 use crate::log;
 use enquadre_core::config::{self, Places, Platform, Settings};
 use std::{
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
@@ -17,15 +20,31 @@ pub fn folder() -> PathBuf {
         // Tests neither read nor write the settings of whoever runs them.
         return std::env::temp_dir().join(format!("enquadre-tests-{}", std::process::id()));
     }
-    let var = |name| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
-    let places = Places {
-        settings_dir: var("ENQUADRE_SETTINGS_DIR"),
-        local_app_data: var("LOCALAPPDATA"),
-        xdg_config_home: var("XDG_CONFIG_HOME"),
-        home: var("HOME"),
-        temp: std::env::temp_dir().to_string_lossy().into_owned(),
+    folder_by(|name| std::env::var_os(name), &std::env::temp_dir())
+}
+
+fn folder_by(var: impl Fn(&str) -> Option<OsString>, temp: &Path) -> PathBuf {
+    let [settings_dir, local_app_data, xdg_config_home, home] = ["ENQUADRE_SETTINGS_DIR", "LOCALAPPDATA", "XDG_CONFIG_HOME", "HOME"].map(var);
+    let ask = |text: &dyn Fn(&OsStr) -> String| {
+        let var = |value: &Option<OsString>| value.as_deref().map(text);
+        let places = Places {
+            settings_dir: var(&settings_dir),
+            local_app_data: var(&local_app_data),
+            xdg_config_home: var(&xdg_config_home),
+            home: var(&home),
+            temp: text(temp.as_os_str()),
+        };
+        log::answer(config::app_folder(Platform::HOST, &places)).unwrap_or_else(|| temp.to_owned())
     };
-    log::answer(config::app_folder(Platform::HOST, &places)).unwrap_or_else(std::env::temp_dir)
+    // Not every path is text.
+    #[cfg(unix)]
+    {
+        let [settings, config, home] = [&settings_dir, &xdg_config_home, &home].map(|value| value.as_deref().unwrap_or_default());
+        if let Some(raw) = Raw::apart_from_os(&[settings, config, home, temp.as_os_str()]) {
+            return raw.path(ask(&|text| raw.os_text(text)));
+        }
+    }
+    ask(&|text| text.to_string_lossy().into_owned())
 }
 
 /// A file of the app's own, such as `settings.txt`, `capture.lock` or `update.lock`.
@@ -33,7 +52,21 @@ pub fn file(name: &str) -> PathBuf {
     folder().join(name)
 }
 
-pub fn home() -> PathBuf {
+/// Where saves without a dialog go.
+pub fn save_folder(settings: &Settings) -> PathBuf {
+    save_folder_in(settings, &home())
+}
+
+fn save_folder_in(settings: &Settings, home: &Path) -> PathBuf {
+    // Not every path is text.
+    #[cfg(unix)]
+    if let Some(raw) = Raw::apart_from_os(&[home.as_os_str(), settings.folder.as_deref().unwrap_or_default().as_ref()]) {
+        return log::answer(settings.save_folder(Platform::HOST, Path::new(&raw.os_text(home)))).map_or_else(PathBuf::new, |folder| raw.path(folder));
+    }
+    log::answer(settings.save_folder(Platform::HOST, home)).unwrap_or_default()
+}
+
+fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_default()
 }
 
@@ -72,10 +105,19 @@ fn read(path: &Path) -> io::Result<String> {
     #[cfg(windows)]
     let _lock = lock(path).and_then(|lock| lock.0.lock_shared().map(|()| lock));
     match fs::read(path) {
-        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok(bytes) => Ok(lines_of_text(&bytes, |_| None)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error),
     }
+}
+
+/// The lines of a settings file. One that isn't text, by a hand with another encoding, says nothing: with
+/// other characters it would name another folder or run another command. `stand_in` may put a line in its
+/// place.
+fn lines_of_text<'a>(bytes: &'a [u8], mut stand_in: impl FnMut(&'a [u8]) -> Option<String>) -> String {
+    let lines = bytes.split(|&byte| byte == b'\n');
+    let lines: Vec<_> = lines.filter_map(|line| std::str::from_utf8(line).map(String::from).ok().or_else(|| stand_in(line))).collect();
+    lines.join("\n")
 }
 
 /// The lock file of `path`, not yet locked.
@@ -91,21 +133,31 @@ fn write(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Re
     let lock = lock(path).map_err(told)?;
     lock.0.lock().map_err(told)?;
     // A file that is there but can't be read must not be replaced by the defaults.
-    let old = match fs::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(told(error)),
     };
+    // Lines that aren't text come back as they were.
+    let text = String::from_utf8_lossy(&bytes);
+    let mark = (0..).map(|n| format!("unreadable-{n}-")).find(|mark| !text.contains(mark)).unwrap_or_default();
+    let mut odd = Vec::new();
+    let old = lines_of_text(&bytes, |line| {
+        odd.push(line);
+        Some(format!("{mark}{}", odd.len() - 1))
+    });
     let new = change(&old)?;
     if new == old && path.exists() {
         return Ok(());
     }
+    let odd = |line: &str| odd.get(line.strip_prefix(&mark)?.parse::<usize>().ok()?).copied();
+    let new = new.split('\n').map(|line| odd(line).unwrap_or(line.as_bytes())).collect::<Vec<_>>().join(&b'\n');
     // Settings that are a link to a file elsewhere stay one, unless nothing can be written there.
     let end = through_links(path);
-    if end != path && put(&end, &new).is_ok() {
+    if end != path && put(&end, &end.with_file_name(".enquadre-settings.tmp"), &new).is_ok() {
         return Ok(());
     }
-    put(path, &new).map_err(told)
+    put(path, &path.with_extension("tmp"), &new).map_err(told)
 }
 
 /// The end of a chain of links, even if nothing is there yet, so that a save keeps every link.
@@ -125,16 +177,16 @@ pub fn write_small(path: &Path, text: &str) -> io::Result<()> {
     fs::create_dir_all(folder)?;
     let lock = lock(&folder.join("settings.txt"))?;
     lock.0.lock()?;
-    put(path, text)
+    put(path, &path.with_extension("tmp"), text.as_bytes())
 }
 
-/// Replaces `path`, while holding the lock.
-fn put(path: &Path, text: &str) -> io::Result<()> {
-    let folder = path.parent().ok_or(ErrorKind::InvalidInput)?;
+/// Replaces `path` by way of `temp`, while holding the lock.
+fn put(path: &Path, temp: &Path, bytes: &[u8]) -> io::Result<()> {
+    let folder = temp.parent().ok_or(ErrorKind::InvalidInput)?;
     // Always the same name, so what a killed writer left goes with the next change. The lock keeps others off it.
-    let _ = fs::remove_file(path.with_extension("tmp"));
-    let mut temp = tempfile::Builder::new().prefix(path.file_stem().unwrap_or_default()).suffix(".tmp").rand_bytes(0).tempfile_in(folder)?;
-    temp.write_all(text.as_bytes())?;
+    let _ = fs::remove_file(temp);
+    let mut temp = tempfile::Builder::new().prefix(temp.file_name().unwrap_or_default()).rand_bytes(0).tempfile_in(folder)?;
+    temp.write_all(bytes)?;
     replace(temp, path)
 }
 
@@ -412,6 +464,154 @@ mod tests {
             }
             prop_assert_eq!(names(&home), ["settings.lock".to_owned(), "settings.txt".to_owned()].into());
         })
+        .check();
+    }
+
+    /// What a hand or another program put beside the settings stays as it is, byte by byte: lines that aren't
+    /// text, and files next to where a link leads.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn a_change_touches_nothing_else() {
+        let line = gens::constant_from([&b"mine yes"[..], b"# caf\xe9", b"note \xff\xfe", b"note \xc3", "note é漢👩‍👩‍👧".as_bytes(), "note \u{e0e9}\u{e100}".as_bytes(), b"note a\tb"]);
+        let files = gens::vec(gens::constant_from(["enquadre.tmp", ".enquadre", "enquadre.txt~", "settings.tmp", "enquadre.lock"]), 0..=3);
+        property(gens::tuple((gens::vec(line, 0..=5), files, bool::arbitrary(), gens::u32_range(1..=3))), |cx, (lines, files, is_linked, changes)| {
+            let is_text = lines.iter().all(|line| std::str::from_utf8(line).is_ok());
+            cx.collect(if is_text { "text" } else { "not text" });
+            let folder = tempfile::tempdir().unwrap();
+            let (home, other) = (folder.path().join("app"), folder.path().join("dotfiles"));
+            fs::create_dir(&home).unwrap();
+            fs::create_dir(&other).unwrap();
+            for name in &files {
+                fs::write(other.join(name), "mine").unwrap();
+            }
+            let path = home.join("settings.txt");
+            let place = if is_linked { other.join("enquadre.txt") } else { path.clone() };
+            fs::write(&place, lines.join(&b'\n')).unwrap();
+            if is_linked {
+                std::os::unix::fs::symlink(&place, &path).unwrap();
+            }
+            for _ in 0..changes {
+                write(&path, |text| config::merge(text, |settings| settings.exports += 1).unwrap()).unwrap();
+            }
+            let bytes = fs::read(&place).unwrap();
+            prop_assert_eq!(config::parse(&String::from_utf8_lossy(&bytes)).unwrap().exports, changes);
+            let now: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
+            for line in lines {
+                prop_assert!(now.contains(&line), "{:?} is gone from {:?}", String::from_utf8_lossy(line), String::from_utf8_lossy(&bytes));
+            }
+            for name in files {
+                prop_assert_eq!(fs::read_to_string(other.join(name)).ok().as_deref(), Some("mine"), "{name}");
+            }
+        })
+        .cover("not text", 20.)
+        .check();
+    }
+
+    /// A line that isn't text says nothing: with other characters for its odd bytes it would name another
+    /// folder or run another command.
+    #[tear_pbt::test]
+    fn a_line_that_is_not_text_says_nothing() {
+        let line = gens::constant_from([
+            &b"folder /tmp/caf\xe9"[..], b"folder /tmp/shots", "folder /tmp/caf\u{e9}".as_bytes(), b"folder \xff", b"after scp {file} me:caf\xe9", b"after ls {file}", b"last-save /tmp/\xff.png", b"last-save /tmp/a.png",
+            b"sound off", b"exports 3", b"mine \xc3", b"",
+        ]);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        property(gens::vec(line, 0..=6), |cx, lines| {
+            let good: Vec<&str> = lines.iter().filter_map(|line| std::str::from_utf8(line).ok()).collect();
+            cx.collect(if good.len() == lines.len() { "text" } else { "not text" });
+            fs::write(file.path(), lines.join(&b'\n')).unwrap();
+            prop_assert_eq!(config::parse(&read(file.path()).unwrap()).unwrap(), config::parse(&good.join("\n")).unwrap());
+        })
+        .cover("not text", 20.)
+        .check();
+    }
+
+    /// What TEAR found: a folder that isn't text counted as one with another name, and a new value with
+    /// characters that stood in for odd bytes was damaged.
+    #[test]
+    fn a_folder_that_is_not_text_is_none() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), b"folder /tmp/caf\xe9\n").unwrap();
+        let load = || config::parse(&read(file.path()).unwrap()).unwrap();
+        assert_eq!(load().folder, None);
+        write(file.path(), |text| config::merge(text, |settings| settings.after = Some("\u{e000}".into())).unwrap()).unwrap();
+        assert_eq!((load().folder, load().after), (None, Some("\u{e000}".into())));
+        assert!(fs::read(file.path()).unwrap().starts_with(b"folder /tmp/caf\xe9\n") || fs::read(file.path()).unwrap().ends_with(b"\nfolder /tmp/caf\xe9\n"));
+    }
+
+    /// The folder is where the variables say, whatever bytes they hold.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn the_folder_is_the_one_that_was_named() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bits = gens::constant_from([&b"/"[..], b"/home/me", b"\xff", b"\xe9t\xe9", "é漢👩‍👩‍👧".as_bytes(), "\u{e0ff}".as_bytes(), b" ", b"."]);
+        let value = gens::vec(bits, 0..=3).map(|bits| OsString::from_vec(bits.concat()));
+        let value = gens::option(value);
+        property(gens::tuple((value.clone(), value.clone(), value)), |cx, (named, config, home)| {
+            let is_text = [&named, &config, &home].into_iter().flatten().all(|value| value.to_str().is_some());
+            cx.collect(if is_text { "text" } else { "not text" });
+            let temp = Path::new("/tmp/x");
+            let var = |name: &str| match name {
+                "ENQUADRE_SETTINGS_DIR" => named.clone(),
+                "XDG_CONFIG_HOME" => config.clone(),
+                "HOME" => home.clone(),
+                _ => None,
+            };
+            let absolute = |value: &Option<OsString>| value.clone().map(PathBuf::from).filter(|path| path.is_absolute());
+            let mac = cfg!(target_os = "macos");
+            let below = |home: PathBuf| home.join(if mac { "Library/Application Support" } else { ".config" });
+            let base = absolute(&config).filter(|_| !mac).or(absolute(&home).map(below)).unwrap_or(temp.to_owned());
+            let want = named.clone().filter(|named| !named.is_empty()).map_or(base.join("Enquadre"), PathBuf::from);
+            let got = folder_by(var, temp);
+            prop_assert_eq!(got.components().collect::<PathBuf>().as_os_str().as_bytes(), want.components().collect::<PathBuf>().as_os_str().as_bytes());
+        })
+        .cover("not text", 20.)
+        .check();
+    }
+
+    /// What TEAR found: a comment in another encoding was spoiled, a neighbour of the linked file deleted,
+    /// and a folder that isn't text replaced by one with another name.
+    #[cfg(unix)]
+    #[test]
+    fn a_change_spoils_no_comment_and_no_neighbour() {
+        use std::os::unix::ffi::OsStringExt;
+        let folder = tempfile::tempdir().unwrap();
+        let place = |name: &str| folder.path().join(name);
+        fs::create_dir(place("dotfiles")).unwrap();
+        fs::write(place("dotfiles/enquadre.txt"), b"# caf\xe9\n").unwrap();
+        fs::write(place("dotfiles/enquadre.tmp"), "mine").unwrap();
+        std::os::unix::fs::symlink("dotfiles/enquadre.txt", place("settings.txt")).unwrap();
+        write(&place("settings.txt"), |text| config::merge(text, |settings| settings.exports = 3).unwrap()).unwrap();
+        assert!(fs::read(place("dotfiles/enquadre.txt")).unwrap().windows(7).any(|bytes| bytes == b"# caf\xe9\n"));
+        assert_eq!(fs::read_to_string(place("dotfiles/enquadre.tmp")).unwrap(), "mine");
+        let named = OsString::from_vec(b"/tmp/\xff".to_vec());
+        let mut settings = Settings { folder: Some("/shots".into()), ask_save: true, ..Settings::default() };
+        settings.record_saved(Platform::HOST, &Path::new(&named).join("shot.png")).unwrap();
+        assert_eq!((settings.folder.as_deref(), settings.last_save), (Some("/shots"), None));
+        assert!(save_folder_in(&Settings::default(), Path::new(&named)).starts_with(&named));
+        assert_eq!(folder_by(|name| (name == "ENQUADRE_SETTINGS_DIR").then(|| named.clone()), Path::new("/tmp")), PathBuf::from(&named));
+    }
+
+    /// Saves go below the home folder whatever bytes that has, and after a save in a folder that settings
+    /// can't hold the next one doesn't go to a folder with nearly the same name.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn a_save_folder_is_a_folder_that_was_named() {
+        use std::os::unix::ffi::OsStringExt;
+        let bits = gens::constant_from([&b"me"[..], b"\xff", b"\xe9t\xe9", b"/", "é漢👩‍👩‍👧".as_bytes(), "\u{e0ff}".as_bytes(), b" "]);
+        let path = gens::vec(bits, 1..=3).map(|bits| PathBuf::from("/x").join(OsString::from_vec([b"y", &bits.concat()[..], b"z"].concat())));
+        let named = gens::constant_from([None, Some("~"), Some("~/shots \u{e0ff}"), Some("/shots")]);
+        property(gens::tuple((path.clone(), path, named)), |cx, (home, saved, named)| {
+            cx.collect(if home.to_str().is_some() && saved.to_str().is_some() { "text" } else { "not text" });
+            let mut settings = Settings { folder: named.map(String::from), ask_save: true, ..Settings::default() };
+            let plain = save_folder_in(&settings, Path::new("/home/me"));
+            let want = plain.strip_prefix("/home/me").map_or(plain.clone(), |below| home.join(below));
+            prop_assert_eq!(save_folder_in(&settings, &home).components().collect::<PathBuf>(), want.components().collect::<PathBuf>());
+            settings.record_saved(Platform::HOST, &saved.join("shot.png")).unwrap();
+            let next = save_folder_in(&settings, &home);
+            prop_assert!(next == saved || next.components().eq(want.components()), "{} after {}", next.display(), saved.display());
+        })
+        .cover("not text", 20.)
         .check();
     }
 

@@ -114,11 +114,6 @@ pub fn Rect.pixels(r: Rect, width: u32, height: u32) -> PixelRect {
 /// `v` rounded and clamped to `0..=max`; NaN is 0.
 priv fn pixel(v: f32, max: u32) -> u32 { v.round().clamp(0.0, max.to_f32()).to_u32() }
 
-/// The rect with every side moved in by `by`, down to an empty rect.
-pub fn inset(r: Rect, by: f32) -> Rect {
-    Rect { x: r.x + by, y: r.y + by, w: (r.w - 2.0 * by).max(0.0), h: (r.h - 2.0 * by).max(0.0) }
-}
-
 /// Distance from `p` to the segment `a`-`b`.
 pub fn distance(p: Pt, a: Pt, b: Pt) -> f32 {
     let d = b.sub(a)

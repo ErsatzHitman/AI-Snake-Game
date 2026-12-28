@@ -489,7 +489,7 @@ priv fn set_slider(mut s: Session, slider: Slider, t: f32) {
     match slider {
         .Size => {
             s.size = (1.0 + part * 23.0).round()
-            if s.selection() is .Some(i) {
+            if s.selection() is .Some(i) && takes_size(s.editor.doc.shapes[i].kind) {
                 s.editor.edit()
                 s.editor.doc.shapes[i].size = s.size
             }
@@ -498,7 +498,7 @@ priv fn set_slider(mut s: Session, slider: Slider, t: f32) {
             s.strength = (part * 20.0).round() / 20.0
             let .Some(i) = s.selection() else { return }
             let kind = s.editor.doc.shapes[i].kind.clone()
-            if kind is .Redact { rect, style, outside, .. } {
+            if kind is .Redact { rect, style, outside, .. } && !(style is .Black) {
                 s.editor.edit()
                 s.editor.doc.shapes[i].kind = .Redact { rect, style, strength: s.strength, outside }
             }

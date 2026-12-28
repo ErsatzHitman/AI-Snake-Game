@@ -210,6 +210,9 @@ test "record saved keeps a fixed default folder when ask save is off" {
     assert s.last_save == .Some("/tmp/picked/shot.png")
     s.record_saved(.Windows, r"C:\shot.png")
     assert s.folder == .Some(r"C:\")
+    // The file has no place for a line break.
+    s.record_saved(.Linux, "/a\nb/shot.png")
+    assert s.folder == .Some(r"C:\")
     s.record_saved(.Linux, "/")
     assert s.folder is .None
 }

@@ -299,6 +299,47 @@ pub(crate) mod tests {
     use super::*;
     use tear_pbt::prelude::*;
 
+    /// Not a test by itself: `only_an_open_pipe_is_a_listener` runs it in a process of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_window() {
+        if std::env::var_os("TEST_WINDOW").is_some() {
+            init();
+            let sent = send(&Report::Shutter).is_ok();
+            let inherited = std::process::Command::new("sh").args(["-c", "(: >&7) 2>/dev/null || (: <&7) 2>/dev/null"]).status().unwrap();
+            println!("\nlistener {} sent {sent} child {} named {}", has_listener(), inherited.success(), std::env::var_os(PIPE).is_some());
+        }
+    }
+
+    /// Whatever the variable holds, a window works: it has a listener only if the number is an open file's
+    /// that isn't the terminal's, and what it can't send it does itself.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn only_an_open_pipe_is_a_listener() {
+        let raw = gens::constant_from(["7", "7", "7", "07", "+7", " 7", "7 ", "-7", "", "0", "1", "2", "-1", "8", "4000", "2147483647", "2147483648", "99999999999999999999", "x", "7\n"]);
+        let open = gens::constant_from(["7>OUT", "7<OUT", "7<>OUT", "7>&-"]);
+        property(gens::tuple((raw, open)), |cx, (raw, open)| {
+            let folder = tempfile::tempdir().unwrap();
+            let out = folder.path().join("out");
+            std::fs::write(&out, "").unwrap();
+            let line = format!("exec \"$0\" report::tests::a_window --exact --nocapture {}", open.replace("OUT", "\"$OUT\""));
+            let run = std::process::Command::new("sh").arg("-c").arg(line).arg(std::env::current_exe().unwrap()).env(PIPE, raw).env("OUT", &out).env("TEST_WINDOW", "").output().unwrap();
+            let is_seven = ["7", "07", "+7"].contains(&raw);
+            let (has, sends) = (is_seven && open != "7>&-", is_seven && ["7>OUT", "7<>OUT"].contains(&open));
+            cx.collect(if sends { "sends" } else if has { "can't send" } else { "none" });
+            // One that isn't named stays as it is.
+            let child = !has && open != "7>&-";
+            let said = String::from_utf8(run.stdout).unwrap();
+            prop_assert!(said.contains(&format!("listener {has} sent {sends} child {child} named false")), "{said}");
+            prop_assert_eq!(std::fs::read(&out).unwrap(), if sends { &b"S"[..] } else { b"" });
+        })
+        .cover("sends", 3.)
+        .cover("can't send", 1.)
+        .cover("none", 20.)
+        .runs(60)
+        .check();
+    }
+
     #[test]
     fn messages_round_trip() {
         let image = Image { width: 3, height: 2, pixels: (0..24).collect() };

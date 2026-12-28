@@ -298,6 +298,9 @@ fn a_screenshot_is_taken_only_when_its_size_fits() {
             session.key(&press("Right")).unwrap();
             let mut frame = vec![0; len];
             prop_assert_eq!(session.render(0, false, &mut frame).unwrap().is_some(), added);
+            // Escape ends a capture without a display too.
+            prop_assert!(added || session.key(&press("Return")).unwrap().response == Response::Ignored);
+            prop_assert_eq!(session.key(&press("Escape")).unwrap().response, Response::Cancel);
         }
     })
     .cover("taken", 20.)
@@ -408,6 +411,39 @@ fn every_sprite_has_its_pixels() {
         prop_assert!(px < 24 || solid.is_some_and(|p| p[..3] == color.to_be_bytes()[1..]), "{solid:?}");
     })
     .runs(20)
+    .check();
+}
+
+/// The countdown's panel is as dark on its left as on its right, fades outwards, and has its digits in the middle.
+#[tear_pbt::test]
+fn the_countdown_is_even() {
+    property((gens::f32_range(0.5..=4.), gens::u8_range(0..=99)), |_, (scale, seconds)| {
+        let panel = countdown_sprite(scale, seconds).unwrap();
+        let (w, h, inset) = (panel.width as usize, panel.height as usize, panel.inset as usize);
+        let pixel = |x: usize, y: usize| <[u8; 4]>::try_from(&panel.rgba[(y * w + x) * 4..][..4]).unwrap();
+        let far = |a: u8, b: u8, most: u8| a.abs_diff(b) > most;
+        // A side that falls between two pixels is lighter on one end.
+        let whole = (40. * scale).fract() == 0.;
+        for y in 0..h {
+            for x in 0..inset {
+                let (left, right) = (pixel(x, y)[3], pixel(w - 1 - x, y)[3]);
+                prop_assert!(!whole && x + 2 >= inset || !far(left, right, if whole { 1 } else { 12 }), "{left} and {right} at {x}, {y} of {w} x {h}");
+            }
+            for x in 1..inset {
+                prop_assert!(pixel(x, y)[3] + 1 >= pixel(x - 1, y)[3], "darker outwards at {x}, {y}");
+            }
+        }
+        // Smaller figures are only shades.
+        if scale < 1. {
+            return;
+        }
+        let lit = |x: &usize| (inset..h - inset).any(|y| pixel(*x, y)[1] > 120);
+        let columns: Vec<usize> = (inset + (4. * scale) as usize..w - inset - (4. * scale) as usize).filter(lit).collect();
+        let (first, last) = (columns[0] as f32, (columns[columns.len() - 1] + 1) as f32);
+        let off = ((first + last) / 2. - w as f32 / 2.) / scale;
+        prop_assert!(off.abs() < 2.5, "the digits are {off} px off the middle");
+    })
+    .runs(60)
     .check();
 }
 

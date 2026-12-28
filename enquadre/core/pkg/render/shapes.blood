@@ -76,6 +76,11 @@ priv fn draw(mut r: Renderer, mut img: image.Image, shape: model.Shape, around: 
             let label = "$number"
             let font = radius * 1.15
             let size = r.text.size(label, font)
+            // From 1000 on the number would be wider than the disc.
+            if size.w > radius * 2.0 {
+                font *= radius * 2.0 / size.w
+                size = r.text.size(label, font)
+            }
             let digits = mask_over(bounds_of(r, shape), whole)
             let _ = draw_text(r.text, mut digits, model.pt(at.x - size.w / 2.0, at.y - size.h / 2.0), label, font)
             digits.paint(mut img, step_ink(color))

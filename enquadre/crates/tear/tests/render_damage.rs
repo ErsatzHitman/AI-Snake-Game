@@ -4,7 +4,7 @@ mod render_common;
 
 use enquadre_core::render::{Format, Image, decode, encode};
 use image::ImageFormat;
-use render_common::{damage::*, jpeg::*, *};
+use render_common::{damage::*, forms::*, jpeg::*, *};
 use std::sync::Mutex;
 use tear_pbt::prelude::*;
 
@@ -15,7 +15,15 @@ fn file() -> Gen<Vec<u8>> {
         image::RgbaImage::from_raw(p.w, p.h, p.pixels()).unwrap().write_to(&mut out, f).unwrap();
         out.into_inner()
     });
+    let lossy = || FILES[..2].iter().map(|(_, f)| (23, 17, f.to_vec()));
+    let moving = gens::one_of([
+        gens::constant_from(lossy().collect::<Vec<_>>()),
+        picture(40).map(|p| (p.w, p.h, encode(p.w, p.h, &p.pixels(), Format::Webp, 90).unwrap().unwrap())),
+    ]).map(|(w, h, file)| animated(w, h, &file, &file));
     gens::frequency([
+        (1, png().map(|p| p.write().0)),
+        (1, bmp().map(|b| b.file())),
+        (1, moving),
         (2, own),
         (1, theirs),
         (2, gens::constant_from(FILES).map(|(_, f)| f.to_vec())),
@@ -46,7 +54,8 @@ fn a_damaged_file_shows_as_much_as_in_the_original() {
             return;
         }
         let whole = decode(&file).unwrap().unwrap();
-        let theirs = image::load_from_memory(&bad).ok().map(|i| {
+        // Its WebP decoder panics on some.
+        let theirs = std::panic::catch_unwind(|| image::load_from_memory(&bad).ok()).ok().flatten().map(|i| {
             let i = i.into_rgba8();
             Image { width: i.width(), height: i.height(), pixels: i.into_raw() }
         });

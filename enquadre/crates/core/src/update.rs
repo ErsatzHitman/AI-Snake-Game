@@ -356,10 +356,10 @@ pub enum InstallMethod {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct InstallContext {
     pub flatpak_id: String,
-    /// Whether `/.flatpak-info` exists.
-    pub flatpak_info_exists: bool,
     pub snap: String,
     pub appimage: String,
+    /// `APPDIR`, canonical like the executable's path.
+    pub appdir: String,
     pub scoop: String,
     pub scoop_global: String,
     pub home: String,
@@ -872,7 +872,7 @@ JAsTvYU7kh8ujFMSliAeKa/Cd73POqhKyQwXKnH+lOKFt/BElxwXNaOlTQaAqM0BLS1b1IcHhUD6tNSO
     #[test]
     fn update_knows_the_install_method() {
         let found = InstallContext { flatpak_id: "dev.example.enquadre".into(), ..Default::default() };
-        let info = install_info(Platform::Linux, "/tmp/Enquadre", &found).unwrap();
+        let info = install_info(Platform::Linux, "/app/bin/Enquadre", &found).unwrap();
         assert_eq!((info.method, info.is_managed), (InstallMethod::Flatpak, true));
         assert_eq!(info.manager_name.as_deref(), Some("Flatpak"));
         assert_eq!(info.upgrade_command.as_deref(), Some("flatpak update dev.example.enquadre"));

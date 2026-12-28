@@ -194,6 +194,9 @@ test "outlines hit on the stroke, fills anywhere" {
         assert filled.hit(p, 0.0, half_em) == on_filled
     }
     assert outline.hit(pt(7.5, 30.0), 0.5, half_em)
+    // No gap where the reach of two sides meets.
+    let small = shape(.Rectangle { rect: Rect { x: 0.0, y: 0.0, w: 14.0, h: 60.0 }, fill: .None }, 4.0)
+    for x in 0..15 { assert small.hit(pt(x.to_f32(), 30.0), 6.0, half_em) }
     let ring = shape(.Circle { rect: Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 }, fill: .None }, 2.0)
     assert ring.hit(pt(20.5, 10.0), 0.0, half_em)
     assert ring.hit(pt(19.0, 10.0), 0.0, half_em)

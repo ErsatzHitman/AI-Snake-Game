@@ -290,7 +290,7 @@ pub fn saved(path: &Path) {
 /// Saves under a new name in the save folder, without asking or telling.
 pub fn save_to_folder(image: &Image, format: Format) -> Result<PathBuf, String> {
     let settings = store::load();
-    let folder = log::answer(settings.save_folder(Platform::HOST, &store::home())).unwrap_or_default();
+    let folder = store::save_folder(&settings);
     let stem = log::answer(config::capture_stem(platform::local_time())).unwrap_or_else(|| "Enquadre capture".into());
     let path = files::save_new(image, &folder, &stem, format, settings.quality).map_err(|error| {
         log::answer(config::save_failed(Platform::HOST, &folder, &error.to_string())).unwrap_or_else(|| error.to_string())

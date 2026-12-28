@@ -184,10 +184,8 @@ pub fn virtual_key_label(k: VirtualKey, key_name: Option<str>) -> str {
 /// Whether two accelerators are the same shortcut: the system would get the same keys. One that
 /// can't be registered equals nothing.
 pub fn same_accelerator(platform: Platform, left: str, right: str) -> bool {
-    let .Some(key) = native_key(platform, left) else { return false }
-    if native_key(platform, right) != .Some(key) { return false }
-    // macOS has no numbers for media keys.
-    !key.media || parse_hotkey(platform, left) == parse_hotkey(platform, right)
+    let key = native_key(platform, left)
+    key.is_some() && native_key(platform, right) == key
 }
 
 /// A quick shortcut: the saved one, or the main shortcut plus a modifier it doesn't already use
@@ -421,28 +419,21 @@ priv fn key_named(name: str) -> Option<Key> {
 pub struct NativeKey {
     /// RegisterHotKey's flags, Carbon's modifiers, or X11's modifier mask.
     pub mods: u32
-    /// The Windows virtual key, the Carbon virtual key, or the X11 keysym. A macOS media key has
-    /// none (0): it only arrives through an event tap.
+    /// The Windows virtual key, the Carbon virtual key, or the X11 keysym.
     pub key: u32
-    pub media: bool = false
 }
 
 /// What to register for an accelerator, or none when the platform has no such key.
 pub fn native_key(platform: Platform, accelerator: str) -> Option<NativeKey> {
+    let hotkey = parse_hotkey(platform, accelerator)?
     if platform is .Windows {
         let k = to_virtual_key(accelerator)?
         return .Some(NativeKey { mods: k.mods, key: k.key })
     }
-    let hotkey = parse_hotkey(platform, accelerator)?
     let m = hotkey.mods
     let key = key_named(hotkey.code)?
     if platform is .Linux { return .Some(NativeKey { mods: mask(m, 1, 4, 8, 64), key: key.x11? }) }
-    let mods = mask(m, 512, 4096, 2048, 256)
-    if key.mac is .Some(code) { return .Some(NativeKey { mods, key: code }) }
-    if hotkey.code is "MediaPlayPause" | "MediaTrackNext" | "MediaTrackPrevious" | "MediaFastForward" | "MediaRewind" {
-        return .Some(NativeKey { mods, key: 0, media: true })
-    }
-    .None
+    .Some(NativeKey { mods: mask(m, 512, 4096, 2048, 256), key: key.mac? })
 }
 
 priv fn mask(m: Mods, shift: u32, ctrl: u32, alt: u32, meta: u32) -> u32 {

@@ -3,9 +3,9 @@ namespace update
 priv fn nothing() -> InstallContext {
     InstallContext {
         flatpak_id: ""
-        flatpak_info_exists: false
         snap: ""
         appimage: ""
+        appdir: ""
         scoop: ""
         scoop_global: ""
         home: ""
@@ -28,11 +28,16 @@ test "detects Linux install methods" {
     ]
     for (exe, want) in cases { assert detect_install_method(.Linux, exe, nothing()) == want }
     let tmp = "/tmp/Enquadre"
-    assert detect_install_method(.Linux, tmp, InstallContext { flatpak_id: "dev.example.enquadre", ..nothing() }) == .Flatpak
-    assert detect_install_method(.Linux, tmp, InstallContext { flatpak_info_exists: true, ..nothing() }) == .Flatpak
-    assert detect_install_method(.Linux, tmp, InstallContext { snap: "/snap/enquadre/1", ..nothing() }) == .Snap
-    let appimage = InstallContext { appimage: "/home/me/Applications/Enquadre.AppImage", ..nothing() }
+    let snap = InstallContext { snap: "/var/lib/snapd/snap/enquadre/1", ..nothing() }
+    assert detect_install_method(.Linux, "/var/lib/snapd/snap/enquadre/1/Enquadre", snap) == .Snap
+    let appimage = InstallContext { appimage: "/home/me/Applications/Enquadre.AppImage", appdir: "/tmp/.mount_Enquadre", ..nothing() }
     assert detect_install_method(.Linux, "/tmp/.mount_Enquadre/Enquadre", appimage) == .AppImage
+    // Started from a terminal that is a Flatpak, a snap or an AppImage.
+    assert detect_install_method(.Linux, tmp, InstallContext { flatpak_id: "com.example.Terminal", ..nothing() }) == .Direct
+    assert detect_install_method(.Linux, tmp, snap) == .Direct
+    assert detect_install_method(.Linux, tmp, appimage) == .Direct
+    assert detect_install_method(.Linux, "/usr/bin/Enquadre", appimage) == .DistroPackage
+    assert detect_install_method(.Linux, "/tmp/.mount_Enquadre2/Enquadre", appimage) == .Direct
     assert !InstallMethod.AppImage.is_managed() && !InstallMethod.Direct.is_managed()
     assert InstallMethod.Flatpak.is_managed() && InstallMethod.DistroPackage.is_managed()
 }

@@ -1,0 +1,96 @@
+/// PNG files with damage around or after the data of their pixels. `image` refuses these, other
+/// programs don't look there.
+namespace render
+
+/// A PNG file with only the chunks that make up the picture, or `None` for another format. `image`
+/// refuses an empty or damaged `tRNS` chunk, bytes after the end and a missing or damaged end. Other
+/// readers don't.
+priv fn tidy_png(file: [u8]) -> Option<Vec<u8>> {
+    if file.len() < 8 || !std.bytes.eq(file[..8], b"\x89PNG\x0d\x0a\x1a\x0a") { return .None }
+    let out: Vec<u8> = Vec.with_capacity(file.len() + 12)
+    out.push_bytes(file[..8])
+    let at: u64 = 8
+    let any = false
+    while at + 12 <= file.len() {
+        let end = at + std.bytes.load_u32_be(file, at).to_u64() + 12
+        let name = file[at + 4..at + 8]
+        let pixels = std.bytes.eq(name, b"IDAT")
+        // The pixel data is in one piece, and nothing matters after it.
+        if any && !pixels { break }
+        any = pixels
+        let needed = pixels || std.bytes.eq(name, b"IHDR") || std.bytes.eq(name, b"PLTE") || end > at + 12 && std.bytes.eq(name, b"tRNS") && (end > file.len() || is_sound(file[at..end]))
+        if end > file.len() {
+            // A cut chunk: leave it for `image` to refuse.
+            if needed { out.push_bytes(file[at..]) }
+            break
+        }
+        if needed { out.push_bytes(file[at..end]) }
+        at = end
+    }
+    out.push_bytes(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
+    .Some(move out)
+}
+
+/// Whether a whole chunk has the right checksum.
+priv fn is_sound(chunk: [u8]) -> bool {
+    let end = chunk.len() - 4
+    std.hash.crc32(chunk[4..end]) == word(chunk, end)
+}
+
+/// A plain file with the pixels of `file`, which `tidy_png` takes, if they are all there. What the
+/// data holds after them can be damaged or missing.
+priv fn mended_png(file: [u8]) -> Option<Vec<u8>> {
+    let out = file[..8].to_vec()
+    let data: Vec<u8> = []
+    let need: u64 = 0
+    let at: u64 = 8
+    while at + 12 <= file.len() {
+        let end = at + word(file, at).to_u64() + 12
+        if end > file.len() || !is_sound(file[at..end]) { break }
+        let name = file[at + 4..at + 8]
+        let body = file[at + 8..end - 4]
+        if std.bytes.eq(name, b"IDAT") {
+            data.push_bytes(body)
+        } else if !data.is_empty() {
+            break
+        } else if std.bytes.eq(name, b"IHDR") {
+            if body.len() != 13 { return .None }
+            need = png_size(body)
+            out.push_bytes(file[at..end])
+        } else if std.bytes.eq(name, b"PLTE") || !body.is_empty() && std.bytes.eq(name, b"tRNS") {
+            out.push_bytes(file[at..end])
+        }
+        at = end
+    }
+    if need == 0 || data.len() < 2 { return .None }
+    let rows: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: need, max_blocks: std.u64.MAX }
+    // Two bytes say how the data was packed.
+    let read = try std.compress.deflate.inflate_prefix_into(data.view_of()[2..], options, 32768, mut rows)
+    if read is .Err(_) || rows.len() < need { return .None }
+    push_chunk(mut out, b"IDAT", std.compress.deflate.deflate_zlib_level(rows, 1))
+    push_chunk(mut out, b"IEND", [])
+    .Some(move out)
+}
+
+/// How many bytes the rows of a picture take, from its header. 0 for one that can't be read.
+priv fn png_size(header: [u8]) -> u64 {
+    let w = word(header, 0).to_u64()
+    let h = word(header, 4).to_u64()
+    let samples: u64 = match header[9] {
+        0 | 3 => 1
+        2 => 3
+        4 => 2
+        6 => 4
+        _ => return 0
+    }
+    if w > MAX_DECODED || h > MAX_DECODED || w * h > MAX_DECODED || header[8] > 16 { return 0 }
+    let bits = samples * header[8].to_u64()
+    if header[12] == 0 { return h * (1 + (w * bits + 7) / 8) }
+    let sum: u64 = 0
+    // An interlaced picture comes in seven smaller ones: where each starts, and its steps.
+    for (x, y, right, down) in [(0u64, 0u64, 8u64, 8u64), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] {
+        if w > x && h > y { sum += share_u64(h - y, down) * (1 + (share_u64(w - x, right) * bits + 7) / 8) }
+    }
+    sum
+}

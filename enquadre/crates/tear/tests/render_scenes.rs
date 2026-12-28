@@ -3,7 +3,7 @@
 mod render_common;
 
 use enquadre_core::{
-    model::{Background, Frame, Kind, Rect, RedactStyle, Rgb, Shape, pt},
+    model::{Background, Frame, Kind, Pt, Rect, RedactStyle, Rgb, Shape, pt},
     render::{HostGlyph, HostLine, Image, Job, Renderer, preview_backdrop, resized, unoriented},
 };
 use render_common::*;
@@ -313,6 +313,79 @@ fn a_large_preview_samples_the_picture() {
     .check();
 }
 
+/// `shape` on a picture `k` times as large.
+fn enlarged(shape: &Shape, k: f32) -> Shape {
+    let to = |p: Pt| pt(p.x * k, p.y * k);
+    let all = |r: Rect| Rect { x: r.x * k, y: r.y * k, w: r.w * k, h: r.h * k };
+    let mut out = shape.clone();
+    // The editor's thinnest line. Below a pixel the place decides how much of it shows.
+    out.size = (out.size * k / 4.).max(1.);
+    match &mut out.kind {
+        Kind::Pen { points } => points.iter_mut().for_each(|p| *p = to(*p)),
+        Kind::Arrow { a, b } | Kind::Line { a, b } => (*a, *b) = (to(*a), to(*b)),
+        Kind::Text { at, .. } | Kind::Step { at, .. } => *at = to(*at),
+        Kind::Rectangle { rect, .. } | Kind::Circle { rect, .. } | Kind::Highlight { rect } | Kind::Spotlight { rect } | Kind::Image { rect, .. } | Kind::Redact { rect, .. } => *rect = all(*rect),
+    }
+    out
+}
+
+/// What shows during a drag is the output made smaller: each of its pixels has a color that the
+/// output has about there.
+#[tear_pbt::test]
+fn a_large_preview_looks_like_the_output() {
+    let visible = gens::option(gens::tuple((gens::u32_range(0..=200), gens::u32_range(0..=200), gens::u32_range(0..=200))));
+    // A smaller padding can round to nothing.
+    let around = gens::option(frame(gens::u32_range(8..=150).map(|v| v as f32), grid(0, 60)));
+    let input = gens::tuple((gens::tuple((gens::u32_range(1000..=1600), gens::u32_range(250..=700), bool::arbitrary())), turn(), color(), gens::vec(shape(50), 1..=3), visible, around, layers()));
+    property(input, |cx, ((long, short, tall), (turns, flip), paper, mut shapes, visible, around, layers)| {
+        // Cells have whole pixels in both, so they lie elsewhere.
+        shapes.retain(|s| !sampling(s));
+        let (w, h) = if tall { (short, long) } else { (long, short) };
+        let level = |c: u8, at: u32, len: u32| (u32::from(c) / 2 + at * 120 / len) as u8;
+        let source = painted(w, h, |x, y| [level(paper.r, x, w), level(paper.g, y, h), level(paper.b, x + y, w + h), 255]);
+        shapes.iter().for_each(|s| cx.collect(name(s)));
+        let mut job = job(w, h, turns, flip, shapes.iter().map(|s| enlarged(s, long as f32 / 50.)).collect());
+        if let Some((x, y, less)) = visible {
+            let all = job.layout.visible;
+            job.layout.visible = Rect { x: x as f32, y: y as f32, w: all.w - (less + 40) as f32, h: all.h - less as f32 };
+            job.layout.source_clip = Some(Rect { x: 0., y: 0., w: all.w, h: all.h });
+        }
+        if let Some(frame) = around {
+            job = framed(job, frame);
+        }
+        let mut r = renderer();
+        add_layers(&mut r, layers);
+        let full = r.compose(&source.pixels, w, h, &job).unwrap().unwrap();
+        let small = r.preview(&source.pixels, w, h, &job).unwrap().unwrap();
+        prop_assert!(small.width.max(small.height) <= 896);
+        let (kx, ky) = (full.width as f32 / small.width as f32, full.height as f32 / small.height as f32);
+        // Sizes are rounded: the last pixels may show a little of what lies past the edge.
+        for y in (0..small.height - 1).step_by(11) {
+            for x in (0..small.width - 1).step_by(11) {
+                let span = |at: u32, k: f32, len: u32| ((at as f32 - 2.) * k).max(0.) as u32..(((at as f32 + 3.) * k).ceil() as u32).min(len);
+                let (mut low, mut high) = ([255; 4], [0; 4]);
+                for fy in span(y, ky, full.height) {
+                    for fx in span(x, kx, full.width) {
+                        let p = pixel(&full, fx, fy);
+                        for i in 0..4 {
+                            (low[i], high[i]) = (p[i].min(low[i]), p[i].max(high[i]));
+                        }
+                    }
+                }
+                let got = pixel(&small, x, y);
+                // Thin lines and small digits fall on the pixels in another way.
+                let fits = |i: usize| {
+                    let by = 12 + (high[i] - low[i]) / 2;
+                    got[i].saturating_add(by) >= low[i] && got[i] <= high[i].saturating_add(by)
+                };
+                prop_assert!((0..4).all(|i| fits(i) || got[3] == 0 && i < 3), "({x}, {y}): {got:?} is not in {low:?} to {high:?}");
+            }
+        }
+    })
+    .runs(15)
+    .check();
+}
+
 /// The lines asked for before a preview are the ones it draws: with blank answers nothing shows.
 #[tear_pbt::test]
 fn a_preview_has_all_the_lines_it_asked_for() {
@@ -380,7 +453,8 @@ fn a_smaller_picture_is_as_bright() {
 /// The number is on the disc and can be told from it.
 #[tear_pbt::test]
 fn a_step_shows_its_number() {
-    property(gens::tuple((gens::u32_range(0..=999), color(), gens::u32_range(0..=20), grid(60, 61), grid(60, 61))), |cx, (number, ink, size, x, y)| {
+    let number = gens::frequency([(4, gens::u32_range(0..=999)), (1, u32::arbitrary())]);
+    property(gens::tuple((number, color(), gens::u32_range(0..=20), grid(60, 61), grid(60, 61))), |cx, (number, ink, size, x, y)| {
         let paper = painted(120, 120, |_, _| [128, 128, 128, 255]);
         let mut r = renderer();
         let mut draw = |kind: Kind| {
@@ -391,22 +465,26 @@ fn a_step_shows_its_number() {
         let radius = 7. + size as f32 * 2.;
         let light = |p: [u8; 4]| f32::from(p[0]) * 0.299 + f32::from(p[1]) * 0.587 + f32::from(p[2]) * 0.114;
         let disc = light([ink.r, ink.g, ink.b, 255]);
-        let (mut seen, mut left, mut right) = (0, f32::MAX, 0f32);
+        let (mut seen, mut left, mut right) = (0., f32::MAX, 0f32);
         for py in 0..120 {
             for px in 0..120 {
                 let far = (px as f32 + 0.5 - x).hypot(py as f32 + 0.5 - y);
                 let got = pixel(&step, px, py);
                 if far > radius + 1. {
                     prop_assert_eq!(got, [128, 128, 128, 255], "({px}, {py}) is outside");
-                } else if far < radius - 1. && (light(got) - disc).abs() > 60. {
-                    seen += 1;
-                    left = left.min(px as f32);
-                    right = right.max(px as f32 + 1.);
+                } else if far < radius - 1. {
+                    // The stroke of a small digit can be spread over two pixels.
+                    let by = (light(got) - disc).abs();
+                    seen += by;
+                    if by > 40. {
+                        left = left.min(px as f32);
+                        right = right.max(px as f32 + 1.);
+                    }
                 }
             }
         }
         cx.collect(format!("{} digits", number.to_string().len()));
-        prop_assert!(seen >= 3, "{seen} pixels of ink");
+        prop_assert!(seen >= 300., "{seen} levels of ink");
         prop_assert!(((left + right) / 2. - x).abs() <= 1.5 + radius * 0.15, "from {left} to {right} around {x}");
     })
     .runs(200)

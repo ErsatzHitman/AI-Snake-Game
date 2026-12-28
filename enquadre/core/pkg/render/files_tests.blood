@@ -109,6 +109,28 @@ test "a PNG file opens without its end, with bytes after it and with an empty tR
     assert decode(noted)?.pixels == source.pixels
 }
 
+test "a PNG file opens when only the end of its data is damaged" {
+    let source = picture(30, 20)
+    let plain = encode(source, .Png, 100)?
+    let .Some(file) = mended_png(plain) else { fail image.Error.Malformed }
+    assert decode(file)?.pixels == source.pixels
+    // The last four bytes of the data are its checksum.
+    let data = file.view_of()[33 + 8..file.len() - 16]
+    let cut = file.view_of()[..33].to_vec()
+    push_chunk(mut cut, b"IDAT", data[..data.len() - 4])
+    assert decode(cut)?.pixels == source.pixels
+}
+
+test "a photo with another one after it shows the first" {
+    let file = encode(solid(24, 16), .Jpeg, 90)?
+    let shown = decode(file)?
+    let both = file.clone()
+    both.push_bytes(encode(picture(40, 30), .Jpeg, 90)?)
+    both.push_bytes(b"\xff\xda")
+    let out = decode(both)?
+    assert (out.w, out.h) == (24, 16) && out.pixels == shown.pixels
+}
+
 test "a GIF frame that is smaller than its picture leaves the rest clear" {
     // 1 x 2 pixels, black in the first, over a white background that isn't meant to show.
     let file = b"GIF89a\x01\x00\x02\x00\x80\x01\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b"

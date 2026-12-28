@@ -430,7 +430,10 @@ mod tests {
         let mut stuck = start("60");
         assert_eq!(ends_within(&mut stuck, Duration::from_millis(100)), None);
         assert!(!stuck.wait().unwrap().success());
-        assert!(ends_within(&mut start("0.1"), Duration::from_secs(20)).is_some_and(|took| took >= Duration::from_millis(100)));
+        // The child runs before `ends_within` looks at the clock, on a busy machine for a while.
+        let begun = Instant::now();
+        assert!(ends_within(&mut start("0.1"), Duration::from_secs(20)).is_some_and(|took| took <= begun.elapsed()));
+        assert!(begun.elapsed() >= Duration::from_millis(100));
     }
 
     #[test]

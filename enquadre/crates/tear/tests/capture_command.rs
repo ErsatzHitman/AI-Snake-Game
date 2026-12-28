@@ -162,7 +162,7 @@ mod shell {
     fn a_shell_in_the_command_gets_the_path_too() {
         let folder = std::env::temp_dir().join(format!("enquadre-tear-nested-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let starts = gens::constant_from(["sh -c", "bash -c", "/bin/sh -ec", "bash -e -c", "eval", "true; x=1 sh  -c"]);
+        let starts = gens::constant_from(["sh -c", "bash -c", "/bin/sh -ec", "bash -e -c", "eval", "true; x=1 sh  -c", "_A_b2=1 LC_ALL=C sh -c"]);
         property((starts, gens::vec(part(), 1..=2), plain_name(false), gens::bool()), |cx, (start, parts, name, single)| {
             let (word, want) = written(&parts, &name, Around::Nothing, false);
             if !has_file(&parts) || has_ansi(&word) {
@@ -209,11 +209,11 @@ mod shell {
     }
 
     /// What starts a shell of its own or reads its words as code, and what may come after.
-    const STARTS: [(&str, &str); 23] = [
+    const STARTS: [(&str, &str); 24] = [
         ("sh -c", ""), ("bash -c", " name {file}"), ("bash -o pipefail -c", ""), ("sh -cx", ""), ("bash -c -e", ""), ("bash -c --", ""),
         ("env -i bash --norc -c", ""), ("true;sh -c", ""), ("true&&bash -ec", ";true {file}"), ("(sh -c", ")"), ("{ bash -c", "; }"),
         ("true|sh -c", "|cat"), ("\"/bin/sh\" '-c'", ""), ("$SHELL -c", ""), ("exec sh -c", " 2>&1"), ("sh 2>/dev/null -c", ""),
-        ("eval", ""), ("x=1 eval", ""), ("if true; then eval", "; fi"), ("eval : a\\;", ""), ("trap", " EXIT"),
+        ("eval", ""), ("x=1 eval", ""), ("LC_ALL=C _x2=1 eval", ""), ("if true; then eval", "; fi"), ("eval : a\\;", ""), ("trap", " EXIT"),
         ("true {file}; trap --", " 0"), ("flock /dev/null -c", ""),
     ];
 

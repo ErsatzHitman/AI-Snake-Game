@@ -570,3 +570,39 @@ test "whatever the person does postpones the star reminder" {
         assert run_at(mut s, 19_000, .Tick).star
     }
 }
+
+test "a drawing that sampling hides doesn't stay selected under the color picker" {
+    let s = open()
+    act(mut s, .Tool(.Highlight))
+    draw(mut s, on(10.0, 10.0), on(60.0, 50.0))
+    act(mut s, .Picker)
+    act(mut s, .SampleColor)
+    // Clicking the tool it came from is no change.
+    assert act(mut s, .Tool(.Highlight)).selected.is_some()
+    act(mut s, .SampleColor)
+    assert act(mut s, .Tool(.ColorPicker)).selected.is_none()
+    let before = s.editor.doc.clone()
+    press_name(mut s, "left")
+    press_name(mut s, "delete")
+    assert s.editor.doc == before
+}
+
+test "an answer without a question doesn't close the window" {
+    let s = open()
+    act(mut s, .Shadow)
+    assert run(mut s, .Discard(.Discard)).effects.is_empty()
+    press_name(mut s, "escape")
+    assert run(mut s, .Discard(.Discard)).effects.contains(.CloseWindow)
+}
+
+test "a color or size that a drawing doesn't show makes no undo step" {
+    let s = open()
+    act(mut s, .Tool(.Redact))
+    act(mut s, .Style(.Black))
+    draw(mut s, on(10.0, 10.0), on(60.0, 50.0))
+    let steps = s.editor.index
+    act(mut s, .Color(0x123456))
+    act(mut s, .Adjust { slider: .Size, delta: 2 })
+    act(mut s, .Adjust { slider: .Strength, delta: 2 })
+    assert s.editor.index == steps && s.color == 0x123456 && s.size == 6.0
+}

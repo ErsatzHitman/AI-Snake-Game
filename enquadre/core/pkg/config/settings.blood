@@ -265,7 +265,7 @@ pub fn format(s: Settings) -> str {
     }
     push_switch(mut out, "check-updates", s.check_updates)
     for line in s.other {
-        if !line.contains("\n") && !line.ends_with("\r") { out.push("$line\n") }
+        if fits_a_line(line) { out.push("$line\n") }
     }
     out
 }
@@ -277,10 +277,11 @@ priv fn push_switch(mut out: str, name: str, on: bool) {
 
 priv fn push_text(mut out: str, name: str, value: Option<str>) {
     let .Some(value) = value else { return }
-    // A final \r would read back as part of the line's end.
-    if value.contains("\n") || value.ends_with("\r") { return }
-    out.push("$name $value\n")
+    if fits_a_line(value) { out.push("$name $value\n") }
 }
+
+/// A final \r would read back as part of the line's end.
+priv fn fits_a_line(text: str) -> bool { !text.contains("\n") && !text.ends_with("\r") }
 
 priv fn has_line_break(text: str) -> bool { text.contains("\n") || text.contains("\r") }
 
@@ -342,7 +343,11 @@ pub fn expand_tilde(platform: Platform, path: str, home: str) -> str {
 /// saved file. Only dialog saves remember the folder; when `ask_save` is off, `folder` is the
 /// fixed default save location and a one-off Save As dialog should not overwrite it.
 pub fn Settings.record_saved(mut s: Settings, platform: Platform, path: str) {
-    if s.ask_save { s.folder = parent_of(platform, path) }
+    if s.ask_save {
+        let folder = parent_of(platform, path)
+        // The file can't hold one with a line break: the one before stays.
+        if fits_a_line(folder ?? "") { s.folder = folder }
+    }
     s.last_save = .Some(path.clone())
 }
 

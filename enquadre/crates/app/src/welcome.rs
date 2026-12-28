@@ -13,7 +13,7 @@ use crate::{
     theme::{self, ACCENT, EDGE, MEDIUM, PROBLEM, QUIET, RAISED, REGULAR, ShortcutField, ShortcutHost, TEXT, glyph, label, rgb, rgba},
 };
 use enquadre_core::config::{self, Platform, Settings, Trigger, Welcome};
-use rune::{AppHandle, AppSpec, Cursor, Cx, El, Tx, WindowOptions, col, el, row};
+use rune::{App, AppHandle, AppSpec, Cursor, Cx, El, Tx, WindowOptions, col, el, row};
 
 struct State {
     app: AppHandle<State>,
@@ -166,7 +166,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let (on, set) = (s.login, s.set_login);
             in_order(move || set(on));
         });
-    let mut window = theme::window()
+    let mut window = theme::fitted_window(s.layout.height as f32)
         .px(24.)
         .pt(24.)
         .pb(20.)
@@ -195,6 +195,10 @@ fn spec(layout: &Welcome) -> AppSpec<State> {
     AppSpec { scenes: SCENES, ..theme::spec("Enquadre", (layout.width as f32, layout.height as f32), view) }
 }
 
+fn window(layout: &Welcome) -> App<State> {
+    theme::app(spec(layout)).window_options(WindowOptions::default().resizable(false)).fit_content_height()
+}
+
 /// Runs the window until it is closed. It is marked shown at once, so a crash or a closed window never
 /// brings it back on every launch.
 pub fn run() {
@@ -205,7 +209,7 @@ pub fn run() {
     // The switch starts on: a tray app that is gone after a restart looks broken.
     set_login(true);
     let Some(layout) = log::answer(config::welcome(Platform::HOST, platform::is_wayland())) else { return };
-    let app = theme::app(spec(&layout)).window_options(WindowOptions::default().resizable(false)).centered();
+    let app = window(&layout).centered();
     let app = if cfg!(target_os = "macos") && !dock_icon { app.accessory() } else { app };
     let (handle, dock) = (app.handle(), app.handle());
     app.on_ready(move |_| follow_dock_icon(dock.clone())).init(move || State {
@@ -257,7 +261,7 @@ mod tests {
     fn open(wayland: bool, edit: fn(&mut State)) -> Runtime<State> {
         let layout = config::welcome(Platform::Linux, wayland).unwrap();
         let size = (layout.width as f32, layout.height as f32);
-        let app = theme::app(spec(&layout));
+        let app = super::window(&layout);
         let handle = app.handle();
         let mut state = State::new(handle, layout);
         edit(&mut state);
@@ -293,5 +297,60 @@ mod tests {
         assert!(y + h <= 302., "{y} + {h}");
         assert!(open(true, |_| {}).find("copy").is_none());
         assert!(open(false, |_| {}).find("capture-keys").is_some());
+    }
+
+    #[test]
+    fn a_long_shortcut_and_problem_make_the_window_higher() {
+        let mut window = open(false, |_| {});
+        window.state.app.clone().update(|s, _| {
+            s.settings = config::with_main_shortcut(Platform::HOST, &Settings::default(), "ctrl+alt+shift+super+KeyK").unwrap().unwrap();
+            s.shortcut.problem = Some("Quick save would have no shortcut left. Give it its own keys first, or pick a main shortcut with fewer modifiers.".into());
+        });
+        let (width, height) = theme::fit(&mut window);
+        let ([x, _, w, _], _) = window.presented("capture-keys").unwrap();
+        let ([_, y, _, h], _) = window.presented("done").unwrap();
+        assert!(height > 232. && y + h <= height - 19.5 && x + w <= width - 23.5, "{width} x {height}: {} and {}", x + w, y + h);
+    }
+
+    /// Whatever the shortcut and what is wrong with it, the window has room for them and all that is below.
+    #[tear_pbt::test(runs = 24)]
+    fn every_problem_fits() {
+        use enquadre_core::config::{Quick, with_main_shortcut};
+        use tear_pbt::prelude::*;
+        let keys = gens::constant_from(["ctrl+alt+shift+super+KeyK", "ctrl+alt+shift+super+Backspace", "ctrl+alt+KeyK", "ctrl+shift+KeyK", "nonsense", "F9"]);
+        let quick = || gens::constant_from([Quick::Off, Quick::Own]);
+        let own = || gens::option(gens::constant_from(["shift+ctrl+alt+KeyK", "ctrl+alt+KeyK"]).map(str::to_owned));
+        property(gens::tuple((keys.clone(), keys, quick(), quick(), own(), own(), gens::bool(), gens::bool())), |cx, (main, keys, quick_copy, quick_save, copy_shortcut, save_shortcut, wrong, mac)| {
+            let settings = Settings { quick_copy, quick_save, copy_shortcut, save_shortcut, ..Settings::default() };
+            let saved = with_main_shortcut(Platform::HOST, &Settings::default(), main).unwrap().unwrap_or_default();
+            let problem = match with_main_shortcut(Platform::HOST, &settings, keys).unwrap() {
+                Err(problem) => problem,
+                Ok(_) => config::shortcut_taken(Platform::HOST, keys).unwrap(),
+            };
+            cx.collect_in("problem", problem.clone());
+            let layout = config::welcome(if mac { Platform::Macos } else { Platform::Linux }, false).unwrap();
+            let least = (layout.width as f32, layout.height as f32);
+            let app = super::window(&layout);
+            let state = State::new(app.handle(), layout);
+            let mut window = app.with_state(state).headless_runtime(least, Env::new(true, 1.));
+            window.frame(0.);
+            prop_assert_eq!(window.viewport(), least);
+            window.state.app.clone().update(move |s, _| {
+                s.settings = saved;
+                s.shortcut.problem = wrong.then_some(problem);
+            });
+            let (width, height) = theme::fit(&mut window);
+            if height > least.1 {
+                cx.collect("grown");
+            }
+            prop_assert!(width == least.0 && height >= least.1 && height < 2. * least.1, "{width} x {height}");
+            for (key, below) in [("capture-keys", 100.), ("login", 50.), ("done", 19.5)] {
+                let ([x, y, w, h], _) = window.presented(key).unwrap();
+                prop_assert!(x >= 23.5 && x + w <= width - 23.5, "{key} is from {x} to {}", x + w);
+                prop_assert!(y + h <= height - below, "{key} ends {} px above the end", height - y - h);
+            }
+        })
+        .cover("grown", 5.)
+        .check();
     }
 }

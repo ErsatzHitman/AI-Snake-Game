@@ -468,7 +468,7 @@ pub fn Session.tray(s: Session) -> Vec<TrayItem> {
     let highlight = s.tool is .Highlight
     let redact: Option<(model.RedactStyle, bool)> = if s.tool is .Redact { .Some((s.redact, s.outside)) } else { .None }
     if selected is .Some(shape) {
-        colored = !(shape.kind is .Redact { .. } | .Spotlight(_) | .Image { .. })
+        colored = takes_color(shape.kind)
         closed = shape.kind is .Rectangle { .. } | .Circle { .. }
         highlight = shape.kind is .Highlight(_)
         redact = if shape.kind is .Redact { style, outside, .. } { .Some((style, outside)) } else { .None }

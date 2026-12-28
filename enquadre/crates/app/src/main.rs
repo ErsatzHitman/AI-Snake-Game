@@ -13,6 +13,8 @@ mod log;
 mod output;
 mod paddle;
 mod platform;
+#[cfg(unix)]
+mod raw;
 mod report;
 mod settings_ui;
 mod shortcuts;

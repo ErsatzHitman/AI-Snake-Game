@@ -179,7 +179,9 @@ pub fn Shape.hit(s: Shape, p: Pt, tolerance: f32, measure: (str, f32) -> Size) -
             edge <= reach && (fill.is_some() || edge >= -reach)
         }
         .Rectangle { rect, fill } => {
-            rect.contains(p, reach) && (fill.is_some() || !inset(rect, reach).contains(p, 0.0))
+            // A small box is all stroke: nothing is left inside.
+            let open = rect.w.min(rect.h) > 2.0 * reach && rect.contains(p, -reach)
+            rect.contains(p, reach) && (fill.is_some() || !open)
         }
         .Text { .. } => s.bounds(measure).contains(p, tolerance)
         .Step { at, .. } => distance(p, at, at) <= s.step_radius(1.0) + tolerance

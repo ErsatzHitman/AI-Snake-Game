@@ -24,7 +24,7 @@ use enquadre_core::{
     media::Cue,
 };
 use files::{Files, Trouble};
-use rune::{AppHandle, AppSpec, Cursor, Cx, El, Key, KeyEvent, TextEdit, Tx, WindowOptions, col, el, row, text_input};
+use rune::{App, AppHandle, AppSpec, Cursor, Cx, El, Key, KeyEvent, TextEdit, Tx, WindowOptions, col, el, row, text_input};
 use std::sync::Arc;
 use theme::{ACCENT, EDGE, FOCUS, MEDIUM, PROBLEM, QUIET, RAISED, SUBTLE};
 use widgets::{command_hint, section, segments, setting, small_button, small_text, stepper, text_button, toggle};
@@ -36,7 +36,7 @@ const GUTTER: f32 = 24.;
 const PAD: f32 = 14.;
 const WIDTH: f32 = 2. * COLUMN + GUTTER + 2. * PAD;
 // Fits both columns, including two shortcut fields on the left and, on the right, sounds, notifications
-// (or the Dock icon) and the PaddleOCR status row.
+// (or the Dock icon) and the PaddleOCR status row. With more lines than that the window grows.
 const HEIGHT: f32 = 660.;
 
 pub struct State {
@@ -189,8 +189,7 @@ impl State {
             self.wanted = None;
             return tx.blur();
         }
-        let Some(press) = shortcuts::key_press(event, tx) else { return };
-        let keys = config::accelerator(Platform::HOST, &press).unwrap_or_else(|trap| Err(trap.to_string()));
+        let Some(keys) = shortcuts::recorded(event, tx) else { return };
         match keys.and_then(|keys| self.set_own(trigger, Some(keys))) {
             Ok(()) => {
                 self.keys_problem = None;
@@ -203,10 +202,12 @@ impl State {
 
     fn folder_chosen(&mut self, answer: Answer) {
         match answer {
-            Ok(Some(folder)) => {
-                let folder = folder.to_string_lossy().into_owned();
-                self.change(move |settings| settings.folder = Some(folder.clone()));
-            }
+            // The settings are lines of text. A folder with nearly the same name would be another one.
+            Ok(Some(folder)) => match folder.into_os_string().into_string() {
+                Ok(folder) if !folder.contains('\n') && !folder.ends_with('\r') => self.change(move |settings| settings.folder = Some(folder.clone())),
+                Ok(folder) => output::notify(&format!("The name of {folder:?} has a line break. Choose another folder.")),
+                Err(folder) => output::notify(&format!("The name of {} can't be read. Choose another folder.", folder.display())),
+            },
             Ok(None) => {}
             Err(error) => output::notify(&format!("Could not open the folder dialog. {error}")),
         }
@@ -515,7 +516,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         right = right.child(updates);
     }
     let file = text_button("file", "Open settings file", SUBTLE).on_press(|_: &mut State| output::start(open_file));
-    theme::window()
+    theme::fitted_window(HEIGHT)
         .gap(16.)
         .px(PAD)
         .pt(18.)
@@ -558,6 +559,10 @@ fn spec() -> AppSpec<State> {
     AppSpec { scenes: SCENES, ..theme::spec("Enquadre settings", (WIDTH, HEIGHT), view) }
 }
 
+fn window() -> App<State> {
+    theme::app(spec()).window_options(WindowOptions::default().resizable(false)).fit_content_height()
+}
+
 /// On macOS, gives this process a Dock icon while the settings ask for one. Call it once a window is open.
 pub fn follow_dock_icon<S: 'static>(app: AppHandle<S>) {
     if !cfg!(target_os = "macos") {
@@ -576,7 +581,7 @@ pub fn follow_dock_icon<S: 'static>(app: AppHandle<S>) {
 
 /// Runs the window until it is closed.
 pub fn run() {
-    let app = theme::app(spec()).window_options(WindowOptions::default().resizable(false)).centered();
+    let app = window().centered();
     let app = app.on_close_request(update_ui::on_close_request);
     // Without a Dock icon, as the tray.
     let app = if cfg!(target_os = "macos") && !store::load().dock_icon { app.accessory() } else { app };

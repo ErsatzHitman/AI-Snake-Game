@@ -325,7 +325,7 @@
 ["enq_update_install_method", 0, "\"Linux\""]
 ["enq_update_install_method", 0, "\"Windows\""]
 ["enq_update_install_method", 1, "/tmp/Enquadre"]
-["enq_update_install_method", 2, "{\"flatpak_id\":\"\",\"flatpak_info_exists\":false,\"snap\":\"\",\"appimage\":\"\",\"scoop\":\"\",\"scoop_global\":\"\",\"home\":\"\",\"homebrew_cask_present\":false}"]
+["enq_update_install_method", 2, "{\"flatpak_id\":\"\",\"snap\":\"\",\"appimage\":\"\",\"appdir\":\"\",\"scoop\":\"\",\"scoop_global\":\"\",\"home\":\"\",\"homebrew_cask_present\":false}"]
 ["enq_update_installer_new", 0, "{\"manifest_url\":\"\",\"releases_url\":\"\",\"public_key\":\"\",\"bundle_id\":\"\"}"]
 ["enq_update_installer_new", 1, "{\"major\":0,\"minor\":1,\"patch\":2,\"prerelease\":null}"]
 ["enq_update_installer_new", 2, "{\"version\":{\"major\":0,\"minor\":2,\"patch\":0,\"prerelease\":null},\"url\":\"https://github.com/example/enquadre/releases/tag/v0.2.0\",\"manifest\":{\"sha256sums\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  enquadre-0.2.0-linux-amd64.AppImage\\na665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3  enquadre-0.2.0-macos-arm64.dmg\\nb5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c  enquadre-0.2.0-windows-x64-Setup.exe\\n\",\"sha256sums_sig\":\"untrusted comment: signature from minisign secret key\\nRUQziiX0sWvZUaOC4EtJJ7KMLVV8tj0I76tFjIjKViGW1/jWmXXfruL1h8bnC8GMaGc2zuBwsAajOSUMrpFvdMGX6Wq6hD2oJgk=\\ntrusted comment: enquadre-release:v0.2.0\\nJAsTvYU7kh8ujFMSliAeKa/Cd73POqhKyQwXKnH+lOKFt/BElxwXNaOlTQaAqM0BLS1b1IcHhUD6tNSOO3lCCw==\\n\",\"assets\":[{\"name\":\"enquadre-0.2.0-macos-arm64.dmg\",\"url\":\"https://github.com/example/enquadre/releases/download/v0.2.0/enquadre-0.2.0-macos-arm64.dmg\",\"size\":2040288}]}}"]
