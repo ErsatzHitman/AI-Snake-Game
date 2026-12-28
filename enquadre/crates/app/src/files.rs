@@ -4,7 +4,7 @@
 use crate::{log, store};
 use enquadre_core::{
     capture,
-    config::{self, Platform},
+    config::{self, Platform, ShellLine},
     render::{self, Format, Image},
 };
 use std::{
@@ -88,8 +88,37 @@ pub fn save(image: &Image, path: &Path, format: Format, quality: u8) -> io::Resu
 /// Runs the after-capture command on `file` and waits for it: the link it printed, or what it said
 /// was wrong.
 pub fn run(command: &str, file: &Path) -> Result<Option<String>, String> {
+    let name = match shell_line(command, file)? {
+        Ok(line) => return run_line(&line, None),
+        Err(name) => name,
+    };
+    // A shell could misread the path, so the command gets the file under another name.
+    let folder = Scratch::new().map_err(|error| error.to_string())?;
+    let link = folder.0.join(&name);
+    let before = fs::read(file).map_err(|error| error.to_string())?;
+    link_to(file, &link).map_err(|error| error.to_string())?;
+    let result = match shell_line(command, &link)? {
+        Ok(line) => run_line(&line, None),
+        // The folder for such files can have an odd name as well, so the command starts in it.
+        Err(name) => run_line(&shell_line(command, &Path::new(".").join(&name))??, Some(&folder.0)),
+    };
+    // Some programs change a file by writing a new one in its place. That is for the file, unless
+    // someone else changed it meanwhile.
+    if let Ok(after) = fs::read(&link)
+        && after != before
+        && fs::read(file).is_ok_and(|now| now == before)
+    {
+        fs::write(file, after).map_err(|error| error.to_string())?;
+    }
+    result
+}
+
+fn shell_line(command: &str, file: &Path) -> Result<Result<ShellLine, String>, String> {
+    config::shell_line(Platform::HOST, command, file).map_err(|trap| trap.to_string())
+}
+
+fn run_line(line: &ShellLine, folder: Option<&Path>) -> Result<Option<String>, String> {
     let span = log::span("after.run");
-    let line = config::shell_line(Platform::HOST, command, file).map_err(|trap| trap.to_string())?;
     let mut shell = Command::new(&line.program);
     #[cfg(windows)]
     {
@@ -99,30 +128,22 @@ pub fn run(command: &str, file: &Path) -> Result<Option<String>, String> {
         shell.arg(&line.flag).raw_arg(&line.line).creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(not(windows))]
-    match file.to_str() {
-        Some(_) => shell.arg(&line.flag).arg(&line.line),
-        None => shell.arg(&line.flag).arg(raw_line(command, file)?),
-    };
+    shell.arg(&line.flag).arg(&line.line);
+    if let Some(folder) = folder {
+        shell.current_dir(folder);
+    }
     let out = shell.output().map_err(|error| error.to_string())?;
     span.finish_with(|| format!("ok={}", out.status.success()));
     config::command_outcome(out.status.success(), &out.stdout, &out.stderr).map_err(|trap| trap.to_string())?
 }
 
-/// The shell line for a path that isn't text, which the core can't hold. Characters that the command has
-/// none of stand in for its bytes that aren't ASCII: all that means something to a shell is.
-#[cfg(not(windows))]
-fn raw_line(command: &str, file: &Path) -> Result<std::ffi::OsString, String> {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    let page = |c: char| c as u32 >> 8;
-    let private = (0xe0..0xf8).find(|&free| !command.chars().any(|c| page(c) == free)).ok_or("The command can't be read.")?;
-    let stand_in = |&byte: &u8| if byte.is_ascii() { Some(byte.into()) } else { char::from_u32(private << 8 | u32::from(byte)) };
-    let path: String = file.as_os_str().as_bytes().iter().filter_map(stand_in).collect();
-    let line = config::shell_line(Platform::HOST, command, Path::new(&path)).map_err(|trap| trap.to_string())?.line;
-    let mut out = Vec::new();
-    for c in line.chars() {
-        if page(c) == private { out.push(c as u32 as u8) } else { out.extend(c.encode_utf8(&mut [0; 4]).bytes()) }
-    }
-    Ok(std::ffi::OsString::from_vec(out))
+/// Makes `link` another name of `file`.
+fn link_to(file: &Path, link: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(std::path::absolute(file)?, link);
+    // Windows lets few users make symbolic links, and other links only on the same disk.
+    #[cfg(not(unix))]
+    fs::hard_link(file, link).or_else(|_| fs::copy(file, link).map(drop))
 }
 
 /// Runs the after-capture command on a copied image, as a file that is gone afterwards.
@@ -213,37 +234,63 @@ mod tests {
         assert_eq!(run("true", Path::new("/x")).unwrap(), None);
     }
 
-    /// A path that is hard on a shell.
+    /// A file name that is hard on a shell.
     #[cfg(unix)]
-    fn odd_path() -> Gen<PathBuf> {
-        let odd = [&b"a"[..], b" ", b"'", b"\"", b"$HOME", b"`id`", b"$(id)", b"\\", b"\n", b"\r", b";", b"&", b"|", b"*", b"{file}", b"%", b"-", b"#", b"~", b"!", "é漢👩‍👩‍👧e\u{301}".as_bytes(), b"\xff", b"\xc3"];
-        gens::vec(gens::constant_from(odd), 1..=6).map(|bits| {
-            use std::os::unix::ffi::OsStringExt;
-            Path::new("/tmp").join(std::ffi::OsString::from_vec(bits.concat()))
-        })
+    fn odd_name() -> Gen<std::ffi::OsString> {
+        let odd = [&b"a"[..], b"a", b" ", b"'", b"\"", b"$HOME", b"`id`", b"$(id)", b"\\", b"\n", b"\r", b";", b"&", b"|", b"*", b"{file}", b"%", b"-", b"#", b"~", b"!", "é漢👩‍👩‍👧e\u{301}".as_bytes(), NOT_TEXT];
+        gens::vec(gens::constant_from(odd), 1..=6).map(|bits| std::os::unix::ffi::OsStringExt::from_vec(bits.concat()))
     }
 
-    /// The after-capture command gets the path as one word, whatever is in it.
+    /// macOS has no names that aren't text.
+    #[cfg(unix)]
+    const NOT_TEXT: &[u8] = if cfg!(target_os = "macos") { b"_" } else { b"\xff" };
+
+    /// The after-capture command gets the very file, whatever its name is, also where another shell reads
+    /// the path a second and a third time, and what it makes of the file stays.
     #[cfg(unix)]
     #[tear_pbt::test]
-    fn the_command_gets_the_very_path() {
-        use std::os::unix::ffi::OsStrExt;
-        let folder = tempfile::tempdir().unwrap();
-        let out = folder.path().join("out");
-        // Also where another shell reads the path a second and a third time.
+    fn the_command_gets_the_very_file() {
         let commands = gens::constant_from([
-            "printf %s {file} > OUT; echo", "exec > OUT; printf %s", "sh -c 'printf %s \"{file}\" > OUT'", "eval \"printf %s {file}\" > OUT",
-            "env -i sh -c \"sh -c 'printf %s {file} > OUT'\"",
+            "cat {file} > OUT; echo", "exec > OUT; cat", "sh -c 'cat \"{file}\" > OUT'", "eval 'cat \"{file}\"' > OUT",
+            "env -i sh -c \"sh -c 'cat \\\"{file}\\\" > OUT'\"", "x={file}; cat \"$x\" > OUT",
         ]);
-        property(gens::tuple((odd_path(), commands)), |cx, (path, command)| {
-            cx.collect(if path.to_str().is_some() { "text" } else { "not text" });
-            let command = command.replace("OUT", &out.display().to_string());
-            prop_assert_eq!(run(&command, &path), Ok(None));
-            prop_assert_eq!(fs::read(folder.path().join("out")).unwrap(), path.as_os_str().as_bytes().to_vec());
+        property(gens::tuple((odd_name(), commands, gens::bool())), |cx, (name, command, changes)| {
+            let folder = tempfile::tempdir().unwrap();
+            let out = folder.path().join("out");
+            let file = folder.path().join(&name);
+            fs::write(&file, "picture").unwrap();
+            let is_plain = shell_line("cat", &file).unwrap().is_ok();
+            cx.collect(if is_plain { "plain" } else if name.to_str().is_some() { "odd" } else { "not text" });
+            let mut command = command.replace("OUT", &out.display().to_string());
+            if changes {
+                cx.collect("changes");
+                // As `sed -i` and picture optimizers do.
+                let command_on_it = command.replace("; cat", "; cat {file}").replace("{file} {file}", "{file}").replace("{file} \"$x\"", "\"$x\"");
+                command = format!("printf new > \"$(dirname {{file}})/t\"; mv \"$(dirname {{file}})/t\" {{file}}; {command_on_it}");
+            }
+            prop_assert_eq!(run(&command, &file), Ok(None), "{command}");
+            let want = if changes { "new" } else { "picture" };
+            prop_assert_eq!(fs::read_to_string(&file).unwrap(), want, "{command}");
+            prop_assert!(fs::read_to_string(&out).unwrap().starts_with(want), "{command}");
+            prop_assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2, "{command}");
         })
-        .cover("not text", 5.)
+        .cover("odd", 20.)
+        .cover("not text", if cfg!(target_os = "macos") { 0. } else { 3. })
+        .cover("plain", 0.5)
         .runs(100)
         .check();
+    }
+
+    /// A save during the command is newer than what the command made.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_does_not_undo_a_later_save() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("it's.png");
+        fs::write(&file, "old").unwrap();
+        let command = format!("rm {{file}}; printf mine > {{file}}; for f in {}/it*; do printf saved > \"$f\"; done", folder.path().display());
+        assert_eq!(run(&command, &file), Ok(None));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "saved");
     }
 
     /// Whatever has the names already, and with several saves at once, each gets a file of its own.
@@ -283,19 +330,6 @@ mod tests {
         })
         .runs(60)
         .check();
-    }
-
-    /// macOS has no such files.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_path_that_is_not_text_reaches_the_command() {
-        use std::os::unix::ffi::OsStrExt;
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join(std::ffi::OsStr::from_bytes(b"it's \xff.png"));
-        fs::write(&file, "https://example.com/a").unwrap();
-        assert_eq!(run("cat", &file), Ok(Some("https://example.com/a".into())));
-        // Quoted once more for the shell inside, where the quote of the name counted twice.
-        assert_eq!(run("sh -c 'cat \"{file}\"'", &file), Ok(Some("https://example.com/a".into())));
     }
 
     /// Not a test by itself: `a_save_that_fails_leaves_the_file_there` runs it in a process that can't

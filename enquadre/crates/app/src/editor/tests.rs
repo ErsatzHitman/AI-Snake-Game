@@ -410,10 +410,12 @@ fn the_window_ends_up_showing_the_document() {
         prop_assert_eq!((ui.view.width, ui.view.height), (whole.width, whole.height));
         prop_assert!(shown.pixels == whole.pixels, "the image on screen is an older one");
     })
-    .cover("edited", 10.)
-    .cover("framed", 2.)
-    // A case draws the window and the image dozens of times, without the compiler's optimizations.
-    .slow_case_ms(Some(8000))
+    // So low that a few runs prove it: a case draws the window and the image dozens of times, without the
+    // compiler's optimizations.
+    .cover("edited", 0.5)
+    .cover("framed", 0.1)
+    .slow_case_ms(Some(15_000))
+    .total_generation_timeout_ms(Some(180_000))
     .check();
 }
 

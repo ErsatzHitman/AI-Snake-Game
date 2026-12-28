@@ -2,7 +2,8 @@
 ///
 /// Set it in the settings file as `after <command>`. `{file}` in the command becomes the image's
 /// path as one word, also inside quotes; without it, the path is added at the end. It runs through the system shell
-/// (`cmd /C` on Windows, `sh -c` elsewhere), so pipes and quoting work as usual. When the command
+/// (`cmd /C` on Windows, `sh -c` elsewhere), so pipes and quoting work as usual. A file with a
+/// name that a shell could misread is given to the command under another one ([[shell_line]]). When the command
 /// prints a link (the first http:// or https:// address in its output, JSON included), that link
 /// is put on the clipboard instead of the image, which turns one `curl` line into an uploader for
 /// any server:
@@ -33,621 +34,114 @@ pub struct ShellLine {
     pub line: str
 }
 
-/// `command` for the image saved as `file`, whatever its name: nothing in it runs, and it stays one
-/// word, also between quotes of the command's own.
-pub fn shell_line(platform: Platform, command: str, file: str) -> ShellLine {
+/// `command` for the image saved as `file`, which becomes one word, also between quotes of the
+/// command's own. A command may start other shells, scripts or `ssh`, and each reads the path again,
+/// so no quoting keeps a hostile name from running. Only a path in which no character means something
+/// to any of them is put in. For another one the error is a name that is fine: ask again for a link
+/// to the file with that name.
+pub fn shell_line(platform: Platform, command: str, file: str) -> Answer<ShellLine> {
     let whole = if command.contains(PLACEHOLDER) { command.clone() } else { "$command $PLACEHOLDER" }
-    if platform is .Windows { return ShellLine { program: "cmd", flag: "/C", line: for_cmd(whole, file) } }
-    ShellLine { program: "sh", flag: "-c", line: for_sh(whole, file) }
+    if !starts_as_path(platform, file) { return .Err(harmless_name(platform, file)) }
+    for c in file.chars() {
+        if !is_harmless(platform, c) && !is_folder_end(platform, c) { return .Err(harmless_name(platform, file)) }
+    }
+    let line = with_file(platform, whole, file)
+    .Ok(if platform is .Windows { ShellLine { program: "cmd", flag: "/C", line } } else { ShellLine { program: "sh", flag: "-c", line } })
 }
 
 priv const PLACEHOLDER: str = "{file}"
-
-/// A Windows path holds no quotes, so between the command's own it needs none.
-priv fn for_cmd(command: str, file: str) -> str {
-    let parts = command.split(PLACEHOLDER)
-    let line = parts[0].clone()
-    let quoted = false
-    for i in 1..parts.len() {
-        if parts[i - 1].split("\"").len() % 2 == 0 { quoted = !quoted }
-        if quoted { line.push(file) } else { line.push("\"$file\"") }
-        line.push(parts[i])
-    }
-    line
-}
-
-/// A command with quotes gets the path in a variable: the shell never reads its value as code, even
-/// if this misjudges what is around a placeholder.
-priv fn for_sh(command: str, file: str) -> str {
-    // No shell takes these.
-    if command.contains(CHUNK) || file.contains(CHUNK) { return command.replace(PLACEHOLDER, quote(file)) }
-    let line = filled(command, mut Fill { file: file.clone() }, Quotes {})
-    let is_plain = true
-    for i in 0..command.len() {
-        if command.byte(i) is '\'' | '"' | '\\' | '`' | '$' | '#' { is_plain = false }
-    }
-    if is_plain && line == command.replace(PLACEHOLDER, QUOTED_FILE) { return command.replace(PLACEHOLDER, quote(file)) }
-    // Exported for programs that start a shell in a way this doesn't know.
-    "export enquadre_file=${quote(file)}; $line"
-}
-
-const QUOTED_FILE: str = r#""${enquadre_file}""#
 
 /// Among the open quotes: `\"` between backticks that are between quotes themselves.
 priv const ESCAPED_QUOTE: u8 = 1
 /// `$'...'`, where a backslash hides a quote.
 priv const ANSI_QUOTE: u8 = 2
 
-@derive(Copy)
-priv struct Open {
-    mark: u8
-    /// Where the command around it starts.
-    outer: u64
-}
+priv fn is_folder_end(platform: Platform, c: std.text.Char) -> bool { c == '/' || (c == '\\' && platform is .Windows) }
 
-/// What a place in a command is inside of.
-priv struct Quotes {
-    /// The open quotes and backticks, and the parentheses of `$(`, innermost last.
-    open: Vec<Open> = []
-    /// How many of them are backticks.
-    ticks: u64 = 0
-    /// Where the simple command starts that comes after the last `;`, `|`, `$(` and the like.
-    start: u64 = 0
-    /// Just after a `$` that no backslash hides.
-    dollar: bool = false
-}
-
-/// The innermost quote, or 0.
-priv fn Quotes.inner(q: Quotes) -> u8 { if q.open.is_empty() { 0 } else { q.open[q.open.len() - 1].mark } }
-
-/// Whether words are split here.
-priv fn Quotes.is_bare(q: Quotes) -> bool { q.inner() is 0 | ')' | '`' }
-
-/// Whether a word that isn't quoted ends before `c`.
-priv fn Quotes.splits_at(q: Quotes, c: u8) -> bool {
-    match c {
-        ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' | ')' => q.is_bare()
-        '(' => q.is_bare() && !q.dollar
-        '`' => q.inner() == '`'
-        _ => false
+/// Whether a character of a file name is only itself to every shell and to programs like curl, which
+/// splits at a comma. A space ends a word, but not between the quotes that [[with_file]] adds.
+priv fn is_harmless(platform: Platform, c: std.text.Char) -> bool {
+    if c < 0x80 {
+        return std.text.is_ascii_alnum(c.to_u8()) || c is ' ' | '.' | '_' | '-' | '+' | '@' | ':' || (c == '~' && platform is .Windows)
     }
+    // Letters. Other characters are quotes to PowerShell, or become ASCII signs in older Windows programs,
+    // as the accents that macOS writes apart from their letters do.
+    (c >= 0xc0 && c <= 0x17f) || (c >= 0x386 && c <= 0x52f) || (c >= 0x5d0 && c <= 0x5ea) || (c >= 0x620 && c <= 0x64a) || (c >= 0x900 && c <= 0x13ff)
+        || (c >= 0x1e00 && c <= 0x1eff) || (c >= 0x3041 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0x300 && c <= 0x36f && !(platform is .Windows))
 }
 
-/// Whether a backslash is one for the backticks first.
-priv fn Quotes.in_ticks(q: Quotes) -> bool { q.ticks > 0 }
-
-/// The same place, for a text of its own.
-priv fn Quotes.inside(q: Quotes) -> Quotes { Quotes { open: q.open.clone(), ticks: q.ticks } }
-
-priv fn Quotes.push(mut q: Quotes, mark: u8, start: u64) {
-    q.open.push(Open { mark, outer: q.start })
-    if mark == '`' { q.ticks += 1 }
-    q.start = start
+/// Whether `file` can't be taken for an option or the name of a program: `/a`, `./a`, `C:\a`.
+priv fn starts_as_path(platform: Platform, file: str) -> bool {
+    if file.starts_with("/") || file.starts_with("./") { return true }
+    platform is .Windows && (file.starts_with("\\") || file.starts_with(".\\") || (file.len() > 2 && file.byte(1) == ':' && file.byte(2) is '\\' | '/'))
 }
 
-priv fn Quotes.pop(mut q: Quotes) {
-    q.start = q.open[q.open.len() - 1].outer
-    if q.inner() == '`' { q.ticks -= 1 }
-    q.open.truncate(q.open.len() - 1)
-}
-
-/// Reads the byte at `i`, and returns where to go on.
-priv fn Quotes.read(mut q: Quotes, command: str, i: u64) -> u64 {
-    let c = command.byte(i)
-    let after_dollar = q.dollar
-    q.dollar = c == '$'
-    let inner = q.inner()
-    if inner != 0 && c == if inner == ANSI_QUOTE { '\'' } else { inner } {
-        q.pop()
-        return i + 1
-    }
-    if inner == '\'' { return i + 1 }
-    if c == '\\' {
-        // Backticks between quotes take one backslash away, so this is a quote.
-        if i + 1 < command.len() && command.byte(i + 1) == '"' && q.open.len() > 1 {
-            if inner == ESCAPED_QUOTE {
-                q.pop()
-            } else if inner == '`' && q.open[q.open.len() - 2].mark == '"' {
-                q.push(ESCAPED_QUOTE, q.start)
-            }
+/// The name of `file` with `_` for each character that isn't harmless.
+priv fn harmless_name(platform: Platform, file: str) -> str {
+    let name = ""
+    for c in file.chars() {
+        if is_folder_end(platform, c) {
+            name = ""
+        } else if is_harmless(platform, c) && !(c == ':' && platform is .Windows) {
+            name.push_scalar(c)
+        } else {
+            name.push("_")
         }
-        return i + 2
     }
-    if inner == ANSI_QUOTE { return i + 1 }
-    if c == '"' || c == '`' || (c == '\'' && inner != '"' && inner != ESCAPED_QUOTE) {
-        q.push(if c == '\'' && after_dollar { ANSI_QUOTE } else { c }, if c == '`' { i + 1 } else { q.start })
-    } else if c == '(' && (inner == ')' || after_dollar) {
-        q.push(')', i + 1)
-    } else if q.is_bare() && (c is ';' | '|' | '(' | ')' | '\n' || (c == '&' && !is_redirect(command, i))) {
-        q.start = i + 1
-    }
-    i + 1
+    if name is "" | "." | ".." { "file" } else { name }
 }
 
-/// Whether the byte before `i` begins what `&` ends: `>&` and `<&`.
-priv fn is_redirect(command: str, i: u64) -> bool { i > 0 && command.byte(i - 1) is '>' | '<' }
-
-/// What goes along while a command is filled.
-priv struct Fill {
-    file: str
-    /// See [[code_text]].
-    chunks: Vec<str> = []
-    /// How many shells read this place one after the other.
-    depth: u64 = 0
-}
-
-/// Nobody writes more shells in shells than this, and each makes the quotes of those inside longer.
-const DEEPEST: u64 = 5
-/// Code longer than this isn't written by hand, and goes only two shells deep.
-const LONG_CODE: u64 = 10_000
-
-/// `command` with each placeholder as the shell needs it there, from a place inside of `q` on.
-priv fn filled(command: str, mut f: Fill, q: Quotes) -> str {
-    let words = words_in(command, q)
-    let w: u64 = 0
-    let q = q.inside()
+/// `command` with the harmless path `file`: as it is between quotes, and in quotes of its own elsewhere.
+priv fn with_file(platform: Platform, command: str, file: str) -> str {
     let line = ""
+    let quoted = "\"$file\""
+    // The open quotes and backticks, and the parentheses of `$(`, innermost last.
+    let open: Vec<u8> = []
     let from: u64 = 0
     let i: u64 = 0
-    // In a word of code that can't be read: how many quotes are open around it.
-    let code: Option<u64> = .None
-    // Where the words end that were last read as one.
-    let joined: u64 = 0
+    // Just after a `$` that no backslash hides.
+    let dollar = false
     while i < command.len() {
         let c = command.byte(i)
-        if code == .Some(q.open.len()) && q.splits_at(c) { code = .None }
-        while w < words.len() && words[w].start < i { w += 1 }
-        if code.is_none() && w < words.len() && words[w].start == i {
-            let word = words[w]
-            if word.place == .Joined && w >= joined {
-                let (all, after) = with_others(command, words, w)
-                word = all
-                joined = after
-            }
-            if !word.holds_file {
-                i = word.end ?? command.len()
-                q.dollar = false
-                continue
-            }
-            if word.end is .Some(end) && both_outputs(command, word) is .Some(sign) {
-                // bash expands the word after `>&` twice, and with it runs what is in the name.
-                line.push(command[from..sign])
-                line.push(">${filled(command[i..end], mut f, q)} 2>&1")
-                i = end
-                from = end
-                q.dollar = false
-                continue
-            }
-            if reader_of(command, words, w, q) is .Some(reader) {
-                let first = f.chunks.len()
-                if word.end is .Some(end) && code_text(command[i..end], q.in_ticks(), mut f.chunks) is .Some(text) {
-                    line.push(command[from..i])
-                    line.push(code_word(text, reader, q.in_ticks(), mut f, first))
-                    i = end
-                    from = end
-                    q.dollar = false
-                    continue
-                }
-                code = .Some(q.open.len())
-            }
-        }
-        if is_file(command, i) {
+        let inner = if open.is_empty() { 0u8 } else { open[open.len() - 1] }
+        // Only an ASCII byte is sure to start a character, where text can be cut.
+        if c == '{' && command[i..].starts_with(PLACEHOLDER) {
             line.push(command[from..i])
-            let depth = code ?? q.open.len() + 1
-            let is_code = q.open.len() == depth || (q.open.len() == depth + 1 && !q.is_bare())
-            line.push(if is_code { file_as_text(q.inner()) } else { file_in(q.inner()) })
+            line.push(if inner is '\'' | '"' | ESCAPED_QUOTE | ANSI_QUOTE { file } else { quoted })
             i += PLACEHOLDER.len()
             from = i
-            q.dollar = false
+            dollar = false
             continue
         }
-        i = q.read(command, i)
+        let after_dollar = dollar
+        dollar = c == '$'
+        if inner != 0 && c == if inner == ANSI_QUOTE { '\'' } else { inner } {
+            open.truncate(open.len() - 1)
+        } else if platform is .Windows {
+            // `cmd` knows no other quotes.
+            if c == '"' { open.push(c) }
+        } else if inner == '\'' {
+        } else if c == '\\' {
+            i += 1
+            // Backticks between quotes take one backslash away, so this is a quote.
+            if i < command.len() && command.byte(i) == '"' {
+                if inner == ESCAPED_QUOTE {
+                    open.truncate(open.len() - 1)
+                } else if inner == '`' && open.len() > 1 && open[open.len() - 2] == '"' {
+                    open.push(ESCAPED_QUOTE)
+                }
+            }
+        } else if inner == ANSI_QUOTE {
+        } else if c is '"' | '`' || (c == '\'' && inner != '"' && inner != ESCAPED_QUOTE) {
+            open.push(if c == '\'' && after_dollar { ANSI_QUOTE } else { c })
+        } else if c == '(' && (inner == ')' || after_dollar) {
+            open.push(')')
+        }
+        i += 1
     }
     line.push(command[from..])
     line
 }
-
-/// Whether the placeholder is at byte `i`. Only an ASCII byte is sure to start a character, where text can
-/// be cut.
-priv fn is_file(command: str, i: u64) -> bool { command.byte(i) == '{' && command[i..].starts_with(PLACEHOLDER) }
-
-/// A word of a command, or of one in a substitution.
-@derive(Copy)
-priv struct Word {
-    start: u64
-    /// None if a quote in it stays open.
-    end: Option<u64> = .None
-    holds_file: bool = true
-    /// The word before it in the same simple command.
-    before: Option<u64>
-    /// How many quotes are open around it.
-    depth: u64
-    /// Where its simple command starts.
-    command: u64
-    place: Place = .First
-}
-
-/// What the words before one say about it.
-@derive(Copy, Eq)
-priv enum Place {
-    /// It may be the command's name.
-    First
-    /// It comes after `eval`, which joins its words and runs them.
-    Joined
-    /// It comes after `trap`, which runs it.
-    Run
-    /// It comes after `echo`, and is only text.
-    Text
-    Later
-}
-
-/// The words of `command`, by their start.
-priv fn words_in(command: str, q: Quotes) -> Vec<Word> {
-    let q = q.inside()
-    let words: Vec<Word> = []
-    // The words around this place, and the last ones of the commands around it.
-    let open: Vec<u64> = []
-    let recent: Vec<u64> = []
-    let last_file: Option<u64> = .None
-    let i: u64 = 0
-    while i < command.len() {
-        let depth = q.open.len()
-        let is_in_word = !open.is_empty() && words[open[open.len() - 1]].depth == depth
-        if q.is_bare() && q.splits_at(command.byte(i)) {
-            if is_in_word { end_word(mut words, mut open, i, last_file) }
-        } else if q.is_bare() && !is_in_word {
-            while !recent.is_empty() && words[recent[recent.len() - 1]].depth > depth { recent.truncate(recent.len() - 1) }
-            let before: Option<u64> = if recent.is_empty() { .None } else { .Some(recent[recent.len() - 1]) }
-            if before is .Some(b) && words[b].depth == depth {
-                recent.truncate(recent.len() - 1)
-                if words[b].command != q.start { before = .None }
-            } else {
-                before = .None
-            }
-            let place = if before is .Some(b) { place_after(command, words[b], q) } else { Place.First }
-            open.push(words.len())
-            recent.push(words.len())
-            words.push(Word { start: i, before, depth, command: q.start, place })
-        }
-        if is_file(command, i) { last_file = .Some(i) }
-        i = q.read(command, i)
-    }
-    if i == command.len() && !open.is_empty() && words[open[open.len() - 1]].depth == q.open.len() {
-        end_word(mut words, mut open, i, last_file)
-    }
-    words
-}
-
-priv fn end_word(mut words: Vec<Word>, mut open: Vec<u64>, end: u64, last_file: Option<u64>) {
-    let w = open[open.len() - 1]
-    open.truncate(open.len() - 1)
-    words[w].end = .Some(end)
-    words[w].holds_file = if last_file is .Some(at) { at >= words[w].start } else { false }
-}
-
-/// The place of the word after `word`.
-priv fn place_after(command: str, word: Word, q: Quotes) -> Place {
-    if word.place is .Joined | .Text | .Later || is_redirection(command, word) { return word.place }
-    let read = text_of(command, word, q)
-    if read.may_go { return word.place }
-    let text = read.bare
-    if word.place == .Run { return if text == "--" { .Run } else { .Later } }
-    if text == "eval" { return .Joined }
-    if text == "trap" { return .Run }
-    if text is "echo" | "printf" { return .Text }
-    if is_before_command(text) { .First } else { .Later }
-}
-
-/// Word `w` with those after it, up to a redirection or the end of the command, and the first word past them.
-priv fn with_others(command: str, words: Vec<Word>, w: u64) -> (Word, u64) {
-    let all = words[w]
-    if is_redirection(command, all) { return (all, w + 1) }
-    let k = w + 1
-    while k < words.len() {
-        let word = words[k]
-        if word.depth < all.depth || (word.depth == all.depth && (word.command != all.command || is_redirection(command, word))) { break }
-        k += 1
-        if word.depth > all.depth { continue }
-        all.end = word.end
-        all.holds_file = all.holds_file || word.holds_file
-    }
-    (all, k)
-}
-
-/// Whether `word` is the number or the file of a redirection.
-priv fn is_redirection(command: str, word: Word) -> bool {
-    let end = word.end ?? command.len()
-    let i = word.start
-    while i < end && std.text.is_ascii_digit(command.byte(i)) { i += 1 }
-    if i == end && end < command.len() && command.byte(end) is '<' | '>' { return true }
-    let i = word.start
-    while i > word.command && command.byte(i - 1) is ' ' | '\t' { i -= 1 }
-    if i > word.command && command.byte(i - 1) == '&' { i -= 1 }
-    i > word.command && command.byte(i - 1) is '<' | '>'
-}
-
-/// Where the `>&` before `word` is, if it sends all output to a file of that name.
-priv fn both_outputs(command: str, word: Word) -> Option<u64> {
-    let i = word.start
-    while i > word.command && command.byte(i - 1) is ' ' | '\t' { i -= 1 }
-    if i < word.command + 2 || command.byte(i - 1) != '&' || command.byte(i - 2) != '>' { return .None }
-    let sign = i - 2
-    let number = sign
-    while number > word.command && std.text.is_ascii_digit(command.byte(number - 1)) { number -= 1 }
-    let is_number = number == word.command || command.byte(number - 1) is ' ' | '\t' | '<' | '>' | '&'
-    if is_number && number < sign && command[number..sign] != "1" { .None } else { .Some(sign) }
-}
-
-/// What the shell makes of a word.
-priv struct Read {
-    /// With the marks of [[code_text]]; empty if it can't be told.
-    text: str
-    /// The same if the variables in it are empty.
-    bare: str
-    /// Then there is no word at all, so the next one takes its place.
-    may_go: bool = false
-}
-
-priv fn text_of(command: str, word: Word, q: Quotes) -> Read {
-    let .Some(end) = word.end else { return Read { text: "", bare: "" } }
-    let chunks: Vec<str> = []
-    let .Some(text) = code_text(command[word.start..end], q.in_ticks(), mut chunks) else { return Read { text: "", bare: "" } }
-    let bare = without_variables(text)
-    let may_go = bare.is_empty() && command.byte(word.start) is '$' | '`' | 0 && !(command.byte(end - 1) is '"' | '\'')
-    Read { text, bare, may_go }
-}
-
-/// `text` as it is if its variables are empty and its commands print nothing.
-priv fn without_variables(text: str) -> str {
-    let parts = text.split(CHUNK)
-    let out = parts[0].clone()
-    for k in 1..parts.len() {
-        // After the character with its number.
-        let rest = parts[k][4..]
-        let i: u64 = 0
-        if parts[k].byte(1) < COMMANDS {
-            if rest.starts_with("{") {
-                i = rest.find("}") ?? rest.len()
-                let name = rest[..i]
-                let at = name.find(":-") ?? name.find(":=") ?? name.len()
-                if at < name.len() { out.push(name[at + 2..]) }
-                i = if i < rest.len() { i + 1 } else { i }
-            } else {
-                while i < rest.len() && (std.text.is_ascii_alnum(rest.byte(i)) || rest.byte(i) == '_') { i += 1 }
-                if i == 0 && !rest.is_empty() && rest.byte(0) is '@' | '*' | '?' | '!' | '-' | '#' | '$' { i = 1 }
-            }
-        }
-        out.push(rest[i..])
-    }
-    out
-}
-
-/// The path between quotes of the kind `inner`.
-priv fn file_in(inner: u8) -> str {
-    match inner {
-        '\'' => r#"'"${enquadre_file}"'"#
-        ANSI_QUOTE => r#"'"${enquadre_file}"$'"#
-        '"' | ESCAPED_QUOTE => r"${enquadre_file}"
-        _ => QUOTED_FILE
-    }
-}
-
-/// The variable as text for another shell to read, between quotes of the kind `inner`.
-priv fn file_as_text(inner: u8) -> str {
-    match inner {
-        '\'' | ANSI_QUOTE => QUOTED_FILE
-        '"' => r#""'"${enquadre_file}"'""#
-        ESCAPED_QUOTE => r#"\"'"${enquadre_file}"'\""#
-        _ => r#"'"${enquadre_file}"'"#
-    }
-}
-
-/// Who reads a word as code.
-@derive(Copy, Eq)
-priv enum Reader {
-    /// This shell, as for `eval`.
-    Same
-    /// Another shell, as for `sh -c`.
-    Other
-}
-
-/// Who reads word `w` as code, if anyone.
-priv fn reader_of(command: str, words: Vec<Word>, w: u64, q: Quotes) -> Option<Reader> {
-    if is_redirection(command, words[w]) || words[w].place == .Text { return .None }
-    if words[w].place is .Joined | .Run { return .Some(.Same) }
-    // Back to the shell's name, over its options and their values.
-    let options: Vec<str> = []
-    let others: u64 = 0
-    let at = words[w].before
-    for _ in 0..MOST_OPTIONS {
-        let .Some(b) = at else { break }
-        if others == 2 { break }
-        at = words[b].before
-        if is_redirection(command, words[b]) { continue }
-        let read = text_of(command, words[b], q)
-        if is_shell(read.text) || is_shell(read.bare) {
-            return if asks_for_code([options[options.len() - 1 - k].clone() for k in 0..options.len()]) { .Some(.Other) } else { .None }
-        }
-        if read.may_go { continue }
-        others = if read.bare.starts_with("-") || read.bare.starts_with("+") { 0 } else { others + 1 }
-        options.push(read.bare)
-    }
-    if options.is_empty() || !options[0].starts_with("-") || options[0].starts_with("--") || !options[0].ends_with("c") { return .None }
-    let at = words[w].before
-    for _ in 0..MOST_OPTIONS {
-        let .Some(b) = at else { break }
-        if text_of(command, words[b], q).bare is "flock" | "runuser" | "script" | "su" { return .Some(.Other) }
-        at = words[b].before
-    }
-    .None
-}
-
-/// A shell's name is no further from its code than this.
-const MOST_OPTIONS: u64 = 100
-
-/// Whether the name of the command still comes after `word`.
-priv fn is_before_command(word: str) -> bool {
-    if word is "{" | "!" | "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "time" | "command" | "builtin" { return true }
-    let name = word.find("=") ?? 0
-    if name == 0 || std.text.is_ascii_digit(word.byte(0)) { return false }
-    for i in 0..name {
-        let c = word.byte(i)
-        if !std.text.is_ascii_alnum(c) && c != '_' && !(c == '+' && i + 1 == name) { return false }
-    }
-    true
-}
-
-priv fn is_shell(word: str) -> bool {
-    // `$SHELL`, whatever it is.
-    if word.starts_with(CHUNK) && (word.ends_with("SHELL") || word.ends_with("{SHELL}")) { return true }
-    let parts = word.split("/")
-    parts[parts.len() - 1] is "sh" | "ash" | "bash" | "dash" | "ksh" | "mksh" | "zsh"
-}
-
-/// Whether the word after a shell's `options` is its code.
-priv fn asks_for_code(options: [str]) -> bool {
-    let is_code = false
-    let i: u64 = 0
-    while i < options.len() {
-        let option = options[i]
-        i += 1
-        if option is "--" | "-" { break }
-        if option.starts_with("--") {
-            if option is "--rcfile" | "--init-file" { i += 1 }
-            continue
-        }
-        if !option.starts_with("-") && !option.starts_with("+") { return false }
-        for k in 1..option.len() {
-            if option.byte(k) == 'c' { is_code = true }
-            // The name of an option comes after it.
-            if option.byte(k) is 'o' | 'O' { i += 1 }
-        }
-    }
-    is_code && i == options.len()
-}
-
-/// Stands for a chunk in the text of [[code_text]], with a character for its number. No command holds
-/// this one, and no path.
-const CHUNK: str = "\u{0}"
-const FIRST_CHUNK: u32 = 0x10_0000
-const MOST_CHUNKS: u64 = 0x7fff
-/// Added to the number of a substitution, which tells it from a variable by the second byte.
-const COMMAND: u32 = 0x8000
-const COMMANDS: u8 = 0x88
-
-priv fn chunk_mark(n: u64, is_command: bool) -> str {
-    let number = FIRST_CHUNK + n.to_u32() + if is_command { COMMAND } else { 0u32 }
-    "$CHUNK${std.text.from_scalar(std.text.Char(number))}"
-}
-
-/// What the shell makes of `word`, one of a command or several with blanks between them. What it reads itself
-/// in there, as `$x` or `$(y)`, goes to `chunks` and leaves a mark. None if that can't be told.
-priv fn code_text(word: str, in_ticks: bool, mut chunks: Vec<str>) -> Option<str> {
-    if in_ticks && word.contains("\\") { return .None }
-    let text = ""
-    let mark: u8 = 0
-    let from: u64 = 0
-    let i: u64 = 0
-    while i < word.len() {
-        let c = word.byte(i)
-        let next = if i + 1 < word.len() { word.byte(i + 1) } else { 0u8 }
-        let start = i
-        if c == '\\' && mark != '\'' {
-            if i + 1 == word.len() { return .None }
-            i += 2
-            if mark == '"' && !(next is '"' | '\\' | '$' | '`') { continue }
-            text.push(word[from..start])
-            from = start + 1
-            if mark == ANSI_QUOTE {
-                text.push(match next {
-                    'n' => "\n"
-                    't' => "\t"
-                    '\'' => "'"
-                    '"' => "\""
-                    '\\' => "\\"
-                    _ => return .None
-                })
-                from = i
-            }
-            continue
-        }
-        i += 1
-        if mark != 0 && c == if mark == ANSI_QUOTE { '\'' } else { mark } {
-            mark = 0
-        } else if mark == '\'' || mark == ANSI_QUOTE {
-            continue
-        } else if mark == 0 && (c == '\'' || c == '"') {
-            mark = c
-        } else if mark == 0 && c == '$' && (next == '\'' || next == '"') {
-            mark = if next == '"' { next } else { ANSI_QUOTE }
-            i += 1
-        } else if c == '$' || c == '`' {
-            if c == '`' || next == '(' {
-                let q = Quotes {}
-                if mark == '"' { q.push('"', 0) }
-                let around = q.open.len()
-                i = q.read(word, start)
-                if c == '$' { i = q.read(word, i) }
-                while i < word.len() && q.open.len() > around { i = q.read(word, i) }
-                if q.open.len() > around { return .None }
-            }
-            if chunks.len() == MOST_CHUNKS { return .None }
-            text.push(word[from..start])
-            text.push(chunk_mark(chunks.len(), i > start + 1))
-            chunks.push(word[start..i].clone())
-            from = i
-            continue
-        } else {
-            continue
-        }
-        text.push(word[from..start])
-        from = i
-    }
-    if mark != 0 { return .None }
-    text.push(word[from..])
-    .Some(text)
-}
-
-/// The word for `text`, code with the placeholder that `reader` gets. Its chunks are those from `first` on.
-priv fn code_word(text: str, reader: Reader, in_ticks: bool, mut f: Fill, first: u64) -> str {
-    let last = f.chunks.len()
-    f.depth += 1
-    let code = if f.depth > if text.len() > LONG_CODE { 2u64 } else { DEEPEST } { text.clone() } else { filled(text, mut f, Quotes {}) }
-    f.depth -= 1
-    // `sudo` and `env -i` start a shell without the variable.
-    if reader == .Other { code = "enquadre_file=${quote(f.file)}; $code" }
-    let word = if first == last {
-        quote(code)
-    } else {
-        "\"${code.replace("\\", r"\\").replace("\"", r#"\""#).replace("$", r"\$").replace("`", r"\`")}\""
-    }
-    if first < last { word = with_chunks(word, first, last, mut f) }
-    if in_ticks { word.replace("\\", r"\\").replace("`", r"\`") } else { word }
-}
-
-/// `word`, which is between double quotes, with chunks `first` to `last` in the places of their marks.
-priv fn with_chunks(word: str, first: u64, last: u64, mut f: Fill) -> str {
-    let around = Quotes {}
-    around.push('"', 0)
-    let parts = word.split(CHUNK)
-    let out = parts[0].clone()
-    for k in 1..parts.len() {
-        let decoded = std.text.decode_char(parts[k], 0)
-        let n = decoded.c.to_u64() % COMMAND.to_u64()
-        // Marks of the code around this one stay.
-        if n < first || n >= last {
-            out.push(CHUNK)
-            out.push(parts[k])
-            continue
-        }
-        out.push(filled(f.chunks[n].clone(), mut f, around))
-        out.push(parts[k][decoded.len..])
-    }
-    out
-}
-
-/// `text` in single quotes for a POSIX shell.
-priv fn quote(text: str) -> str { "'${text.replace("'", r"'\''")}'" }
 
 /// The link a finished command printed, if any. An error is the first line of its error output
 /// that says something.

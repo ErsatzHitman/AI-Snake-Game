@@ -27,14 +27,14 @@ there is no account, no cloud drive and no telemetry. a plain build makes no upd
 
 | platform | state |
 | --- | --- |
-| linux x64, X11 | built and tested, with the real windows driven by a script |
+| linux x64, X11 | built and tested, with the real windows driven by a script on a virtual screen |
 | linux x64, wayland | built, never run on a compositor |
 | linux arm64 | has a build target, never built or run |
-| windows 10/11 x64 | type-checked from linux, never linked or run |
-| macos 14.4+ arm64 | type-checked from linux, never linked or run |
+| windows x64 | built and tested by github actions, with a real screen capture. nobody has used the windows by hand |
+| macos arm64 | the same |
 | windows 11 arm64, macos 14.4+ x64 | has a build target, never built or run |
 
-expect problems on windows and macos until someone has run it there. the installer, disk image and package manager files in `packaging` have not been used for a release yet.
+expect problems on windows and macos until someone has used it there. the installer, disk image and package manager files in `packaging` have not been used for a release yet.
 
 ## build from source
 
@@ -65,6 +65,18 @@ use `--profile dist` for a smaller executable that takes longer to build.
 | `Enquadre picture.png` | opens a picture in the editor |
 
 settings are plain text in `settings.txt`, in `%LOCALAPPDATA%\Enquadre` (windows), `~/Library/Application Support/Enquadre` (macos), or `~/.config/Enquadre` (linux). the original uses the same file, so quit one before you start the other. set `ENQUADRE_SETTINGS_DIR` to use another folder.
+
+### after capture
+
+the settings can hold a command that runs after every copy and save, here to upload the picture:
+
+```
+after curl -s -F file=@{file} https://example.com/upload
+```
+
+`{file}` becomes the path of the picture, also between quotes. without it, the path goes last. a link that the command prints is copied. on linux and macos `sh` runs the command, on windows `cmd`.
+
+a file name can hold signs that a shell runs as code, like `$(...)` or `'`. the command then gets a link to the file, under a name with `_` in their place. what it writes to the link ends up in the file, but `rm` and `mv` only touch the link.
 
 ## tests
 

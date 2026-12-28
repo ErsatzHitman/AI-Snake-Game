@@ -407,8 +407,8 @@ fn a_resized_picture_reaches_the_pointer() {
             let tiny = rw <= 4. || (from.x - fixed.x).abs() < 3. * zoom || (from.y - fixed.y).abs() < 3. * zoom;
             cx.collect(if capped { "capped" } else if tiny { "tiny" } else { "free" });
             if !capped && !tiny {
-                // The box holds the pointer and has it on a side. Its ratio bends by half a pixel over the old size.
-                let bend = 0.6 + 0.6 * dx.max(dy) * zoom / (from.x - fixed.x).abs().min((from.y - fixed.y).abs());
+                // The box holds the pointer and has it on a side. Its ratio bends by half a pixel over each old side.
+                let bend = 0.6 + 0.6 * dx.max(dy) * zoom * (1. / (from.x - fixed.x).abs() + 1. / (from.y - fixed.y).abs());
                 prop_assert!(rw >= dx - bend && rh >= dy - bend && (rw - dx).min(rh - dy) <= bend, "{rw} by {rh} for {dx} {dy}");
             }
         }

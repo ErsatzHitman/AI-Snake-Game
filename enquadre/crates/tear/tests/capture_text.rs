@@ -355,6 +355,20 @@ fn filled(shape: &str, name: &str) -> String {
     shape.replace('@', name)
 }
 
+/// The line for a file, and the path it is for: another one if a shell could misread this one.
+#[cfg(unix)]
+fn line_for(command: &str, path: &str) -> (ShellLine, String) {
+    match shell_line(Platform::Linux, command, Path::new(path)).unwrap() {
+        Ok(line) => (line, path.to_owned()),
+        Err(name) => {
+            // The name must do anywhere, also from the folder the file is in.
+            shell_line(Platform::Linux, command, &Path::new(".").join(&name)).unwrap().unwrap();
+            let path = format!("/tmp/{name}");
+            (shell_line(Platform::Linux, command, Path::new(&path)).unwrap().unwrap(), path)
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tear_pbt::test(runs = 200)]
 fn a_file_name_reaches_the_command_as_it_is() {
@@ -362,11 +376,11 @@ fn a_file_name_reaches_the_command_as_it_is() {
     let command = gens::usize_range(0..=COMMANDS.len() - 1);
     property((command, hostile_name()), |_, (i, name)| {
         let (command, shape) = COMMANDS[i];
-        let line = shell_line(Platform::Linux, command, Path::new(&name)).unwrap();
+        let (line, path) = line_for(command, &name);
         let out = run(&line, &folder);
         let pwned = std::fs::remove_file(folder.join("pwned")).is_ok();
         prop_assert!(!pwned, "{command} ran the name {name:?}: {}", line.line);
-        prop_assert_eq!(out, filled(shape, &name), "{command}: {}", line.line);
+        prop_assert_eq!(out, filled(shape, &path), "{command}: {}", line.line);
     })
     .check();
     std::fs::remove_dir_all(&folder).unwrap();
@@ -382,7 +396,7 @@ fn no_command_runs_a_file_name() {
     ]);
     property((gens::vec(part, 1..=8).map(|parts| parts.concat()), hostile_name()), |_, (command, name)| {
         let command = format!("echo {command}");
-        let line = shell_line(Platform::Linux, &command, Path::new(&name)).unwrap();
+        let (line, _) = line_for(&command, &name);
         run(&line, &folder);
         let pwned = std::fs::remove_file(folder.join("pwned")).is_ok();
         prop_assert!(!pwned, "{command:?} ran the name {name:?}: {}", line.line);
@@ -392,19 +406,31 @@ fn no_command_runs_a_file_name() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// `cmd` replaces `%NAME%` and `!NAME!` even between quotes, so no name with signs gets there.
 #[tear_pbt::test]
-fn windows_keeps_the_name_in_one_pair_of_quotes() {
-    let name = gens::vec(gens::constant_from(["a", " ", "&", "|", "^", "(", ")", "'", ";", ",", "é", "%", "!"]), 1..=6).map(|parts| format!("Z{}", parts.concat()));
+fn windows_gets_no_sign_from_a_name() {
+    let signs = ["&", "|", "^", "(", ")", "'", ";", ",", "%", "!", "\"", "\u{201d}", "\u{ff02}", "\n", "`", "$"];
+    let bit = gens::frequency([(3, gens::constant_from(["a", " ", "é", "日", "~1", "-", "."])), (1, gens::constant_from(signs))]);
+    let name = gens::vec(bit, 1..=6).map(|parts| format!("Z{}", parts.concat()));
     let command = gens::constant_from(["echo", "echo {file}", "echo \"{file}\"", "curl -F \"file=@{file};type=image/png\" x", "a \"b c\" {file} \"{file}\""]);
-    property((name, command), |_, (name, command)| {
-        let line = shell_line(Platform::Windows, command, Path::new(&name)).unwrap().line;
+    property((name, command), |cx, (name, command)| {
+        let ask = |name: &str| shell_line(Platform::Windows, command, Path::new(&format!("C:\\{name}"))).unwrap();
+        let (line, name) = match ask(&name) {
+            Ok(line) => (line.line, name),
+            Err(other) => {
+                cx.collect("other name");
+                prop_assert!(signs.iter().any(|sign| name.contains(sign)), "{name:?} needs no other name");
+                prop_assert_eq!(other.chars().count(), name.chars().count());
+                (ask(&other).unwrap().line, other)
+            }
+        };
+        prop_assert!(!signs.iter().any(|sign| name.contains(sign)), "{name:?}");
         // Every other piece between quotes is quoted for cmd.
-        let quoted: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
-        let bare: Vec<&str> = line.split('"').step_by(2).collect();
-        prop_assert_eq!(quoted.iter().filter(|piece| piece.contains(&name)).count(), command.matches("{file}").count().max(1), "{line}");
-        prop_assert_eq!(bare.concat().matches(['&', '|', '^']).count(), 0, "{line}");
+        let quoted = line.split('"').skip(1).step_by(2).filter(|piece| piece.contains(&name)).count();
+        prop_assert_eq!(quoted, command.matches("{file}").count().max(1), "{line}");
         prop_assert!(!line.contains("\"\""), "{line}");
     })
+    .cover("other name", 10.)
     .check();
 }
 
@@ -796,7 +822,8 @@ fn long_text_takes_little_time() {
             "command" => {
                 drop(command_setting(&text).unwrap());
                 for platform in [Platform::Linux, Platform::Windows] {
-                    shell_line(platform, &text, Path::new("/tmp/a b.png")).unwrap();
+                    shell_line(platform, &text, Path::new("/tmp/a b.png")).unwrap().unwrap();
+                    let _ = shell_line(platform, "echo", Path::new(&text)).unwrap();
                 }
             }
             "folder" => drop(expand_tilde(Platform::Linux, &format!("~{text}"), Path::new("/home/me")).unwrap()),

@@ -503,8 +503,10 @@ pub struct ShellLine {
     pub line: String,
 }
 
-pub fn shell_line(platform: Platform, command: &str, file: &Path) -> Result<ShellLine, Trap> {
-    ask(enq_config_shell_line, json!({ "platform": platform, "command": command, "file": text(file) }))
+/// An error is a harmless name: `file` could be misread by a shell, so give the command a link with
+/// that name.
+pub fn shell_line(platform: Platform, command: &str, file: &Path) -> Result<Result<ShellLine, String>, Trap> {
+    ask_answer(enq_config_shell_line, json!({ "platform": platform, "command": command, "file": text(file) }))
 }
 
 /// The link a finished command printed, or the first line of its error output.
@@ -1151,9 +1153,10 @@ mod tests {
 
     #[test]
     fn config_after_capture() {
-        let line = shell_line(Platform::Linux, "curl -F file=@{file}", Path::new("/tmp/it's.png")).unwrap();
+        let line = shell_line(Platform::Linux, "curl -F file=@{file}", Path::new("/tmp/a b.png")).unwrap().unwrap();
         assert_eq!((line.program.as_str(), line.flag.as_str()), ("sh", "-c"));
-        assert_eq!(line.line, r"curl -F file=@'/tmp/it'\''s.png'");
+        assert_eq!(line.line, r#"curl -F file=@"/tmp/a b.png""#);
+        assert_eq!(shell_line(Platform::Linux, "curl", Path::new("/tmp/it's.png")).unwrap(), Err("it_s.png".into()));
         assert_eq!(command_outcome(true, b"\xff https://a.b/c\n", b"").unwrap(), Ok(Some("https://a.b/c".into())));
         assert_eq!(command_outcome(true, b"", b"").unwrap(), Ok(None));
         assert_eq!(command_outcome(false, b"", b" no\nmore").unwrap(), Err("no".into()));
@@ -1168,8 +1171,8 @@ mod tests {
     #[test]
     fn config_upload_template_passes_the_form_argument_as_one_word() {
         let command = r#"set -- file=@{file}; test "$#" -eq 1 && printf %s "$1""#;
-        for name in ["/tmp/a b.png", "/tmp/it's $HOME `x`.png", "/tmp/{file} \"é\n.png"] {
-            let line = shell_line(Platform::HOST, command, Path::new(name)).unwrap();
+        for name in ["/tmp/a b.png", "/tmp/Écran 日本 1.2.png"] {
+            let line = shell_line(Platform::HOST, command, Path::new(name)).unwrap().unwrap();
             let out = std::process::Command::new(&line.program).arg(&line.flag).arg(&line.line).output().unwrap();
             assert!(out.status.success());
             assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("file=@{name}"));
@@ -1399,7 +1402,7 @@ mod tests {
                 odd.save_folder(platform, Path::new("/h")).unwrap();
                 odd.clone().record_saved(platform, Path::new(&text)).unwrap();
                 launch(platform, &os(&text.split(' ').collect::<Vec<_>>())).unwrap();
-                shell_line(platform, &text, Path::new(&text)).unwrap();
+                let _ = shell_line(platform, &text, Path::new(&text)).unwrap();
             }
             let _ = command_outcome(true, text.as_bytes(), b"").unwrap();
             let _ = command_outcome(false, b"", text.as_bytes()).unwrap();

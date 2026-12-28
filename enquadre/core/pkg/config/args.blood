@@ -200,3 +200,6 @@ priv fn shell_word(path: str) -> str {
     }
     path.clone()
 }
+
+/// `text` in single quotes for a POSIX shell.
+priv fn quote(text: str) -> str { "'${text.replace("'", r"'\''")}'" }

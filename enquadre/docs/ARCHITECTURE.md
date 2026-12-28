@@ -63,6 +63,8 @@ Work that takes long runs on its own thread and `output::finish` waits for it be
 
 On X11 the capture window belongs to no window manager and has no background, so the screen stays as it is until the first frame.
 
+The after-capture command never gets a path that a shell could misread. A command can start other shells, scripts or `ssh`, and each reads the path again, so quoting it right for all of them is not possible. `config.shell_line` takes only letters and a few signs, and `files::run` makes a link with such a name for any other file.
+
 ## Tests
 
 | Where | What |
@@ -74,4 +76,4 @@ On X11 the capture window belongs to no window manager and has no background, so
 
 `ENQUADRE_TRACE=1` prints when each step of a capture happened, in microseconds. The end-to-end script waits for those lines.
 
-Windows and macOS code can be checked from Linux without the core: `ENQUADRE_SKIP_CORE=1 cargo clippy --all-targets --target x86_64-pc-windows-msvc -p enquadre`. Nothing has run on either system yet, and nothing on a Wayland compositor.
+Windows and macOS code can be checked from Linux without the core: `ENQUADRE_SKIP_CORE=1 cargo clippy --all-targets --target x86_64-pc-windows-msvc -p enquadre`. GitHub Actions builds and tests both and takes a real screen capture there. Nothing has run on a Wayland compositor yet.
