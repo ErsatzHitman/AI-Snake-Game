@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds Enquadre.app and enquadre-<version>-macos-<arch>.dmg for one architecture, signing and
 # notarizing when credentials are present. Used by the release workflow; runs on any Mac with
-# Xcode and dmgbuild 1.6.7, after `cargo build --profile dist --target <aarch64|x86_64>-apple-darwin`.
+# Xcode and dmgbuild 1.6.7, after `cargo build --profile dist --target <aarch64|x86_64>-apple-darwin`
+# with the environment that packaging/README.md lists.
 #
 #   packaging/macos/bundle.sh <version> <arm64|x64>
 #
@@ -16,13 +17,25 @@ case "$arch" in
   *) echo "Unsupported macOS architecture: $arch" >&2; exit 1 ;;
 esac
 root=$(cd "$(dirname "$0")/../.." && pwd)
+app_id=${ENQUADRE_APP_ID:-local.enquadre.Enquadre}
+built=$root/target/$target/dist
+if ! grep -qaF "$app_id" "$built/Enquadre"; then
+  echo "$built/Enquadre was built with another ENQUADRE_APP_ID than $app_id" >&2; exit 1
+fi
 out=$root/dist/macos
 app=$out/Enquadre.app
 rm -rf "$out" && mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
-cp "$root/target/$target/dist/Enquadre" "$app/Contents/MacOS/Enquadre"
+cp "$built/Enquadre" "$app/Contents/MacOS/Enquadre"
+# On x64 the core is a library of its own.
+libraries=()
+if [[ $arch == x64 ]]; then
+  mkdir "$app/Contents/Frameworks"
+  cp "$built/libenquadre_core.dylib" "$app/Contents/Frameworks/"
+  libraries+=("$app/Contents/Frameworks/libenquadre_core.dylib")
+fi
 cp "$root/LICENSE" "$app/Contents/Resources/LICENSE"
-sed "s/VERSION/$version/g" "$root/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
+sed -e "s/@VERSION@/$version/g" -e "s/@APP_ID@/$app_id/g" "$root/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
 
 # App icon from the 1024 px tile.
 iconset=$out/Enquadre.iconset && mkdir -p "$iconset"
@@ -56,14 +69,17 @@ if [[ -n "${MACOS_CERTIFICATE:-}" ]]; then
   security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
   security list-keychains -d user -s "$keychain" "${previous[@]}"
   identity=$(security find-identity -v -p codesigning "$keychain" | awk -F'"' '/Developer ID Application/ {print $2; exit}')
+  # From the inside out: the app's signature covers the library's.
+  for library in ${libraries[@]+"${libraries[@]}"}; do codesign --force --options runtime --timestamp --sign "$identity" "$library"; done
   codesign --force --options runtime --timestamp --entitlements "$root/packaging/macos/entitlements.plist" --sign "$identity" "$app"
 else
+  for library in ${libraries[@]+"${libraries[@]}"}; do codesign --force --sign - "$library"; done
   codesign --force --sign - "$app"
 fi
 codesign --verify --deep --strict "$app"
 
 # dmgbuild writes the Finder layout without opening a window. ULMO requires macOS 10.15,
-# below the app's macOS 12 minimum. Both resolutions of the background are included.
+# below the app's macOS 14.4 minimum. Both resolutions of the background are included.
 dmg=$out/enquadre-$version-macos-$arch.dmg
 dmgbuild -s "$root/packaging/macos/dmg-settings.py" -D "app=$app" -D "art=$root/assets/dmg" Enquadre "$dmg"
 
@@ -71,7 +87,7 @@ if [[ -n "${MACOS_CERTIFICATE:-}" ]]; then
   codesign --force --timestamp --sign "$identity" "$dmg"
 fi
 if [[ -n "${MACOS_CERTIFICATE:-}" && -n "${APPLE_API_KEY:-}" ]]; then
-  key=$RUNNER_TEMP/notary.p8 && (umask 077 && printf '%s' "$APPLE_API_KEY" > "$key")
+  key=$signing_dir/notary.p8 && (umask 077 && printf '%s' "$APPLE_API_KEY" > "$key")
   xcrun notarytool submit "$dmg" --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait --timeout 30m
   xcrun stapler staple "$dmg"
   xcrun stapler validate "$dmg"

@@ -74,3 +74,39 @@ pub fn decode(bytes: [u8]) -> image.Image fails { image.Error } {
         _ => fail image.Error.Unsupported
     }
 }
+
+/// Reads a Windows clipboard bitmap: a BMP file without its 14-byte file header.
+pub fn decode_dib(dib: [u8]) -> image.Image fails { image.Error } {
+    if dib.len() < 40 || dib.len() > 0x7fffffff { fail image.Error.Malformed }
+    let header = std.bytes.load_u32_le(dib, 0)
+    let bits = std.bytes.load_u32_le(dib, 12) >> 16
+    let colors = std.bytes.load_u32_le(dib, 32)
+    if header < 40 || header > 1024 || colors > 256 { fail image.Error.Malformed }
+    let masks: u32 = if header == 40 && std.bytes.load_u32_le(dib, 16) == 3 { 12 } else { 0 }
+    let palette = if colors == 0 && bits <= 8 { 1u32 << bits } else { colors }
+    let file: Vec<u8> = Vec.with_capacity(dib.len() + 14)
+    file.push(0x42)
+    file.push(0x4d)
+    for field in [dib.len().to_u32() + 14, 0, 14 + header + masks + palette * 4] {
+        for shift in [0u32, 8, 16, 24] { file.push((field >> shift).to_u8()) }
+    }
+    file.push_bytes(dib)
+    let out = decode(file)?
+    // Most apps leave the fourth byte at zero: that is an opaque picture.
+    let clear = true
+    for i in 0..out.pixels.len() / 4 {
+        if out.pixels[i * 4 + 3] != 0 {
+            clear = false
+            break
+        }
+    }
+    if clear {
+        for i in 0..out.pixels.len() / 4 { out.pixels[i * 4 + 3] = 255 }
+    }
+    out
+}
+
+/// The picture at another size.
+pub fn resized(w: u32, h: u32, pixels: [u8], width: u32, height: u32) -> image.Image fails { image.Error } {
+    image.resize_with_cap(image.Image { w, h, pixels: pixels.to_vec() }, width, height, MAX_DECODED)?
+}

@@ -24,8 +24,6 @@ const OPEN_HEIGHT: f32 = 700.0
 /// them can overflow.
 const FAR: f32 = 1e6
 
-const REPOSITORY_URL: str = "https://github.com/Microck/enquadre"
-
 /// Copies and saves (across sessions) before the one-time star reminder may show.
 const STAR_AFTER: u32 = 5
 /// How long the editor must sit without input before the reminder shows, in milliseconds.

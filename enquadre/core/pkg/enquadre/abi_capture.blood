@@ -34,7 +34,7 @@ priv struct CaptureDesktop {
 }
 
 priv fn capture_decode<T: std.Json>(json: [u8]) -> Option<T> {
-    let text = std.text.from_utf8_slice(json) catch { _ => return .None }
+    let text = std.text.from_utf8_slice(json) catch { std.Malformed { .. } => return .None }
     (try std.json.decode<T>(text)).ok()
 }
 
@@ -46,11 +46,11 @@ priv fn capture_sprite_bytes(s: capture.Sprite) -> Vec<u8> {
     out.into_vec()
 }
 
-/// Opens a session with JSON options, or returns 0.
+/// Opens a session with JSON options, or returns 0. Any thread may use it, one at a time.
 @export("enq_capture_new")
 pub fn capture_new(options: [u8]) -> u64 {
     let .Some(o) = capture_decode<capture.Options>(options) else { return 0 }
-    std.hot.box_new<capture.Session>(capture.Session.new(o))
+    std.hot.box_new_shared<capture.Session>(capture.Session.new(o))
 }
 
 @export("enq_capture_free")
@@ -344,8 +344,8 @@ pub fn capture_file_name(
     sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
     context: Option<std.ffi.MutPtr<()>>,
 ) -> bool {
-    let stem = std.text.from_utf8_slice(stem) catch { _ => return false }
-    let ext = std.text.from_utf8_slice(ext) catch { _ => return false }
+    let stem = std.text.from_utf8_slice(stem) catch { std.Malformed { .. } => return false }
+    let ext = std.text.from_utf8_slice(ext) catch { std.Malformed { .. } => return false }
     let name = capture.numbered_name(stem, ext, n)
     provide { std.Unsafe } { provide { SinkCall } { emit(sink, context, std.bytes.of_str(name)) } }
     true

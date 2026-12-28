@@ -119,7 +119,9 @@ priv enum Step {
     ZipFolder
     ZipUnpack
     ZipCheck
+    ZipLibrary
     ZipClear
+    ZipLook
     ZipSetAside
     ZipPlace
     ZipRestore
@@ -182,6 +184,11 @@ pub struct Installer {
     mount: str
     /// The unpacked replacement.
     fresh: str
+    /// The unpacked files that a portable Windows copy swaps, in order, and how many are set aside.
+    parts: Vec<str>
+    set_aside: u64
+    /// How many of `CORE_LIBRARIES` were looked for in the archive.
+    looked: u64
     /// The signing team of the installed app.
     team: str
     license: str
@@ -204,6 +211,9 @@ pub fn Installer.new(config: Config, current: Version, release: Release, site: S
         stage: ""
         mount: ""
         fresh: ""
+        parts: []
+        set_aside: 0
+        looked: 0
         team: ""
         license: ""
         problem: ""
@@ -377,7 +387,7 @@ pub fn Installer.next(mut i: Installer, reply: Reply) -> Action {
             begin(mut i)
         },
         .SetupDir | .SetupFile | .SetupDownload | .SetupClear | .SetupPlace => next_setup(mut i, reply),
-        .ZipStage | .ZipDownload | .ZipFolder | .ZipUnpack | .ZipCheck | .ZipClear | .ZipSetAside | .ZipPlace | .ZipRestore => next_zip(mut i, reply),
+        .ZipStage | .ZipDownload | .ZipFolder | .ZipUnpack | .ZipCheck | .ZipLibrary | .ZipClear | .ZipLook | .ZipSetAside | .ZipPlace | .ZipRestore => next_zip(mut i, reply),
         .AppTeam | .AppTarget | .AppCaches | .AppStage | .AppDownload | .AppMountFolder | .AppMount | .AppCheck | .AppVerify | .AppIdentity => next_app_check(mut i, reply),
         .AppCopy | .AppTrust | .AppSwap | .AppClear | .AppAdmin | .AppTouch => next_app_swap(mut i, reply),
         .ImageFile | .ImageDownload | .ImageMode | .ImagePlace => next_image(mut i, reply),
@@ -397,8 +407,11 @@ pub fn Installer.next(mut i: Installer, reply: Reply) -> Action {
 
 // ---- Windows ------------------------------------------------------------------------------------
 
-/// The running executable's name with `.old` added, beside it.
-pub fn portable_backup_path(exe: str) -> str { "$exe.old" }
+/// What a portable copy's executable or library is called while a new one takes its place.
+pub fn portable_backup_path(file: str) -> str { "$file.old" }
+
+/// What lies beside the executable on Windows: the core, and the C runtime that both need.
+pub const CORE_LIBRARIES: [str; 2] = ["enquadre_core.dll", "vcruntime140.dll"]
 
 /// NSIS takes the folder unquoted to the end of the line, so quotes and line breaks can't pass.
 pub fn is_nsis_install_dir(dir: str) -> bool {
@@ -459,12 +472,49 @@ priv fn begin_zip(mut i: Installer) -> Action {
     stage_beside(mut i, .ZipStage)
 }
 
-/// Swaps the executable by way of a `.old` backup, so a running one can be replaced, and puts it
-/// back when the new one can't take its place.
+/// The installed file that the unpacked file `part` replaces. The executable may have been renamed.
+priv fn installed_part(i: Installer, part: str) -> str {
+    if part == i.fresh { i.target.clone() } else { join(i, i.folder, std.path.file_name_in(.Windows, part) ?? "") }
+}
+
+/// Looks for the next library in the archive; after the last one, the swap begins with what was found.
+priv fn look_for_library(mut i: Installer) -> Action {
+    if i.looked == CORE_LIBRARIES.len {
+        i.parts.push(i.fresh.clone())
+        return swap_part(mut i)
+    }
+    let path = join(i, join(i, i.stage, "extract"), CORE_LIBRARIES[i.looked])
+    expect(mut i, .ZipLibrary, .Inspect { path, follow: false })
+}
+
+/// Swaps the next file by way of a `.old` backup, since a running one can't be replaced.
+priv fn swap_part(mut i: Installer) -> Action {
+    if i.set_aside == i.parts.len() {
+        i.license = join(i, join(i, i.stage, "extract"), "LICENSE.txt")
+        return check_license(mut i)
+    }
+    let path = portable_backup_path(installed_part(i, i.parts[i.set_aside]))
+    expect(mut i, .ZipClear, .Remove { path })
+}
+
+priv fn place_part(mut i: Installer) -> Action {
+    let from = i.parts[i.set_aside].clone()
+    i.set_aside += 1
+    let to = installed_part(i, from)
+    expect(mut i, .ZipPlace, .Rename { from, to })
+}
+
+/// Fails after putting back every file that was set aside, so the executable never runs with a
+/// library of another version.
+priv fn undo_parts(mut i: Installer) -> Action {
+    if i.set_aside == 0 { return clean_up(mut i) }
+    i.set_aside -= 1
+    let to = installed_part(i, i.parts[i.set_aside])
+    expect(mut i, .ZipRestore, .Rename { from: portable_backup_path(to), to })
+}
+
 priv fn next_zip(mut i: Installer, reply: Reply) -> Action {
     let extract = join(i, i.stage, "extract")
-    let backup = portable_backup_path(i.target)
-    let target = i.target.clone()
     match i.step {
         .ZipStage => {
             let .Some(path) = reply.made_path() else { return cannot_write(mut i, reply) }
@@ -495,23 +545,38 @@ priv fn next_zip(mut i: Installer, reply: Reply) -> Action {
                 let missing = !(reply is .Found { .. }) || reply.is_kind(.Missing)
                 return stop(mut i, if missing { "Update archive did not contain Enquadre.exe." } else { "Update archive did not contain a valid Enquadre.exe." })
             }
-            expect(mut i, .ZipClear, .Remove { path: backup })
+            look_for_library(mut i)
         },
-        .ZipClear => expect(mut i, .ZipSetAside, .Rename { from: target, to: backup }),
+        .ZipLibrary => {
+            if reply.is_full_file() { i.parts.push(join(i, extract, CORE_LIBRARIES[i.looked])) }
+            i.looked += 1
+            look_for_library(mut i)
+        },
+        .ZipClear => {
+            let path = installed_part(i, i.parts[i.set_aside])
+            expect(mut i, .ZipLook, .Inspect { path, follow: false })
+        },
+        .ZipLook => {
+            // A copy whose runtime came with the system has nothing to set aside.
+            if reply.is_kind(.Missing) { return place_part(mut i) }
+            let from = installed_part(i, i.parts[i.set_aside])
+            expect(mut i, .ZipSetAside, .Rename { from, to: portable_backup_path(from) })
+        },
         .ZipSetAside => {
-            if !reply.is_ok() { return stop_with(mut i, "Could not move current executable out of the way", reply) }
-            let from = i.fresh.clone()
-            expect(mut i, .ZipPlace, .Rename { from, to: target })
+            if !reply.is_ok() {
+                i.problem = "Could not move current executable out of the way: ${reply.trouble()}"
+                return undo_parts(mut i)
+            }
+            place_part(mut i)
         },
         .ZipPlace => {
             if !reply.is_ok() {
                 i.problem = "Could not put updated executable in place: ${reply.trouble()}"
-                return expect(mut i, .ZipRestore, .Rename { from: backup, to: target })
+                return undo_parts(mut i)
             }
-            i.license = join(i, extract, "LICENSE.txt")
-            check_license(mut i)
+            swap_part(mut i)
         },
-        _ => clean_up(mut i),
+        _ => undo_parts(mut i),
     }
 }
 

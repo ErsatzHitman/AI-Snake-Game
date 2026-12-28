@@ -1,0 +1,255 @@
+//! What only the operating system can do.
+//!
+//! The contract:
+//! - One function per service, the same on every system. `linux/`, `windows/` and `macos/` each
+//!   export all of them; `common.rs` has the ones Rune already does everywhere.
+//! - Everything here blocks unless it says otherwise. Call it on a worker thread, never from a view
+//!   or a handler. No function needs an event loop.
+//! - What a system can't do answers [`Error::Unsupported`]; the caller hides it or says so. An error's
+//!   text is for the user, in the original's words, without a leading "Could not".
+//! - No decisions: what to snap to, name, retry or show is the core's or the caller's business.
+//! - "The desktop" is the window system's own coordinates: pixels on Windows and X11, points on macOS,
+//!   logical pixels on Wayland. Images are straight RGBA, rows packed, in physical pixels.
+
+use crate::output::Clip;
+use enquadre_core::{
+    capture::{self, Rect},
+    config::{LocalTime, Trigger},
+    render::Image,
+};
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+mod common;
+#[cfg(any(windows, target_os = "macos", test))]
+mod pixels;
+#[cfg(target_os = "linux")]
+#[path = "linux/mod.rs"]
+mod os;
+#[cfg(target_os = "macos")]
+#[path = "macos/mod.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "windows/mod.rs"]
+mod os;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// This system, or this session (Wayland, a sandbox), has no such thing.
+    Unsupported,
+    Failed(String),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Error::Unsupported => f.write_str("This system doesn't support it."),
+            Error::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Error::Failed(error.to_string())
+    }
+}
+
+impl From<String> for Error {
+    fn from(why: String) -> Self {
+        Error::Failed(why)
+    }
+}
+
+/// A picture of one screen, or of the whole desktop where that is what the system gives (Windows).
+/// The capture screen opens one window over each.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shot {
+    /// The monitor's name, the same next time: the last area is kept under it.
+    pub name: String,
+    pub image: Image,
+    /// Where it is on the desktop.
+    pub area: Rect,
+    /// Image pixels per unit of `area`.
+    pub scale: f32,
+    /// Every monitor on it, in image pixels.
+    pub monitors: Vec<capture::Monitor>,
+}
+
+/// Takes the screenshot: the monitor under the pointer on X11 and macOS, every output on Wayland, the
+/// whole desktop on Windows. `cursor` draws the pointer into it.
+pub fn shoot(cursor: bool) -> Result<Vec<Shot>> {
+    os::shoot(cursor)
+}
+
+/// What a click selects on `shot`, front to back, in its pixels: visible windows, then monitors (the
+/// core's `display_targets` or `desktop_targets`). Just the monitors where windows can't be listed.
+pub fn snap_targets(shot: &Shot) -> Result<Vec<Rect>> {
+    os::snap_targets(shot)
+}
+
+/// The pointer's place on the desktop. Quick. `None` where apps can't know it (Wayland).
+pub fn cursor() -> Option<(i32, i32)> {
+    os::cursor()
+}
+
+/// Whether windows of the capture screen open hidden, for [`cover`] to show.
+pub fn covers() -> bool {
+    cfg!(target_os = "linux") && !is_wayland()
+}
+
+/// Puts a window of the capture screen over the screen called `name` at `area`, above panels and docks
+/// too, and gives it the keyboard. From `on_window`, on the UI thread; quick.
+pub fn cover(window: &rune::WindowHandle, name: &str, area: Rect) {
+    #[cfg(target_os = "linux")]
+    os::cover(window, name, area);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (name, area);
+        window.focus();
+    }
+}
+
+/// The X11 server's clock, by which a window manager tells whether a new window may take the keyboard.
+/// Zero elsewhere.
+pub fn input_time() -> u32 {
+    #[cfg(target_os = "linux")]
+    return os::input_time();
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
+/// Whether this is a Wayland session: no windows at chosen places, no global shortcuts, no pointer.
+/// Quick.
+pub fn is_wayland() -> bool {
+    os::is_wayland()
+}
+
+// ---- Clipboard
+
+/// Puts `clip` on the clipboard, and returns once it is there. On Linux this process then serves it, so
+/// it is gone when the process ends: see [`wait_until_replaced`].
+pub fn copy(clip: &Clip) -> Result<()> {
+    os::copy(clip)
+}
+
+/// Waits until another app replaces what [`copy`] put on the clipboard. At once where copies outlive
+/// the process (Windows, macOS).
+pub fn wait_until_replaced() {
+    os::wait_until_replaced();
+}
+
+/// The image on the clipboard, if there is one.
+pub fn paste_image() -> Result<Option<Image>> {
+    os::paste_image()
+}
+
+// ---- Shell
+
+/// Shows a short notification titled "Enquadre". It outlives this process.
+pub fn notify(message: &str) -> Result<()> {
+    os::notify(message)
+}
+
+pub fn starts_at_login() -> bool {
+    os::starts_at_login()
+}
+
+pub fn set_start_at_login(on: bool) -> Result<()> {
+    os::set_start_at_login(on)
+}
+
+/// Shows a file selected in the file manager, or its folder where that is all there is.
+pub fn reveal(path: &Path) -> Result<()> {
+    os::reveal(path)
+}
+
+/// Opens an `https://` address in the browser, for processes without a window. A handler has
+/// `tx.open_url`.
+pub fn open_url(url: &str) -> Result<()> {
+    if !url.starts_with("https://") {
+        return Err(Error::Unsupported);
+    }
+    os::open(url.as_ref())
+}
+
+/// Windows: draws this process's native menus dark, like the app's windows. Once the app runs; quick. Does
+/// nothing elsewhere.
+pub fn dark_menus() {
+    #[cfg(windows)]
+    os::dark_menus();
+}
+
+/// macOS: shows or hides this process's Dock icon, and lets its windows be minimized only with one.
+/// On the main thread, once the windows are open and after each change; `AppHandle::set_dock_icon`
+/// alone leaves the windows as they are. Does nothing elsewhere.
+pub fn show_dock_icon(show: bool) {
+    #[cfg(target_os = "macos")]
+    os::show_dock_icon(show);
+    #[cfg(not(target_os = "macos"))]
+    let _ = show;
+}
+
+/// Tells the app's other processes that the Dock icon setting was saved.
+pub fn dock_icon_changed() {
+    #[cfg(target_os = "macos")]
+    os::dock_icon_changed();
+}
+
+/// Calls `f` after another process, or this one, has saved it. Once per process, on the main thread;
+/// `f` should only post to the app.
+pub fn on_dock_icon_change(f: impl Fn() + Send + Sync + 'static) {
+    #[cfg(target_os = "macos")]
+    os::on_dock_icon_change(f);
+    #[cfg(not(target_os = "macos"))]
+    drop(f);
+}
+
+/// The command to bind in the desktop's keyboard settings. `None` where the tray has shortcuts of its
+/// own or this copy can't be started by path.
+pub fn desktop_command(trigger: Trigger) -> Option<String> {
+    os::desktop_command(trigger)
+}
+
+// ---- Media
+
+/// Reads the text in `image` with the system's engine (on Linux, `tesseract`), line by line. The image
+/// already has the size the core's `ocr_size` asks for.
+pub fn recognize(image: &Image) -> Result<Vec<String>> {
+    os::recognize(image)
+}
+
+/// Plays a 48 kHz 16-bit stereo WAV. Answers how long it goes on in the background, or `None` when it has
+/// already ended.
+pub fn play(wav: &[u8]) -> Result<Option<Duration>> {
+    os::play(wav)
+}
+
+// ---- Processes and time
+
+/// This program, to start it again.
+pub fn executable() -> io::Result<PathBuf> {
+    let path = std::env::current_exe()?;
+    // What Linux says once a package manager has put a new version there.
+    let replaced = path.to_str().and_then(|path| path.strip_suffix(" (deleted)")).map(PathBuf::from).filter(|path| path.exists());
+    Ok(replaced.unwrap_or(path))
+}
+
+/// Waits up to 15 seconds for a process to end, so an updated copy can take its place.
+pub fn wait_for_pid(pid: u32) {
+    if pid != 0 && pid != std::process::id() {
+        os::wait_for_pid(pid, Duration::from_secs(15));
+    }
+}
+
+/// The time on the wall, for file names.
+pub fn local_time() -> Option<LocalTime> {
+    os::local_time()
+}

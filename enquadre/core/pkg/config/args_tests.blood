@@ -43,7 +43,7 @@ priv fn command_for(platform: Platform, args: Vec<str>) -> Command { launch(plat
 priv fn at(index: u64) -> Argument { Argument { index } }
 
 test "roles on macOS and Linux" {
-    for p in [Platform.Macos, .Linux] {
+    for p in [Platform.Windows, .Macos, .Linux] {
         assert launch(p, []) == Launch { debug: .Off, wait_pid: .None, command: .Tray, role: "tray" }
         assert launch(p, ["--debug", "--wait-pid", "7", "shot.png"]) == Launch { debug: .Default, wait_pid: .Some(7), command: .File(at(3)), role: "file" }
         assert command_for(p, ["--"]) is .Tray && command_for(p, ["--", "--save"]) == .File(at(1))
@@ -62,15 +62,15 @@ test "roles on macOS and Linux" {
     assert command_for(.Macos, ["--hold-clipboard"]) == .File(at(0))
 }
 
-test "Windows has only the window roles" {
+test "every system has the same roles" {
     for p in [Platform.Windows, .Macos, .Linux] {
         assert command_for(p, ["--editor"]) is .Editor && command_for(p, ["--capture-editor"]) is .CaptureEditor
         assert command_for(p, ["--settings"]) is .Settings && command_for(p, ["--welcome"]) is .Welcome
         assert launch(p, ["--capture-editor"]).role == "editor"
     }
-    for arg in ["--capture", "--save", "--open", "--version", "--countdown", "--preview", "--hold-clipboard"] {
-        assert launch(.Windows, ["$arg"]).command == .File(at(0)) && launch(.Windows, ["$arg"]).role == "file"
-    }
+    assert command_for(.Windows, ["--capture", "--save"]) == .Capture(.Save)
+    assert command_for(.Windows, ["--save"]) is .Save && command_for(.Windows, ["--open"]) is .Open
+    assert command_for(.Windows, ["--hold-clipboard"]) == .File(at(0))
 }
 
 test "the desktop command quotes portable installations" {

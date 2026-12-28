@@ -575,6 +575,15 @@ mod tests {
         assert!(frame.chunks(4).all(|p| p[3] == 255));
     }
 
+    /// The app takes the screenshot on one thread and shows it on another.
+    #[test]
+    fn a_session_moves_to_another_thread() {
+        let mut s = std::thread::spawn(|| session(Options::default()).0).join().unwrap();
+        assert!(s.pointer(0, Pointer::Move, 60, 80).unwrap().redraw);
+        assert_eq!(s.state().unwrap().live, Some(Rect::new(30, 40, 130, 120)));
+        assert!(s.render(0, true, &mut vec![0; 400 * 300 * 4]).unwrap().is_some());
+    }
+
     #[test]
     fn keys_tell_what_to_save_and_copy() {
         let (mut s, pixels) = session(Options::default());

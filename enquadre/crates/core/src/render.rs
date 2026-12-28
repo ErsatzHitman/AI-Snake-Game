@@ -53,6 +53,11 @@ unsafe extern "C" {
         sink: Sink, context: *mut c_void,
     ) -> bool;
     fn enq_render_decode(file: *const u8, len: usize, sink: Sink, context: *mut c_void) -> u64;
+    fn enq_render_decode_dib(dib: *const u8, len: usize, sink: Sink, context: *mut c_void) -> u64;
+    fn enq_render_resized(
+        width: u32, height: u32, pixels: *const u8, len: usize, to_width: u32, to_height: u32,
+        sink: Sink, context: *mut c_void,
+    ) -> u64;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,6 +318,19 @@ pub fn decode(file: &[u8]) -> Result<Option<Image>, Trap> {
     image(|sink, context| unsafe { enq_render_decode(file.as_ptr(), file.len(), sink, context) })
 }
 
+/// Reads a Windows clipboard bitmap (CF_DIB): a BMP file without its file header.
+pub fn decode_dib(dib: &[u8]) -> Result<Option<Image>, Trap> {
+    image(|sink, context| unsafe { enq_render_decode_dib(dib.as_ptr(), dib.len(), sink, context) })
+}
+
+/// The picture at another size. `None` when a side would be 0 or it would be too large.
+pub fn resized(image: &Image, width: u32, height: u32) -> Result<Option<Image>, Trap> {
+    let pixels = &image.pixels;
+    self::image(|sink, context| unsafe {
+        enq_render_resized(image.width, image.height, pixels.as_ptr(), pixels.len(), width, height, sink, context)
+    })
+}
+
 fn json(value: &impl Serialize) -> Vec<u8> {
     serde_json::to_vec(value).expect("render values serialize")
 }
@@ -325,7 +343,7 @@ fn value<T: DeserializeOwned>(f: impl FnOnce(Sink, *mut c_void) -> bool) -> Resu
 
 fn image(f: impl FnOnce(Sink, *mut c_void) -> u64) -> Result<Option<Image>, Trap> {
     let (size, pixels) = collected(f)?;
-    Ok((size != 0).then(|| Image { width: (size >> 32) as u32, height: size as u32, pixels }))
+    Ok((size != 0).then_some(Image { width: (size >> 32) as u32, height: size as u32, pixels }))
 }
 
 #[cfg(test)]
@@ -440,7 +458,7 @@ mod tests {
         job.document.shapes[0].size = 4.;
         assert!(r.missing_text(&job, false).unwrap().unwrap().is_empty());
         let out = r.compose(&white(40, 40), 40, 40, &job).unwrap().unwrap();
-        let red = out.pixels.chunks_exact(4).filter(|p| *p == [230, 40, 50, 255]).count();
+        let red = out.pixels.as_chunks::<4>().0.iter().filter(|p| **p == [230, 40, 50, 255]).count();
         assert_eq!(red, 12);
     }
 
@@ -454,6 +472,9 @@ mod tests {
         let jpeg = encode(6, 4, &[0; 96], Format::Jpeg, 90).unwrap().unwrap();
         assert!(decode(&jpeg).unwrap().unwrap().pixels.iter().all(|v| *v > 250), "clear pixels flatten onto white");
         assert_eq!(decode(b"not an image").unwrap(), None);
+        assert_eq!(decode_dib(b"not a bitmap").unwrap(), None);
+        let small = resized(&Image { width: 6, height: 4, pixels: pixels.clone() }, 3, 2).unwrap().unwrap();
+        assert_eq!((small.width, small.height, small.pixels.len()), (3, 2, 24));
         assert_eq!(encode(6, 5, &pixels, Format::Png, 90).unwrap(), None);
     }
 

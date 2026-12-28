@@ -472,7 +472,7 @@ test "the star reminder shows once, when nothing is going on" {
     let v = run_at(mut s, 32_500, .Tick)
     assert v.star && v.wake == .None
     let v = run_at(mut s, 33_000, .Act(.StarGitHub))
-    assert !v.star && v.effects == [.OpenUrl("https://github.com/Microck/enquadre"), .AnswerStar]
+    assert !v.star && v.effects == [.OpenRepository, .AnswerStar]
     assert run_at(mut s, 99_000, .Tick).star == false
     // Closing the window while it shows answers it.
     s.star_showing = true

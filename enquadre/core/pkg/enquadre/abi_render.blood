@@ -261,6 +261,39 @@ pub fn render_read(
     render_size(out.w, out.h)
 }
 
+/// Reads a Windows clipboard bitmap (CF_DIB) and emits its pixels.
+@export("enq_render_decode_dib")
+pub fn render_read_dib(
+    dib: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> u64 {
+    let .Ok(out) = try render.decode_dib(dib) else { return 0 }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, out.pixels) }
+    }
+    render_size(out.w, out.h)
+}
+
+/// Emits the picture at another size.
+@export("enq_render_resized")
+pub fn render_resized(
+    width: u32,
+    height: u32,
+    pixels: [u8],
+    to_width: u32,
+    to_height: u32,
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> u64 {
+    if !render.is_image(width, height, pixels) { return 0 }
+    let .Ok(out) = try render.resized(width, height, pixels, to_width, to_height) else { return 0 }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, out.pixels) }
+    }
+    render_size(out.w, out.h)
+}
+
 priv fn render_size(w: u32, h: u32) -> u64 { (w.to_u64() << 32) | h.to_u64() }
 
 priv fn render_decode<T: std.Json>(json: [u8]) -> Option<T> {

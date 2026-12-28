@@ -21,8 +21,8 @@ pub fn probe_push(
 ) -> bool {
     let .Some(p) = std.hot.try_box_take<Probe>(handle) else { return false }
     defer { std.hot.box_put<Probe>(handle, move p) }
-    let text = std.text.from_utf8_slice(json) catch { _ => return false }
-    let point = std.json.decode<model.Pt>(text) catch { _ => return false }
+    let text = std.text.from_utf8_slice(json) catch { std.Malformed { .. } => return false }
+    let .Some(point) = (try std.json.decode<model.Pt>(text)).ok() else { return false }
     p.trail.push(point)
     provide { std.Unsafe } {
         provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(p.trail))) }

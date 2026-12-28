@@ -275,7 +275,8 @@ pub enum Effect {
     ReadText { request: u64, engine: OcrEngine, download: bool },
     /// Put `text` on the clipboard, then send [`Command::Confirm`] with `done` or `failed`.
     CopyText { text: String, done: String, failed: String },
-    OpenUrl { url: String },
+    /// Open the project's page, whose address belongs to the build.
+    OpenRepository,
     SetQuality { quality: u8 },
     SetOcrEngine { engine: OcrEngine },
     /// Add one to the stored count of copies and saves.

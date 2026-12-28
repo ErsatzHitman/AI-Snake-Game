@@ -30,6 +30,46 @@ test "only the formats the app opens are read" {
     assert !opens([])
 }
 
+/// A two-pixel clipboard bitmap: its header's fields, then its colors or channel masks, then its row.
+priv fn dib(bits: u32, compression: u32, colors: u32, words: [u32], row: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let fields: Vec<u32> = [40, 2, 1, 1 | (bits << 16), compression, 0, 0, 0, colors, 0]
+    fields.append_move(words.to_vec())
+    for field in fields {
+        for shift in [0u32, 8, 16, 24] { out.push((field >> shift).to_u8()) }
+    }
+    out.push_bytes(row)
+    out
+}
+
+test "clipboard bitmaps use their palette or channel masks" {
+    let red_green: [u8; 8] = [255, 0, 0, 255, 0, 255, 0, 255]
+    assert decode_dib(dib(1, 0, 2, [0x00ff0000, 0x0000ff00], [0x40, 0, 0, 0]))?.pixels == red_green
+    assert decode_dib(dib(1, 0, 0, [0x00ff0000, 0x0000ff00], [0x40, 0, 0, 0]))?.pixels == red_green
+    assert decode_dib(dib(16, 3, 0, [0xf800, 0x07e0, 0x001f], [0, 0xf8, 0xe0, 0x07]))?.pixels == red_green
+    assert decode_dib(dib(32, 0, 0, [], [0, 0, 255, 0, 0, 255, 0, 0]))?.pixels == red_green
+    assert (try decode_dib(dib(32, 0, 0, [], [0, 0, 255, 0]))).ok() is .None
+    assert (try decode_dib([])).ok() is .None
+}
+
+test "a clear clipboard bitmap is an opaque one" {
+    // A 124-byte header with an alpha channel, as browsers write it.
+    let bitmap = dib(32, 3, 0, [0x00ff0000, 0x0000ff00, 0x000000ff, 0xff000000], [])
+    bitmap[0] = 124
+    for _ in bitmap.len()..124 { bitmap.push(0) }
+    let half = bitmap.clone()
+    bitmap.push_bytes([0u8, 0, 255, 0, 0, 255, 0, 0])
+    half.push_bytes([0u8, 0, 255, 128, 0, 255, 0, 0])
+    assert decode_dib(bitmap)?.pixels == [255u8, 0, 0, 255, 0, 255, 0, 255]
+    assert decode_dib(half)?.pixels == [255u8, 0, 0, 128, 0, 255, 0, 0]
+}
+
+test "a picture is resized" {
+    let small = resized(40, 20, solid(40, 20).pixels, 20, 10)?
+    assert small.w == 20 && small.h == 10 && small.pixels == solid(20, 10).pixels
+    assert (try resized(4, 4, solid(4, 4).pixels, 0, 4)).ok() is .None
+}
+
 priv fn opens(file: [u8]) -> bool { (try decode(file)).ok().is_some() }
 
 test "damaged files are errors" (seed: u64) {

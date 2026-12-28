@@ -10,6 +10,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", core.join("workspace.blood").display());
     println!("cargo:rerun-if-env-changed=BLOOD");
     println!("cargo:rerun-if-env-changed=BLOOD_CPU");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    println!("cargo:rerun-if-env-changed=ENQUADRE_SKIP_CORE");
 
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
@@ -39,7 +41,12 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib={}=enquadre_core", if emit == "staticlib" { "static" } else { "dylib" });
+    // The app's build script puts a shared library beside the executable, and says where to look for it.
     println!("cargo:library={}", library.display());
+    if emit == "cdylib" && os == "macos" {
+        // For this crate's own tests: the library is named `@rpath/libenquadre_core.dylib`.
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", out.display());
+    }
     if os == "linux" {
         println!("cargo:rustc-link-lib=m");
     }

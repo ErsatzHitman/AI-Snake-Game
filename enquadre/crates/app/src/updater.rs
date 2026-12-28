@@ -1,0 +1,307 @@
+//! Release checks and in-place updates. The core decides; this does what it asks: requests through the
+//! system's own HTTPS (WinHTTP, else `curl`), files, programs and the talk between Settings and the tray.
+//!
+//! Without the addresses of `site::updates` nothing here goes anywhere, and `is_on` says so. Everything
+//! that isn't said to be quick blocks: call it on a worker thread.
+//!
+//! What the tray does with it:
+//! 1. At the start, once it holds `tray.lock`: [`clean_up`], [`serve`] and [`check_in_background`].
+//! 2. For an update, from its menu or from [`serve`]: [`install`], take its icon away, [`Installed::launch`],
+//!    answer the request, [`stop_serving`], then exit through `output::finish`.
+
+use crate::{log, output, platform, site, store};
+use enquadre_core::update::{
+    self, Checker, Config, InstallContext, InstallInfo, InstallMethod, Installer, Launch, POLL_INTERVAL, Platform, Poll, Release, STARTUP_DELAY, Site, Version,
+};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::OnceLock,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+mod ipc;
+mod net;
+mod steps;
+
+pub use ipc::{Request, ask_tray, serve, stop_serving};
+pub use net::has_transport;
+use steps::Lock;
+
+fn config() -> &'static Config {
+    static CONFIG: OnceLock<Config> = OnceLock::new();
+    CONFIG.get_or_init(site::updates)
+}
+
+/// Whether this build knows where updates come from. Quick.
+pub fn is_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| log::answer(config().is_enabled()).unwrap_or(false))
+}
+
+/// Whether this copy looks for updates by itself: they are configured, and no package manager brings
+/// them. The tray shows its update item if so. Quick.
+pub fn checks() -> bool {
+    is_on() && !install_info().is_managed
+}
+
+/// How this copy was installed, found once. Quick.
+pub fn install_info() -> &'static InstallInfo {
+    static INFO: OnceLock<InstallInfo> = OnceLock::new();
+    INFO.get_or_init(|| {
+        let cask = cfg!(target_os = "macos") && {
+            let probes = log::answer(update::cask_probes(&var("HOMEBREW_PREFIX"), site::VERSION)).unwrap_or_default();
+            probes.iter().any(|probe| Path::new(&probe.dir).is_dir() && !Path::new(&probe.app).exists())
+        };
+        let found = InstallContext {
+            flatpak_id: var("FLATPAK_ID"),
+            flatpak_info_exists: cfg!(target_os = "linux") && Path::new("/.flatpak-info").exists(),
+            snap: var("SNAP"),
+            appimage: var("APPIMAGE"),
+            scoop: var("SCOOP"),
+            scoop_global: var("SCOOP_GLOBAL"),
+            home: var("HOME"),
+            homebrew_cask_present: cask,
+        };
+        let exe = platform::executable().map(|exe| exe.canonicalize().unwrap_or(exe)).unwrap_or_default();
+        log::answer(update::install_info(Platform::current(), &exe.to_string_lossy(), &found)).unwrap_or(InstallInfo {
+            method: InstallMethod::DistroPackage,
+            is_managed: true,
+            manager_name: None,
+            upgrade_command: None,
+        })
+    })
+}
+
+/// An environment variable, empty if unset.
+fn var(name: &str) -> String {
+    env::var_os(name).map(|value| value.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn agent() -> String {
+    format!("{}/{}", site::NAME, site::VERSION)
+}
+
+fn current() -> Result<Version, String> {
+    let version = Version::parse(site::VERSION).map_err(|trap| trap.to_string())?;
+    version.ok_or_else(|| "This build has no valid version.".to_owned())
+}
+
+fn this_copy() -> Site {
+    let exe = platform::executable().unwrap_or_default();
+    Site {
+        platform: Platform::current(),
+        cpu: env::consts::ARCH.into(),
+        method: install_info().method,
+        has_uninstaller: exe.parent().is_some_and(|folder| folder.join("Uninstall.exe").is_file()),
+        exe: text(&exe),
+        appimage: var("APPIMAGE"),
+        updates_dir: text(&updates_folder()),
+        system_root: var("SystemRoot"),
+        home: var("HOME"),
+        temp_dir: text(&env::temp_dir()),
+        agent: agent(),
+        pid: std::process::id(),
+    }
+}
+
+fn updates_folder() -> PathBuf {
+    store::file("updates")
+}
+
+// ---- Checks
+
+/// The `update-check` file: when the last check was, so any process starting later knows.
+fn read_last_check() -> String {
+    fs::read_to_string(store::file("update-check")).unwrap_or_default()
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn write_last_check(file: &Path, secs: u64) -> io::Result<()> {
+    use io::Write;
+    let folder = file.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(folder)?;
+    let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+    writeln!(temp, "{secs}")?;
+    temp.persist(file)?;
+    Ok(())
+}
+
+/// Asks the server for a newer release. `None` when this is the newest.
+pub fn check() -> Result<Option<Release>, String> {
+    let span = log::span("update.check");
+    let result = (|| {
+        let request = config().manifest_request(Platform::current(), &agent()).map_err(|trap| trap.to_string())?;
+        let manifest = net::manifest(&request.ok_or("Updates are not set up in this build.")?)?;
+        let release = config().evaluate(&current()?, &manifest).map_err(|error| error.to_string())?;
+        let _ = write_last_check(&store::file("update-check"), now());
+        Ok(release)
+    })();
+    span.finish_with(|| format!("ok={}", result.is_ok()));
+    result
+}
+
+/// Whether [`install`] can put `release` in this copy's place. If not, offer its page. Quick.
+pub fn can_install(release: &Release) -> bool {
+    has_transport() && log::answer(release.can_install(config(), &this_copy())).unwrap_or(false)
+}
+
+/// Checks once a day for as long as the process runs, if the settings allow it, and hands each newer
+/// release to `found` once. Returns at once.
+pub fn check_in_background(found: impl Fn(Release) + Send + 'static) {
+    if !log::answer(config().checks_in_background(install_info().method)).unwrap_or(false) {
+        return;
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(STARTUP_DELAY);
+        let Some(mut checker) = log::answer(Checker::new(&read_last_check())) else { return };
+        loop {
+            let now = now();
+            let poll = checker.poll(has_transport(), store::load().check_updates, &read_last_check(), now);
+            match log::answer(poll).unwrap_or(Poll::Sleep) {
+                Poll::Sleep => {}
+                Poll::LogMissingTransport => eprintln!("Update checks require curl; waiting until curl is available."),
+                Poll::Check => {
+                    // Before the request, so failures wait a day too.
+                    let _ = write_last_check(&store::file("update-check"), now);
+                    if let Ok(Some(release)) = check()
+                        && log::answer(checker.announce(&release.version)).unwrap_or(false)
+                    {
+                        found(release);
+                    }
+                }
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    });
+}
+
+/// Opens a release's page in the browser; the page of all releases for an address outside it.
+pub fn open_release_page(url: &str) {
+    let page = log::answer(config().safe_release_url(url)).unwrap_or_default();
+    output::start(move || {
+        if let Err(error) = platform::open_url(&page) {
+            eprintln!("Could not open the release page: {error}");
+        }
+    });
+}
+
+// ---- Installing
+
+/// An update that is in place, or an installer that is ready. It keeps other processes from updating.
+pub struct Installed {
+    launch: Launch,
+    lock: Option<Lock>,
+}
+
+impl Installed {
+    /// Starts the new build, which waits for this process to exit: do that next. The update lock then
+    /// stays until the exit.
+    pub fn launch(self) -> Result<(), String> {
+        let launch = &self.launch;
+        let mut command = Command::new(&launch.program);
+        command.args(&launch.args);
+        #[cfg(windows)]
+        if !launch.raw_arg.is_empty() {
+            std::os::windows::process::CommandExt::raw_arg(&mut command, &launch.raw_arg);
+        }
+        for name in &launch.env_remove {
+            command.env_remove(name);
+        }
+        command.spawn().map_err(|error| format!("{}: {error}", launch.error))?;
+        std::mem::forget(self.lock);
+        Ok(())
+    }
+}
+
+/// Downloads, verifies and puts `release` in this copy's place. On an error this copy is as it was.
+pub fn install(release: &Release) -> Result<Installed, String> {
+    let span = log::span("update.install");
+    let installer = current().and_then(|current| Installer::new(config(), &current, release, &this_copy()).map_err(|trap| trap.to_string()));
+    let result = installer.and_then(|installer| steps::run(installer, &store::file("update.lock"), &net::download));
+    span.finish_with(|| format!("{} ok={}", release.version, result.is_ok()));
+    result
+}
+
+/// Deletes what an update left behind, unless one is running.
+pub fn clean_up() {
+    let Ok(_lock) = Lock::take(&store::file("update.lock")) else { return };
+    clear_folder(&updates_folder());
+    #[cfg(windows)]
+    if let Ok(exe) = platform::executable() {
+        for file in [exe.with_file_name("enquadre_core.dll"), exe.with_file_name("vcruntime140.dll"), exe] {
+            let mut old = file.into_os_string();
+            old.push(".old");
+            let _ = fs::remove_file(old);
+        }
+    }
+}
+
+fn clear_folder(folder: &Path) {
+    let Ok(entries) = fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        let age = entry.metadata().and_then(|data| data.modified()).ok().and_then(|time| time.elapsed().ok());
+        // An answer the closing Settings window may still have to read.
+        if log::answer(update::keeps_leftover(&entry.file_name().to_string_lossy(), age)).unwrap_or(false) {
+            continue;
+        }
+        let path = entry.path();
+        let _ = if entry.file_type().is_ok_and(|kind| kind.is_dir()) { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+    }
+    // Only when nothing is left in it.
+    let _ = fs::remove_dir(folder);
+}
+
+/// The most a tray takes for an update before Settings stops waiting for its answer.
+const ANSWER_LIMIT: Duration = Duration::from_secs(360);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_build_has_no_updates() {
+        if is_on() {
+            return;
+        }
+        assert!(!checks());
+        assert_eq!(check().unwrap_err(), "Updates are not set up in this build.");
+        let release = Release { version: Version::parse("9.0.0").unwrap().unwrap(), url: "https://example.com/x".into(), manifest: None };
+        assert!(!can_install(&release));
+        check_in_background(|_| panic!("nothing to find"));
+        assert_eq!(config().safe_release_url(&release.url).unwrap(), "");
+    }
+
+    #[test]
+    fn the_last_check_is_written_whole() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("deep/update-check");
+        write_last_check(&file, 1_700_000_123).unwrap();
+        write_last_check(&file, 1_700_090_000).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "1700090000\n");
+        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn leftovers_go_but_fresh_answers_stay() {
+        let folder = tempfile::tempdir().unwrap();
+        let updates = folder.path().join("updates");
+        fs::create_dir_all(updates.join("stage/deep")).unwrap();
+        fs::write(updates.join("Setup.exe"), "x").unwrap();
+        fs::write(updates.join("reply-1-2.json"), "{}").unwrap();
+        clear_folder(&updates);
+        let left: Vec<_> = fs::read_dir(&updates).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, ["reply-1-2.json"]);
+        fs::remove_file(updates.join("reply-1-2.json")).unwrap();
+        clear_folder(&updates);
+        assert!(!updates.exists());
+    }
+}

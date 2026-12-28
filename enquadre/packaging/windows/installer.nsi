@@ -1,6 +1,6 @@
 ; Per-user installer for Enquadre (no admin rights), built by the release workflow:
-;   makensis -DVERSION=<x.y.z> -DARCH=<x64|arm64> -DEXE=<Enquadre.exe> -DLICENSE=<LICENSE> -DICON=<enquadre.ico> -DOUTPUT=<Setup.exe> installer.nsi
-; The portable zip holds the same Enquadre.exe; settings live in %LOCALAPPDATA%\Enquadre either way
+;   makensis -DVERSION=<x.y.z> -DARCH=<x64|arm64> -DEXE=<Enquadre.exe> -DCORE=<enquadre_core.dll> -DRUNTIME=<vcruntime140.dll> -DLICENSE=<LICENSE> -DICON=<enquadre.ico> -DOUTPUT=<Setup.exe> installer.nsi
+; The portable zip holds the same Enquadre.exe and DLLs; settings live in %LOCALAPPDATA%\Enquadre either way
 ; and are kept on uninstall.
 Unicode true
 !include "MUI2.nsh"
@@ -65,13 +65,16 @@ Section "Enquadre"
   !insertmacro StopEnquadre
   SetOutPath "$INSTDIR"
   File "/oname=Enquadre.exe" "${EXE}"
+  File "/oname=enquadre_core.dll" "${CORE}"
+  File "/oname=vcruntime140.dll" "${RUNTIME}"
   File "/oname=LICENSE.txt" "${LICENSE}"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Enquadre.lnk" "$INSTDIR\Enquadre.exe"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Enquadre"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "Microck"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "https://enquadre.micr.dev"
+  !ifdef WEBSITE
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "${WEBSITE}"
+  !endif
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\Enquadre.exe"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -91,6 +94,8 @@ Section "Uninstall"
   SetRegView 64
   !insertmacro StopEnquadre
   Delete "$INSTDIR\Enquadre.exe"
+  Delete "$INSTDIR\enquadre_core.dll"
+  Delete "$INSTDIR\vcruntime140.dll"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

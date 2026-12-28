@@ -229,7 +229,8 @@ pub enum Effect {
     ReadText { request: u64, engine: OcrEngine, download: bool }
     /// Put `text` on the clipboard, then send [[Command.Confirm]] with `done` or `failed`.
     CopyText { text: str, done: str, failed: str }
-    OpenUrl { url: str }
+    /// Open the project's page. Its address belongs to the build, not to the core.
+    OpenRepository
     SetQuality { quality: u8 }
     SetOcrEngine { engine: OcrEngine }
     /// Add one to the stored count of copies and saves.

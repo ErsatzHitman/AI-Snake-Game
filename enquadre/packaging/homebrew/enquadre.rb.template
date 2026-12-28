@@ -5,12 +5,12 @@ cask "enquadre" do
   sha256 arm:   "@SHA256_MACOS_ARM64@",
          intel: "@SHA256_MACOS_X64@"
 
-  url "https://github.com/Microck/enquadre/releases/download/v#{version}/enquadre-#{version}-macos-#{arch}.dmg"
+  url "@REPOSITORY_URL@/releases/download/v#{version}/enquadre-#{version}-macos-#{arch}.dmg"
   name "Enquadre"
-  desc "Lightweight screenshot tool: select, annotate, copy"
-  homepage "https://enquadre.micr.dev"
+  desc "Offline screenshot tool: select, annotate, copy"
+  homepage "@WEBSITE_URL@"
 
-  depends_on macos: ">= :monterey"
+  depends_on macos: ">= :sonoma"
 
   app "Enquadre.app"
 

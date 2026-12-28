@@ -25,3 +25,53 @@ enquadre is a port of [Microck/enquadre](https://github.com/Microck/enquadre) (A
 - **State stays in Blood.** A stateful object is a `std.hot` box behind a `u64` handle. Rust owns the handle and frees it on drop.
 - **JSON for commands and state, raw slices for pixels.** Pixels are straight RGBA8, row by row, top first, with no padding.
 - **A trap is a bug.** Exports return a value for bad input instead of trapping. `Trap` in Rust only reports what slipped through.
+
+## Processes
+
+The app is one executable with one process per role. The core reads the command line, `crates/app/src/main.rs` starts the role:
+
+| Command | Role |
+|---|---|
+| `Enquadre` | The tray: menu, global shortcuts, clipboard, sounds, update checks. A second one leaves at once |
+| `--capture` | One capture, with `--copy` or `--save` to finish on mouse release. Started by the tray, or by the desktop on Wayland |
+| `--countdown N` | The seconds left before a delayed capture |
+| `--editor`, `--capture-editor` | An editor for the image on its standard input. The second is started early, while the area is being selected, and waits |
+| `--open`, a file name | An editor for a file, after a dialog or directly |
+| `--save` | The save dialog for the image on its standard input |
+| `--settings`, `--welcome` | The Settings window and the first-launch window |
+| `--hold-clipboard` | Linux: serves a text until another app copies |
+
+- **Children report to the tray.** They inherit a pipe (`report.rs`) and send copies, finished saves, sounds and the selected area through it. The tray does what outlives a window. Without a tray, the process does it itself; on Linux it then stays until another app copies.
+- **Settings are one text file.** Every process reads it when it needs it and writes it under a lock (`store.rs`). The tray takes new shortcuts and refreshes its menu when a window it opened closes, not when the file is edited by hand.
+- **One capture at a time.** The process that captures holds `capture.lock`.
+
+## The app crate
+
+| Module in `crates/app/src` | Holds |
+|---|---|
+| `tray.rs`, `shortcuts.rs`, `child.rs`, `report.rs` | The coordinator, the shortcuts, starting processes and listening to them |
+| `capture/` | The screenshot, the selection and its windows, painted by the processor so that they show at once |
+| `editor/` | The editor window: `session.rs` hands events to the core, `painter.rs` composes off the UI thread, `stage.rs`, `chrome.rs` and `panels.rs` draw |
+| `settings_ui/`, `update_ui.rs`, `welcome.rs`, `countdown.rs` | The other windows |
+| `output.rs`, `files.rs`, `sound.rs` | What happens to a finished image |
+| `dialog.rs` | The desktop's open, save and folder dialogs. Linux needs a desktop portal for them |
+| `platform/` | What only the OS can do. `mod.rs` lists it, and each system has the same functions |
+| `updater/` | Runs the steps of the core's installer: requests, files, programs |
+| `site.rs` | Links, app id and update key from build-time variables. All are empty by default |
+
+Work that takes long runs on its own thread and `output::finish` waits for it before the process ends. A file lock goes through `store::Locked`: it unlocks on drop, because a child that is just starting still has a copy of the open file.
+
+On X11 the capture window belongs to no window manager and has no background, so the screen stays as it is until the first frame.
+
+## Tests
+
+| Where | What |
+|---|---|
+| `core/pkg/*/*_tests.blood` | The logic |
+| `crates/tear` | The core against generated input |
+| `crates/app` | Windows without a screen (Rune's headless runtime), files, processes, updates in a temporary folder |
+| `scripts/e2e-x11.sh` | The real program on a private X11 screen: captures, editor, tray and Settings, checked pixel by pixel in half a minute |
+
+`ENQUADRE_TRACE=1` prints when each step of a capture happened, in microseconds. The end-to-end script waits for those lines.
+
+Windows and macOS code can be checked from Linux without the core: `ENQUADRE_SKIP_CORE=1 cargo clippy --all-targets --target x86_64-pc-windows-msvc -p enquadre`. Nothing has run on either system yet, and nothing on a Wayland compositor.

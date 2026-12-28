@@ -129,8 +129,6 @@ priv fn command_of(platform: Platform, args: Vec<str>, rest: Vec<u64>) -> Comman
         "--capture-editor" => .CaptureEditor
         "--settings" => .Settings
         "--welcome" => .Welcome
-        // Windows captures in the tray process, so the rest are file names there.
-        _ if platform is .Windows => file
         "--version" => .Version
         "--capture" => .Capture(match next {
             "--copy" => .Copy

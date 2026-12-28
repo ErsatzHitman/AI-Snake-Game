@@ -92,6 +92,7 @@ priv struct Disk {
     bundle_id: str = "dev.example.enquadre"
     team: str = "TEAM1"
     needs_admin: bool = false
+    has_core: bool = true
 }
 
 priv fn disk_for(s: Site) -> Disk {
@@ -101,6 +102,8 @@ priv fn disk_for(s: Site) -> Disk {
     files.insert("/opt/enquadre/LICENSE", "old license")
     files.insert(r"D:\Tools\LICENSE.txt", "old license")
     files.insert(r"D:\Tools\Enquadre.exe.old", "older")
+    files.insert(r"D:\Tools\enquadre_core.dll", "old core")
+    files.insert(r"D:\Tools\vcruntime140.dll", "old runtime")
     Disk { files }
 }
 
@@ -128,6 +131,10 @@ priv fn run_program(mut d: Disk, program: str, args: Vec<str>, path_env: str) ->
             if program != r"C:\Windows\System32\tar.exe" { return exited(false) }
             put(mut d, "$last\\Enquadre.exe", "new")
             put(mut d, "$last\\LICENSE.txt", "new license")
+            if d.has_core {
+                put(mut d, "$last\\enquadre_core.dll", "new core")
+                put(mut d, "$last\\vcruntime140.dll", "new runtime")
+            }
         },
         "tar" => {
             if path_env != "/usr/bin:/bin" { return exited(false) }
@@ -310,15 +317,35 @@ test "swaps a portable Windows executable through a backup" {
     let d = disk_for(portable())
     let a = drive(mut d, portable())
     assert a is .Finish { launch } && launch.program == r"D:\Tools\Enquadre.exe" && launch.env_remove.is_empty()
-    assert log_of(d) == "lock stage download mkdir tar.exe inspect remove rename rename inspect inspect copy remove"
+    assert log_of(d) == "lock stage download mkdir tar.exe inspect inspect inspect remove inspect rename rename remove inspect rename rename remove inspect rename rename inspect inspect copy remove"
     assert read(d, r"D:\Tools\Enquadre.exe") == "new" && read(d, r"D:\Tools\Enquadre.exe.old") == "old"
+    assert read(d, r"D:\Tools\enquadre_core.dll") == "new core" && read(d, r"D:\Tools\enquadre_core.dll.old") == "old core"
+    assert read(d, r"D:\Tools\vcruntime140.dll") == "new runtime" && read(d, r"D:\Tools\vcruntime140.dll.old") == "old runtime"
     assert read(d, r"D:\Tools\LICENSE.txt") == "new license"
 }
 
-test "puts the portable executable back when the new one can't take its place" {
-    let d = Disk { fault_at: 8, ..disk_for(portable()) }
-    assert failure(drive(mut d, portable())) == "Could not put updated executable in place: boom"
-    assert read(d, r"D:\Tools\Enquadre.exe") == "old" && !has_leftovers(d)
+test "a portable copy without a runtime of its own gets one" {
+    let d = disk_for(portable())
+    let _ = d.files.remove(r"D:\Tools\vcruntime140.dll")
+    assert drive(mut d, portable()) is .Finish { .. }
+    assert read(d, r"D:\Tools\vcruntime140.dll") == "new runtime" && read(d, r"D:\Tools\Enquadre.exe") == "new"
+}
+
+test "a portable copy keeps its executable and library of one version when a swap fails" {
+    let placing = "Could not put updated executable in place: boom"
+    let moving = "Could not move current executable out of the way: boom"
+    for (at, is_placing) in [(10u64, false), (11u64, true), (14u64, false), (15u64, true), (18u64, false), (19u64, true)] {
+        let d = Disk { fault_at: at, ..disk_for(portable()) }
+        assert failure(drive(mut d, portable())) == (if is_placing { placing } else { moving })
+        assert read(d, r"D:\Tools\Enquadre.exe") == "old" && read(d, r"D:\Tools\enquadre_core.dll") == "old core"
+        assert read(d, r"D:\Tools\vcruntime140.dll") == "old runtime" && !has_leftovers(d)
+    }
+}
+
+test "a portable release without a library swaps only the executable" {
+    let d = Disk { has_core: false, ..disk_for(portable()) }
+    assert drive(mut d, portable()) is .Finish { .. }
+    assert read(d, r"D:\Tools\Enquadre.exe") == "new" && read(d, r"D:\Tools\enquadre_core.dll") == "old core"
 }
 
 test "hands a verified installer to NSIS" {

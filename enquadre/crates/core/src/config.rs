@@ -1194,7 +1194,7 @@ mod tests {
         assert_eq!(linux(&["--countdown", "9"]).command, Command::Countdown(9));
         assert_eq!(linux(&["--debug", "--", "--save"]).command, Command::File("--save".into()));
         assert_eq!(linux(&[]).command, Command::Tray);
-        assert_eq!(launch(Platform::Windows, &os(&["--save"])).unwrap().command, Command::File("--save".into()));
+        assert_eq!(launch(Platform::Windows, &os(&["--save"])).unwrap().command, Command::Save);
         let at = Installation { executable: Some("/opt/My App".into()), ..Installation::default() };
         assert_eq!(desktop_command(&at, Trigger::Save).unwrap().unwrap(), "'/opt/My App' --capture --save");
     }

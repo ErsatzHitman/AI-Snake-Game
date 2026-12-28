@@ -51,9 +51,9 @@ priv fn apply(mut s: Session, action: Action) {
             if !s.shortcuts { commit_composition(mut s) }
             s.shortcuts = !s.shortcuts
         }
-        .Repository => effect(mut s, .OpenUrl(REPOSITORY_URL.clone()))
+        .Repository => effect(mut s, .OpenRepository)
         .StarGitHub => {
-            effect(mut s, .OpenUrl(REPOSITORY_URL.clone()))
+            effect(mut s, .OpenRepository)
             answer_star(mut s)
         }
         .StarDismiss => answer_star(mut s)
