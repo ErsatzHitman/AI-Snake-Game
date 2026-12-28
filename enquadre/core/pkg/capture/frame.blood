@@ -263,18 +263,20 @@ priv fn compose(mut o: Output, sel: Selector, active: bool, buttons: Buttons) ->
     }
     if sel.live() is .Some(live) {
         // Sized for the display holding the area's top-left corner, where the badge goes.
-        let k = o.monitor_at(at(live.left, live.top)).scale
+        let on = o.monitor_at(at(live.left, live.top))
+        let k = on.scale
         scene.live = .Some(live)
         scene.line = std.num.max(k.round().to_i32(), 1)
         let key = BadgeKey { width: live.width(), height: live.height(), scale: k }
         if o.badge.key != .Some(key) {
             o.badge = Kept { key: .Some(key), sprite: badge(k, size_text(key.width, key.height)) }
         }
-        // The badge sits above the top-left corner, or inside it at the top of the screen.
+        // The badge sits above the top-left corner, or inside it at the top of the display. Beside a
+        // smaller display the image has parts that no one sees.
         let gap = (6.0 * k).to_i32()
         let above = live.top - scene.line - gap - o.badge.sprite.height
-        let x = std.num.max(std.num.min(live.left, o.width - o.badge.sprite.width), 0)
-        scene.badge = .Some(o.badge.sprite.rect_at(at(x, if above >= 0 { above } else { live.top + gap })))
+        let x = std.num.max(std.num.min(live.left, on.area.right - o.badge.sprite.width), on.area.left)
+        scene.badge = .Some(o.badge.sprite.rect_at(at(x, if above >= on.area.top { above } else { live.top + gap })))
     }
     if sel.selected {
         let area = sel.rect()
@@ -293,9 +295,11 @@ priv fn compose(mut o: Output, sel: Selector, active: bool, buttons: Buttons) ->
     scene
 }
 
-/// The magnifier below-right of the pointer, flipped near the edges, with its badge under it.
+/// The magnifier below-right of the pointer, flipped near the edges of its display, with its badge
+/// under it.
 priv fn place_loupe(mut o: Output, p: Point) -> Loupe {
-    let k = o.monitor_at(p).scale
+    let on = o.monitor_at(p)
+    let k = on.scale
     let key = LoupeKey { at: p, scale: k }
     if o.loupe.key != .Some(key) {
         o.loupe = Kept { key: .Some(key), sprite: loupe_badge(k, p, o.color_at(p)) }
@@ -304,8 +308,10 @@ priv fn place_loupe(mut o: Output, p: Point) -> Loupe {
     let side = SPAN * cell
     let gap = (20.0 * k).to_i32()
     let label = (48.0 * k).to_i32()
-    let x = if p.x + gap + side <= o.width { p.x + gap } else { p.x - gap - side }
-    let y = if p.y + gap + side + label <= o.height { p.y + gap } else { p.y - gap - side - label }
+    // The badge is a little wider than the square at some scales.
+    let wide = std.num.max(side, o.loupe.sprite.width)
+    let x = if p.x + gap + wide <= on.area.right { p.x + gap } else { p.x - gap - wide }
+    let y = if p.y + gap + side + label <= on.area.bottom { p.y + gap } else { p.y - gap - side - label }
     Loupe {
         at: p
         scale: k

@@ -61,6 +61,15 @@ impl Stage {
         Self { editor, desk, source: picture(width, height, 1), width, height, now: Duration::ZERO, view }
     }
 
+    /// Like [`Stage::new`], for an image that is never composed.
+    pub fn blank(width: u32, height: u32) -> Self {
+        let mut stage = Self::new(1, 1);
+        stage.editor = Editor::new(width, height, "", &settings(), Duration::ZERO).unwrap().unwrap();
+        (stage.width, stage.height) = (width, height);
+        stage.send(Command::Viewport { width: 4000., height: 4000., scale: 1. });
+        stage
+    }
+
     pub fn send(&mut self, command: Command) -> &View {
         self.view = self.editor.update(self.now, &command, &mut self.desk).unwrap().expect("a finite command");
         &self.view
@@ -76,7 +85,8 @@ impl Stage {
 
     /// The window position of a point of the shown image.
     pub fn on(&self, x: f32, y: f32) -> Pt {
-        pt(self.view.image.x + x * self.view.scale, self.view.image.y + y * self.view.scale)
+        let r = self.view.image;
+        pt(r.x + x * r.w / self.view.width as f32, r.y + y * r.h / self.view.height as f32)
     }
 
     pub fn drag(&mut self, from: Pt, to: Pt) -> &View {

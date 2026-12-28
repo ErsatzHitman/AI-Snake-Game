@@ -268,16 +268,17 @@ pub fn Selector.pointer_down(mut s: Selector, p: Point, button: Option<Action>) 
     .Redraw
 }
 
+/// Lights the button under the pointer. True if that changed.
+pub fn Selector.point(mut s: Selector, button: Option<Action>) -> bool {
+    if !s.selected || s.pressed.is_some() || s.right_pressed || s.hot == button { return false }
+    s.hot = button
+    true
+}
+
 /// The pointer moved to `p`; `button` as for [[Selector.pointer_down]].
 pub fn Selector.pointer_move(mut s: Selector, p: Point, button: Option<Action>) -> Response {
     if s.right_pressed { return .Ignored }
-    if s.selected {
-        if s.pressed.is_none() && s.hot != button {
-            s.hot = button
-            return .Redraw
-        }
-        return .Ignored
-    }
+    if s.selected { return if s.point(button) { .Redraw } else { .Ignored } }
     let p = clamped(s, p)
     if s.dragging {
         drag_to(mut s, p)

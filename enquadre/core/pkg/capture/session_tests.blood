@@ -117,6 +117,29 @@ test "the pointer runs the bar's buttons" {
     assert !s.crop(0, rect(500, 0, 900, 100), mut out)
 }
 
+test "the button under the pointer is lit whatever moved the bar" {
+    let s = Session.new(options())
+    s.add(solid(600, 400, 0x336699, .None))
+    s.pointer(0, .Down, at(100, 100))
+    s.pointer(0, .Up, at(500, 200))
+    let .Some(bar) = s.bar() else { assert false; return }
+    let on = at(bar.edit.left, bar.edit.top + 3)
+    s.pointer(0, .Move, on)
+    assert s.state().hot == .Some(.Edit)
+    // One nudge to the right leaves the pointer between two buttons, still on the bar.
+    let r = s.key(.Right, Mods.default())
+    assert r.on_bar && s.state().hot == .None
+    // A drag may end where the bar then shows.
+    let s = Session.new(Options { buttons: .IconOnly, toggles: Toggles.default(), ..options() })
+    let monitors: Vec<Monitor> = []
+    for area in [rect(0, 0, 1, 40), rect(1, 0, 60, 40)] { monitors.push(Monitor { area, work: area, scale: 1.0 }) }
+    s.add(Output.new(Vec.filled<u8>(60 * 40 * 4, 9), 60, 40, monitors, [], .None, DIM))
+    s.pointer(0, .Down, at(0, 0))
+    s.pointer(0, .Move, at(5, 4))
+    let r = s.pointer(0, .Up, at(5, 4))
+    assert r.on_bar && s.state().hot == .Some(.Copy)
+}
+
 test "an empty session takes any event" {
     let s = Session.new(options())
     assert s.pointer(0, .Down, at(1, 1)).response == .Ignored

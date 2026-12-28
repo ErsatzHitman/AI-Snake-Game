@@ -30,11 +30,22 @@ test "framed shapes draw what the original draws" {
 test "the drag backdrop draws what the original draws" {
     let .Some(a) = preview_backdrop(400, 300, frame_of(.Preset { index: 4 }, 64.0, 20.0, true)) else { fail std.NotFound {} }
     assert a.w == 160 && a.h == 120
-    assert hash(a.pixels) == 0x5531a56e02029842
+    assert hash(a.pixels) == 0x65787049cb91ddb7
     let .Some(b) = preview_backdrop(90, 120, frame_of(.None, 12.0, 99.0, true)) else { fail std.NotFound {} }
     assert hash(b.pixels) == 0xa06057f92db11075
     assert preview_backdrop(0, 5, no_frame()) is .None
     assert preview_backdrop(5, 5, frame_of(.None, -1.0, 0.0, true)) is .None
+}
+
+test "a shadow drawn small falls as far on the right as on the left" {
+    let r = renderer()?
+    let white = frame_of(.Solid { color: model.rgb(0xffffff) }, 170.0, 60.0, true)
+    let out = output(mut r, solid(73, 200), document([], white))?
+    for x in 0..out.w / 2 {
+        let left = at(out, x, 270) & 255
+        let right = at(out, out.w - 1 - x, 270) & 255
+        assert std.num.max(left, right) - std.num.min(left, right) <= 4
+    }
 }
 
 test "the drag shadow uses the finished frame's geometry" {

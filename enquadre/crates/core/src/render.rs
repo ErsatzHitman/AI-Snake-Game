@@ -153,6 +153,8 @@ pub struct HostGlyph {
     pub height: u32,
     /// Whether `pixels` holds straight RGBA (an emoji) instead of one coverage byte per pixel.
     pub color: bool,
+    /// Whether it belongs to text read from right to left, as in Hebrew and Arabic.
+    pub rtl: bool,
     pub pixels: Vec<u8>,
 }
 
@@ -265,9 +267,10 @@ impl Renderer {
             width: u32,
             height: u32,
             color: bool,
+            rtl: bool,
         }
         let glyphs = line.glyphs.iter().map(|g| Glyph {
-            index: g.index, x: g.x, y: g.y, left: g.left, top: g.top, width: g.width, height: g.height, color: g.color,
+            index: g.index, x: g.x, y: g.y, left: g.left, top: g.top, width: g.width, height: g.height, color: g.color, rtl: g.rtl,
         });
         let header = json(&Header { line: &line.line, size: line.size, width: line.width, glyphs: glyphs.collect() });
         let pixels: Vec<u8> = line.glyphs.iter().flat_map(|g| g.pixels.iter().copied()).collect();
@@ -449,7 +452,7 @@ mod tests {
         let text = "\u{5b57}";
         let missing = r.missing_lines(text, 20.).unwrap().unwrap();
         assert_eq!((missing.len(), missing[0].line.as_str(), missing[0].size), (1, text, 20.));
-        let glyph = HostGlyph { index: 0, x: 0., y: 0., left: 1, top: -4, width: 3, height: 4, color: false, pixels: vec![255; 12] };
+        let glyph = HostGlyph { index: 0, x: 0., y: 0., left: 1, top: -4, width: 3, height: 4, color: false, rtl: false, pixels: vec![255; 12] };
         let line = HostLine { line: text.into(), size: 20., width: 17., glyphs: vec![glyph] };
         assert!(r.provide_line(&line).unwrap());
         assert!(r.missing_lines(text, 20.).unwrap().unwrap().is_empty());

@@ -27,6 +27,15 @@ test "checks once a day and remembers attempts that can't be saved" {
     assert c.poll(true, false, "", next + 2 * CHECK_INTERVAL_SECS) == .Sleep
 }
 
+test "a time far ahead does not stop the checks" {
+    let c = Checker.new("4102444800")
+    assert c.poll(true, true, "4102444800", 1_700_000_000) == .Check
+    // The file may be read-only: the check just made still counts.
+    assert c.poll(true, true, "4102444800", 1_700_000_000 + POLL_INTERVAL_SECS) == .Sleep
+    // The clock went back by two days.
+    assert c.poll(true, true, "", 1_700_000_000 - 2 * CHECK_INTERVAL_SECS) == .Check
+}
+
 test "a missing curl is reported once until it comes back" {
     let c = Checker.new("5")
     assert c.poll(false, true, "", 9) == .LogMissingTransport

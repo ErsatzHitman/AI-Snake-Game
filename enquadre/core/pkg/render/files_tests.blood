@@ -108,3 +108,19 @@ test "a PNG file opens without its end, with bytes after it and with an empty tR
     noted.push_bytes(file.view_of()[33..])
     assert decode(noted)?.pixels == source.pixels
 }
+
+test "a GIF frame that is smaller than its picture leaves the rest clear" {
+    // 1 x 2 pixels, black in the first, over a white background that isn't meant to show.
+    let file = b"GIF89a\x01\x00\x02\x00\x80\x01\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b"
+    let out = decode(file)?
+    assert out.w == 1 && out.h == 2
+    assert at(out, 0, 0) == 0xff000000
+    assert at(out, 0, 1) == 0
+}
+
+test "a large picture's PNG keeps every pixel" {
+    for (w, h) in [(1u32, 1u32), (7, 5), (300, 200)] {
+        let source = picture(w, h)
+        assert decode(large_png(w, h, source.pixels))?.pixels == source.pixels
+    }
+}

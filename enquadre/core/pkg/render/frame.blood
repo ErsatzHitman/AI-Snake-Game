@@ -298,7 +298,14 @@ priv fn mixed_edge(ink: u32, under: u32, coverage: f32) -> u32 {
 
 /// Coverage of a rounded rect at a pixel center, antialiased over one pixel at the corners.
 priv fn rounded_coverage(r: model.Rect, radius: f32, x: f32, y: f32) -> f32 {
-    if !r.contains(model.pt(x, y), 0.0) { return 0.0 }
+    if r.contains(model.pt(x, y), 0.0) { corner_coverage(r, radius, x, y) } else { 0.0 }
+}
+
+/// How much of pixel `i` lies between two coordinates.
+priv fn overlap(i: u32, from: f32, to: f32) -> f32 { (to.min(i.to_f32() + 1.0) - from.max(i.to_f32())).max(0.0) }
+
+/// [[rounded_coverage]] of a point that is known to be in the rect.
+priv fn corner_coverage(r: model.Rect, radius: f32, x: f32, y: f32) -> f32 {
     let left = r.x + radius
     let right = r.right() - radius
     let top = r.y + radius
@@ -337,7 +344,8 @@ pub fn shadow_layers(padding: u32, scale: f32) -> [Shadow; 2] {
 /// blank: the image covers it.
 priv fn backdrop(w: u32, h: u32, padding: u32, radius: f32, frame: model.Frame, hidden: Option<model.PixelRect>) -> image.Image {
     let step = backdrop_step(padding)
-    if step == 1 { return backdrop_at(w, h, padding, radius, 1.0, frame, hidden) }
+    let content = model.Size { w: (w - 2 * padding).to_f32(), h: (h - 2 * padding).to_f32() }
+    if step == 1 { return backdrop_at(w, h, content, padding, radius, 1.0, frame, hidden) }
     let k = step.to_f32()
     // One low-resolution pixel of margin, since bilinear samples reach one pixel inward.
     let low: Option<model.PixelRect> = if hidden is .Some(a) {
@@ -350,7 +358,8 @@ priv fn backdrop(w: u32, h: u32, padding: u32, radius: f32, frame: model.Frame, 
     } else {
         .None
     }
-    upscale(backdrop_at(share(w, step), share(h, step), padding, radius, 1.0 / k, frame, low), w, h, k, hidden)
+    let small = model.Size { w: content.w / k, h: content.h / k }
+    upscale(backdrop_at(share(w, step), share(h, step), small, padding, radius, 1.0 / k, frame, low), w, h, k, hidden)
 }
 
 /// Two source positions as byte offsets, and the weight of the second from 0 to 256.
@@ -431,14 +440,17 @@ pub fn preview_backdrop(w: u32, h: u32, frame: model.Frame) -> Option<image.Imag
     let radius = frame.radius.min(std.num.min(w, h).to_f32() * 0.5 - padding)
     let across = (w.to_f32() * scale).ceil().to_u32()
     let down = (h.to_f32() * scale).ceil().to_u32()
-    .Some(backdrop_at(across, down, padding.to_u32(), radius, scale, frame, .None))
+    // The host stretches it over the output, so the content keeps its distance to every side.
+    let content = model.Size { w: across.to_f32() - 2.0 * padding * scale, h: down.to_f32() - 2.0 * padding * scale }
+    .Some(backdrop_at(across, down, content, padding.to_u32(), radius, scale, frame, .None))
 }
 
 priv fn is_sane(frame: model.Frame) -> bool {
     frame.padding >= 0.0 && frame.padding <= 65536.0 && frame.radius >= 0.0 && frame.radius <= 65536.0
 }
 
-priv fn backdrop_at(w: u32, h: u32, padding: u32, radius: f32, scale: f32, frame: model.Frame, hidden: Option<model.PixelRect>) -> image.Image {
+/// `content` is the size of the image on this backdrop, not always in whole pixels.
+priv fn backdrop_at(w: u32, h: u32, content: model.Size, padding: u32, radius: f32, scale: f32, frame: model.Frame, hidden: Option<model.PixelRect>) -> image.Image {
     let out = blank(w, h)
     let area = hidden ?? model.PixelRect { x0: 0, y0: 0, x1: 0, y1: 0 }
     match frame.background {
@@ -455,14 +467,17 @@ priv fn backdrop_at(w: u32, h: u32, padding: u32, radius: f32, scale: f32, frame
     if !frame.shadow || padding == 0 { return out }
     let p = padding.to_f32() * scale
     let round = radius * scale
-    let rect = model.Rect { x: p, y: p, w: w.to_f32() - 2.0 * p, h: h.to_f32() - 2.0 * p }
+    let rect = model.Rect { x: p, y: p, w: content.w, h: content.h }
     for layer in shadow_layers(padding, scale) {
         let mask: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64(), 0)
         let shifted = rect.offset(model.pt(0.0, layer.offset))
+        let columns = [overlap(x, shifted.x, shifted.right()) for x in 0..w]
         let at: u64 = 0
         for y in 0..h {
+            let row = overlap(y, shifted.y, shifted.bottom())
             for x in 0..w {
-                mask[at] = (rounded_coverage(shifted, round, x.to_f32() + 0.5, y.to_f32() + 0.5) * 255.0).to_u8()
+                let share = columns[x.to_u64()] * row
+                if share > 0.0 { mask[at] = (share * corner_coverage(shifted, round, x.to_f32() + 0.5, y.to_f32() + 0.5) * 255.0).to_u8() }
                 at += 1
             }
         }

@@ -41,6 +41,8 @@ pub struct HostGlyph {
     pub height: u32
     /// Whether `pixels` holds straight RGBA, for an emoji, instead of one coverage byte per pixel.
     pub color: bool
+    /// Whether it belongs to text read from right to left, as in Hebrew and Arabic.
+    pub rtl: bool
     pub pixels: Vec<u8>
 }
 
@@ -64,6 +66,7 @@ priv struct GlyphHeader {
     height: u32
     /// Four bytes per pixel instead of one.
     color: bool
+    rtl: bool
 }
 
 /// Reads a line from its JSON header and the bitmaps of its glyphs. `None` when they don't match.
@@ -87,6 +90,7 @@ pub fn HostLine.read(json: str, pixels: [u8]) -> Option<HostLine> {
             width: g.width
             height: g.height
             color: g.color
+            rtl: g.rtl
             pixels: pixels[at..at + bytes].to_vec()
         })
         at += bytes
@@ -193,29 +197,60 @@ priv fn Text.line_width(t: Text, line: str, size: f32) -> f32 {
     t.walk(line, size, { _, _, _, _ => true })
 }
 
-/// Where the character at `offset` starts.
-priv fn Text.line_x(t: Text, line: str, offset: u64, size: f32) -> f32 {
-    if shaped(t, line, size) is .Some(i) {
-        for g in t.lines[i].glyphs {
-            if g.index >= offset { return g.x }
-        }
-        return t.lines[i].width
+/// One character of a shaped line, or several that the font draws together.
+@derive(Copy)
+priv struct Cell {
+    index: u64
+    left: f32
+    right: f32
+    rtl: bool
+}
+
+/// The cells of a shaped line, left to right.
+priv fn cells(line: HostLine) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    for g in line.glyphs {
+        let n = out.len()
+        if n > 0 && out[n - 1].index == g.index { continue }
+        if n > 0 { out[n - 1].right = g.x }
+        out.push(Cell { index: g.index, left: g.x, right: line.width, rtl: g.rtl })
     }
+    out
+}
+
+/// Where the caret before `offset` stands: at the side of its cell where reading starts, or where
+/// the last cell ends.
+priv fn caret_x(cells: [Cell], offset: u64) -> f32 {
+    let found: Option<Cell> = .None
+    let last = cells[0]
+    for c in cells {
+        if c.index >= offset && (if found is .Some(f) { c.index < f.index } else { true }) { found = .Some(c) }
+        if c.index > last.index { last = c }
+    }
+    if found is .Some(c) { return if c.rtl { c.right } else { c.left } }
+    if last.rtl { last.left } else { last.right }
+}
+
+/// Where the caret before the character at `offset` stands.
+priv fn Text.line_x(t: Text, line: str, offset: u64, size: f32) -> f32 {
+    if shaped(t, line, size) is .Some(i) { return caret_x(cells(t.lines[i]), offset) }
     t.walk(line, size, { at, _, _, _ => at < offset })
 }
 
 /// The offset of the character boundary closest to `x`.
 priv fn Text.line_index(t: Text, line: str, x: f32, size: f32) -> u64 {
     if shaped(t, line, size) is .Some(i) {
-        let target = x.max(0.0)
-        let before: u64 = 0
-        let before_x: f32 = 0.0
-        for g in t.lines[i].glyphs {
-            if g.x >= target { return std.num.min(if g.x - target < target - before_x { g.index } else { before }, line.len()) }
-            before = g.index
-            before_x = g.x
+        let all = cells(t.lines[i])
+        let best = line.len()
+        let distance = (caret_x(all, best) - x).abs()
+        for c in all {
+            let d = ((if c.rtl { c.right } else { c.left }) - x).abs()
+            if d < distance || (d == distance && best == line.len()) {
+                best = c.index
+                distance = d
+            }
         }
-        return std.num.min(if t.lines[i].width - target < target - before_x { line.len() } else { before }, line.len())
+        return best
     }
     let found = line.len()
     let _ = t.walk(line, size) { at, _, start, advance =>
@@ -227,6 +262,23 @@ priv fn Text.line_index(t: Text, line: str, x: f32, size: f32) -> u64 {
         }
     }
     found
+}
+
+/// The stretches of a line that its characters `from..to` cover, as their left and right ends.
+priv fn Text.line_spans(t: Text, line: str, from: u64, to: u64, size: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    if shaped(t, line, size) is .Some(i) {
+        // What is together in the text can be apart on the screen.
+        let open = false
+        for c in cells(t.lines[i]) {
+            let inside = c.index >= from && c.index < to
+            if inside && open { out[out.len() - 1].1 = c.right } else if inside { out.push((c.left, c.right)) }
+            open = inside
+        }
+        if !out.is_empty() { return out }
+    }
+    out.push((t.line_x(line, from, size), t.line_x(line, to, size)))
+    out
 }
 
 /// Width and height of a text block's line box at `font_size`.
@@ -256,8 +308,8 @@ pub fn Text.offset(t: Text, text: str, offset: u64, font_size: f32) -> model.Pt 
     model.pt(0.0, 0.0)
 }
 
-/// Rectangles covering UTF-8 `start..end` inside `text`, one per line, relative to the text
-/// shape's origin. An empty range returns one rectangle without width at the caret position.
+/// Rectangles covering UTF-8 `start..end` inside `text`, relative to the text shape's origin: one
+/// per line, or more where a line mixes writing directions. An empty range returns one rectangle without width at the caret position.
 pub fn Text.range_rects(t: Text, text: str, start: u64, end: u64, font_size: f32) -> Vec<model.Rect> {
     let height = font_size * LINE_HEIGHT
     let first = boundary(text, start)
@@ -271,9 +323,9 @@ pub fn Text.range_rects(t: Text, text: str, start: u64, end: u64, font_size: f32
             let from: u64 = if first > line_start { first - line_start } else { 0 }
             let to = std.num.min(last, line_end) - line_start
             if to > from {
-                let x = t.line_x(line, from, font_size)
-                let right = t.line_x(line, to, font_size)
-                rects.push(model.Rect { x, y: row * height, w: (right - x).max(0.0), h: height })
+                for (x, right) in t.line_spans(line, from, to, font_size) {
+                    rects.push(model.Rect { x, y: row * height, w: (right - x).max(0.0), h: height })
+                }
             }
         }
         line_start = line_end + 1

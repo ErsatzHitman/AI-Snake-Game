@@ -10,7 +10,7 @@ test "keeps the first link and its commas" {
     assert link_in("http://example.com/a,b.png https://example.com/help") == .Some("http://example.com/a,b.png")
     assert link_in("ok https://b/1 http://a/2") == .Some("https://b/1")
     assert link_in("<a href='http://é.example/ü'>") == .Some("http://é.example/ü")
-    assert link_in("see http://\u{a0}x") == .Some("http://")
+    assert link_in("see http://\u{a0}x") is .None
     assert link_in("xhttp://a\u{3000}b") == .Some("http://a")
 }
 
@@ -45,12 +45,20 @@ test "a file name holding the placeholder is used once" {
     assert shell_line(.Linux, "echo {file}", "/{file}.png").line == "echo '/{file}.png'"
 }
 
+test "a link ends where colors and escapes begin" {
+    assert link_in("\u{1b}[32mhttps://a.b/c\u{1b}[0m\n") == .Some("https://a.b/c")
+    assert link_in(r#""{\"url\":\"https:\/\/a.b\/c\"}""#) == .Some("https://a.b/c")
+    assert link_in("http:// and https:// work: https://a.b/c") == .Some("https://a.b/c")
+    assert link_in("https://") is .None
+}
+
 test "a failed command reports its first error line" {
     assert command_outcome(true, "https://a.b/c", "warning") == .Ok(.Some("https://a.b/c"))
     assert command_outcome(true, "", "") == .Ok(.None)
     assert command_outcome(false, "https://a.b/c", " curl: (6) no host \nmore") == .Err("curl: (6) no host")
     assert command_outcome(false, "", "") == .Err("the command failed")
-    assert command_outcome(false, "", "\nmore") == .Err("")
+    assert command_outcome(false, "", "\nmore") == .Err("more")
+    assert command_outcome(false, "", "\n \r\n") == .Err("the command failed")
 }
 
 test "failure message states what failed and what to check" {
@@ -58,6 +66,8 @@ test "failure message states what failed and what to check" {
     assert command_failed(" curl timed out... ") == "After-capture command failed: curl timed out. Check the After capture command in Settings."
     assert command_failed("   ") == "After-capture command failed. Check the After capture command in Settings."
     assert command_failed("...") == command_failed("")
+    // Progress dots, removed in one go.
+    assert command_failed(".".repeat(400_000)) == command_failed("")
 }
 
 test "a typed command is one line" {

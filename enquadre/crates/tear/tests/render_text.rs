@@ -149,6 +149,7 @@ fn answer(request: &LineRequest, shapes: &[GlyphShape]) -> HostLine {
             width,
             height,
             color: g.color,
+            rtl: false,
             pixels: vec![g.ink; (width * height) as usize * if g.color { 4 } else { 1 }],
         };
         x += f32::from(g.advance) / 8. + 0.5;
@@ -236,6 +237,86 @@ fn emoji_draw_over_the_picture() {
     .check();
 }
 
+/// A letter or a base with its mark, drawn as one or two glyphs.
+#[derive(Clone, Copy, Debug, Arbitrary)]
+struct Cluster {
+    mark: bool,
+    glyphs: bool,
+    advance: u8,
+}
+
+/// Hebrew runs from right to left, alone and between other letters. The caret before a letter is on
+/// the side where reading it starts.
+#[tear_pbt::test]
+fn carets_follow_the_writing_direction() {
+    let runs = gens::vec(gens::vec(Cluster::arbitrary(), 1..=4), 1..=4);
+    let input = gens::tuple((runs, bool::arbitrary(), bool::arbitrary(), gens::usize_range(0..=40), gens::usize_range(0..=40)));
+    property(input, |cx, (runs, first, page, a, b)| {
+        // `page` is whether the whole line runs from right to left.
+        let (mut line, mut visual) = (String::new(), Vec::new());
+        for (i, run) in runs.iter().enumerate() {
+            let rtl = first == (i % 2 == 0);
+            let mut cells = Vec::new();
+            for cluster in run {
+                let start = line.len();
+                line.push(if rtl { '\u{5e9}' } else { '\u{5b57}' });
+                if cluster.mark {
+                    line.push(if rtl { '\u{5b8}' } else { '\u{3099}' });
+                }
+                cells.push((start, line.len(), rtl, *cluster));
+            }
+            if rtl {
+                cells.reverse();
+            }
+            visual.splice(if page { 0..0 } else { visual.len()..visual.len() }, cells);
+        }
+        let (mut x, mut glyphs, mut cells) = (0., Vec::new(), Vec::new());
+        for (start, end, rtl, cluster) in visual {
+            let glyph = HostGlyph { index: start, x, y: 0., left: 0, top: 0, width: 1, height: 1, color: false, rtl, pixels: vec![9] };
+            glyphs.extend(vec![glyph; 1 + usize::from(cluster.glyphs)]);
+            let right = x + f32::from(cluster.advance) / 16. + 1.;
+            cells.push((start, end, rtl, x, right));
+            x = right;
+        }
+        let mut r = renderer();
+        prop_assert!(r.provide_line(&HostLine { line: line.clone(), size: 20., width: x, glyphs }).unwrap());
+        cx.collect(if runs.len() == 1 { if first { "right to left" } else { "left to right" } } else { "both" });
+
+        let place = |offset: usize| {
+            let (_, _, rtl, left, right) = cells.iter().filter(|c| c.0 >= offset).min_by_key(|c| c.0).copied().unwrap_or_else(|| {
+                let last = cells.iter().max_by_key(|c| c.0).unwrap();
+                (last.0, last.1, !last.2, last.3, last.4)
+            });
+            if rtl { right } else { left }
+        };
+        let stops: Vec<usize> = cells.iter().map(|c| c.0).chain([line.len()]).collect();
+        for offset in boundaries(&line) {
+            prop_assert_eq!(r.text_offset(&line, offset, 20.).unwrap().unwrap().x, place(offset), "the caret at {offset}");
+        }
+        for step in 0..=20 {
+            let at = x * step as f32 / 20.;
+            let found = r.text_index_at(&line, pt(at, 3.), 20.).unwrap().unwrap();
+            let nearest = stops.iter().map(|s| (place(*s) - at).abs()).fold(f32::MAX, f32::min);
+            prop_assert!(stops.contains(&found) && (place(found) - at).abs() == nearest, "a click at {at} gave {found}");
+        }
+        let all: Vec<usize> = boundaries(&line).collect();
+        let (from, to) = (all[a.min(b) % all.len()], all[a.max(b) % all.len()]);
+        let (from, to) = (from.min(to), from.max(to));
+        let rects = r.text_range_rects(&line, from..to, 20.).unwrap().unwrap();
+        prop_assert!(!rects.is_empty() && rects.iter().all(|r| r.w >= 0.));
+        prop_assert!(rects.windows(2).all(|two| two[0].x + two[0].w < two[1].x), "{rects:?} touch");
+        for (start, _, _, left, right) in &cells {
+            let middle = (left + right) / 2.;
+            let marked = rects.iter().any(|r| r.x < middle && middle < r.x + r.w);
+            prop_assert_eq!(marked, (from..to).contains(start), "the letter at {start} in {from}..{to}");
+        }
+    })
+    .cover("right to left", 5.)
+    .cover("both", 30.)
+    .runs(300)
+    .check();
+}
+
 fn hostile_glyph() -> Gen<HostGlyph> {
     let index = gens::frequency([(3, gens::usize_range(0..=9)), (1, gens::constant(usize::MAX))]);
     let side = || gens::frequency([(6, gens::u32_range(0..=5)), (1, gens::constant_from([u32::MAX, 1 << 31]))]);
@@ -243,7 +324,7 @@ fn hostile_glyph() -> Gen<HostGlyph> {
     gens::tuple((index, wild(), wild(), place(), place(), side(), side(), gens::tuple((bool::arbitrary(), bool::arbitrary()))))
         .map(|(index, x, y, left, top, width, height, (color, lie))| {
             let len = (u64::from(width) * u64::from(height)).min(100) as usize * if color { 4 } else { 1 };
-            HostGlyph { index, x, y, left, top, width, height, color, pixels: vec![77; len + usize::from(lie)] }
+            HostGlyph { index, x, y, left, top, width, height, color, rtl: index % 2 == 1, pixels: vec![77; len + usize::from(lie)] }
         })
 }
 

@@ -415,7 +415,7 @@ fn the_crop_view_dims_exactly_what_the_crop_drops() {
             prop_assert!((covered - whole).abs() <= whole * 1e-3 + 1., "{covered} of {whole}: {crop:?}");
             // Copy gives what the crop frames.
             let output = stage.editor.output().unwrap();
-            prop_assert!((output.layout.visible.w * view.scale - crop.rect.w).abs() < 0.1 && (output.layout.visible.h * view.scale - crop.rect.h).abs() < 0.1);
+            prop_assert!((output.layout.visible.w * view.image.w / view.width as f32 - crop.rect.w).abs() < 0.1 && (output.layout.visible.h * view.image.h / view.height as f32 - crop.rect.h).abs() < 0.1);
             if output.document.crop.is_some() {
                 cx.collect("cropped");
             }

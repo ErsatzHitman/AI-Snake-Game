@@ -1,5 +1,8 @@
 //! Installs signed releases on a pretend computer that fails at any step.
 
+// The Mac updates here run on a real disk with the host's own shell.
+#![cfg(unix)]
+
 #[path = "../src/update/disk.rs"]
 mod disk;
 
@@ -35,6 +38,12 @@ fn good_scene() -> Gen<Scene> {
     })
 }
 
+/// Backups as a finished update leaves them: the executable's is made last and deleted last, so with
+/// any other there is that one.
+fn tidy_scene() -> Gen<Scene> {
+    good_scene().map(|scene| Scene { stale: if scene.stale & 1 == 1 { scene.stale } else { 0 }, ..scene })
+}
+
 /// One failure; `scripts` are the failing commands of the administrator's script.
 fn fault(scripts: Gen<u8>) -> Gen<Fault> {
     let plain = gens::constant_from([Fault::Fails, Fault::Denied, Fault::Halfway, Fault::Refuses, Fault::Corrupt]);
@@ -56,12 +65,19 @@ fn step_for(actions: &[&str], step: usize, fault: Fault) -> usize {
 
 /// The machine after an update, and how that ended.
 fn install(machine: &mut Machine, faults: &Faults) -> Action {
+    let end = install_until(machine, faults, MANY);
+    assert!(is_final(&end), "the update never ends: {:?}", machine.log);
+    end
+}
+
+/// Runs an update for at most `steps` actions and returns the last one.
+fn install_until(machine: &mut Machine, faults: &Faults, steps: usize) -> Action {
     let mut installer = machine.installer();
     let mut action = installer.start().unwrap();
-    for step in 0..MANY {
+    for step in 0..steps {
         if is_final(&action) {
             assert_eq!(installer.next(&Reply::Done).unwrap(), action, "the last action stays");
-            return action;
+            break;
         }
         // Only the matching steps know these two.
         let fault = faults.get(&step).copied().filter(|fault| match (fault, &action) {
@@ -73,7 +89,7 @@ fn install(machine: &mut Machine, faults: &Faults) -> Action {
         let reply = machine.run(&action, fault);
         action = installer.next(&reply).unwrap();
     }
-    panic!("the update never ends: {:?}", machine.log);
+    action
 }
 
 #[tear_pbt::test]
@@ -165,7 +181,7 @@ fn no_number_of_failures_loses_the_old_version() {
 
 #[tear_pbt::test]
 fn a_killed_update_leaves_a_whole_version_and_the_next_one_works() {
-    property(gens::tuple((good_scene(), gens::usize_range(0..=999))), |cx, (scene, steps)| {
+    property(gens::tuple((tidy_scene(), gens::usize_range(0..=999))), |cx, (scene, steps)| {
         let steps = steps % (actions(&scene).len() + 1);
         let mut machine = Machine::new(scene.clone());
         let mut installer = machine.installer();
@@ -186,13 +202,109 @@ fn a_killed_update_leaves_a_whole_version_and_the_next_one_works() {
         }
         // The system unmounts what the dead process left.
         machine.mounted = None;
-        if machine.files.contains_key(&machine.site.exe) || scene.kind == Kind::Image {
+        if machine.can_start() {
+            machine.restart(false);
             let end = install(&mut machine, &Faults::new());
             prop_assert!(matches!(end, Action::Finish { .. }), "{end:?}");
             prop_assert!(scene.kind == Kind::Setup || machine.is_new(), "{:?}", machine.files);
         }
     })
     .cover("killed", 20.)
+    .runs(200)
+    .check();
+}
+
+/// Whatever stopped an update, and however often its undo failed: if the app still starts, that start
+/// brings it back to one whole version and takes away what was left. Then the next update may stop.
+#[tear_pbt::test]
+fn the_next_start_tidies_up() {
+    let faults = gens::vec(gens::tuple((gens::usize_range(0..=999), gens::usize_range(1..=3), fault(gens::u8_range(1..=15)))), 0..=2);
+    let steps = gens::one_of(vec![gens::usize_range(0..=999), gens::constant(MANY)]);
+    property(gens::tuple((tidy_scene(), gens::vec(gens::tuple((faults, steps, bool::arbitrary())), 1..=3))), |cx, (scene, updates)| {
+        let actions = actions(&scene);
+        let mut machine = Machine::new(scene.clone());
+        for (faults, steps, has_window) in updates {
+            let steps = if steps == MANY { MANY } else { steps % (actions.len() + 1) };
+            let faults = faults.into_iter().flat_map(|(step, run, fault)| {
+                let first = step_for(&actions, step, fault);
+                (first..first + run).map(move |step| (step, fault))
+            });
+            let end = install_until(&mut machine, &faults.collect(), steps);
+            // The system unmounts what the dead process left.
+            machine.mounted = None;
+            cx.collect(if is_final(&end) { "over" } else { "killed" });
+            if !machine.can_start() {
+                cx.collect("no start");
+                prop_assert!(machine.lost().is_empty(), "{:?}", machine.files);
+                return;
+            }
+            cx.collect(if machine.is_sound() { "sound" } else { "mixed" });
+            machine.restart(has_window);
+            if has_window {
+                cx.collect("other window");
+                machine.restart(false);
+            }
+            prop_assert!(machine.is_sound(), "{:?}", machine.files);
+            prop_assert_eq!(machine.leftovers(), Vec::<&String>::new());
+            prop_assert!(!machine.files.keys().any(|path| path.contains(".old")), "{:?}", machine.files);
+            prop_assert_eq!(machine.trampled(), None);
+            if machine.is_new() {
+                return;
+            }
+        }
+    })
+    .cover("killed", 20.)
+    .cover("mixed", 0.5)
+    .runs(400)
+    .check();
+}
+
+/// The last value of `key` in `codesign`'s output, as the original read it.
+fn signed(output: &str, key: &str) -> Option<String> {
+    let mut values = output.lines().filter_map(|line| line.trim().strip_prefix(key)).map(str::trim);
+    values.rfind(|value| !value.is_empty() && !(key == "TeamIdentifier=" && *value == "not set")).map(String::from)
+}
+
+/// A disk image with another app in it, or one that another team signed, never replaces the installed
+/// app, whatever `codesign` prints.
+#[tear_pbt::test]
+fn an_app_of_another_maker_is_never_installed() {
+    let line = gens::frequency([
+        (4, gens::constant("Identifier=dev.example.enquadre")),
+        (4, gens::constant("TeamIdentifier=TEAM1")),
+        (3, gens::constant_from([
+            "TeamIdentifier=TEAM2", "TeamIdentifier=not set", "TeamIdentifier=", "Identifier=", "Identifier=dev.example.other", " Identifier=dev.example.enquadre ", "Format=app bundle", "Executable=/Identifier=x",
+            "identifier=dev.example.enquadre", "TeamIdentifier = TEAM1", "", "TeamIdentifier=team1", "\u{3000}TeamIdentifier=\u{a0}TEAM1", "Identifier=dev.example.enquadre2",
+        ])),
+    ]);
+    let output = || {
+        let lines = gens::vec(gens::tuple((line.clone(), gens::constant_from(["\n", "\r\n", "\n\n", "\r"]))), 0..=4).map(|lines| lines.iter().map(|(line, end)| format!("{line}{end}")).collect::<String>());
+        gens::tuple((gens::frequency([(5, gens::constant(true)), (1, gens::constant(false))]), lines))
+    };
+    property(gens::tuple((output(), output(), bool::arbitrary())), |cx, (installed, update, needs_admin)| {
+        let mut machine = Machine::new(Scene { needs_admin, ..Scene::plain(Kind::App) });
+        let app = machine.parts().remove(0);
+        let mut installer = machine.installer();
+        let mut action = installer.start().unwrap();
+        while !is_final(&action) {
+            let mut reply = machine.run(&action, None);
+            if let Action::Run { args, .. } = &action && args[0] == "-dv" {
+                let (ok, output) = if args.last() == Some(&app) { installed.clone() } else { update.clone() };
+                reply = Reply::Exited { ok, output };
+            }
+            action = installer.next(&reply).unwrap();
+        }
+        let team = signed(&installed.1, "TeamIdentifier=").filter(|_| installed.0);
+        let is_ours = update.0 && signed(&update.1, "Identifier=").as_deref() == Some("dev.example.enquadre");
+        let same_team = team.is_none() || team == signed(&update.1, "TeamIdentifier=");
+        cx.collect(match (is_ours, same_team) { (true, true) => "installed", (true, false) => "other team", _ => "other app" });
+        prop_assert_eq!(matches!(action, Action::Finish { .. }), is_ours && same_team, "{action:?}");
+        prop_assert!(if is_ours && same_team { machine.is_new() } else { machine.is_old() });
+        prop_assert!(machine.leftovers().is_empty());
+    })
+    .cover("installed", 5.)
+    .cover("other team", 5.)
+    .cover("other app", 10.)
     .runs(200)
     .check();
 }
@@ -363,4 +475,36 @@ fn start_only_starts_once() {
     let second = installer.next(&reply).unwrap();
     assert_ne!(first, second);
     assert_eq!(installer.start().unwrap(), second);
+}
+
+/// Every place where a portable update can be killed, then again in the next one.
+#[test]
+fn a_start_after_a_killed_portable_update_has_one_version() {
+    let scene = Scene::plain(Kind::Portable);
+    let count = actions(&scene).len();
+    for first in 0..count {
+        for second in 0..count {
+            let mut machine = Machine::new(scene.clone());
+            for steps in [first, second] {
+                install_until(&mut machine, &Faults::new(), steps);
+                if !machine.can_start() {
+                    break;
+                }
+                machine.restart(false);
+                assert!(machine.is_sound(), "{first}, {second}: {:?}", machine.files);
+                assert_eq!(machine.leftovers(), Vec::<&String>::new(), "{first}, {second}");
+            }
+        }
+    }
+}
+
+/// Without room for its backup the old library would be lost.
+#[test]
+fn a_backup_that_cannot_go_stops_the_update() {
+    let scene = Scene { stale: 7, ..Scene::plain(Kind::Portable) };
+    let step = actions(&scene).iter().position(|name| *name == "remove").unwrap();
+    let mut machine = Machine::new(scene);
+    let Action::Fail { error } = install(&mut machine, &Faults::from([(step, Fault::Fails)])) else { panic!("it went on") };
+    assert_eq!(error, "Could not remove the backup of an earlier update: boom");
+    assert!(machine.is_old());
 }

@@ -94,7 +94,7 @@ fn host_line(line: usize, size: u32, look: u32) -> HostLine {
     let glyphs = LINES[line].char_indices().map(|(index, c)| {
         let color = c > '\u{ffff}';
         let pixels = vec![(look * 40) as u8 | 1; (side * side) as usize * if color { 4 } else { 1 }];
-        HostGlyph { index, x: index as f32 * 3., y: 0., left: 0, top: -4, width: side, height: side, color, pixels }
+        HostGlyph { index, x: index as f32 * 3., y: 0., left: 0, top: -4, width: side, height: side, color, rtl: false, pixels }
     });
     HostLine { line: LINES[line].to_owned(), size: size as f32 * 5., width: LINES[line].len() as f32 * 3., glyphs: glyphs.collect() }
 }

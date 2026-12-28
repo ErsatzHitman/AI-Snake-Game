@@ -148,6 +148,8 @@ pub struct Machine {
     pub log: Vec<&'static str>,
     /// Whether a cleanup step failed, which may leave files behind.
     pub is_cleanup_broken: bool,
+    /// Files of running programs. Windows can rename them, but neither delete nor replace them.
+    pub in_use: BTreeSet<String>,
     /// Holds a macOS computer's files, so its administrator's script can really run.
     root: Option<tempfile::TempDir>,
     temp_names: u32,
@@ -224,11 +226,13 @@ impl Machine {
             before: BTreeMap::new(),
             log: Vec::new(),
             is_cleanup_broken: false,
+            in_use: BTreeSet::new(),
             root,
             temp_names: 0,
         };
         machine.furnish(&applications);
         machine.before = machine.files.clone();
+        machine.run_app();
         machine
     }
 
@@ -418,8 +422,11 @@ impl Machine {
             Action::CopyMode { to, .. } => if halfway || !self.files.contains_key(to) { failed() } else { Reply::Done },
             Action::Rename { from, to } => {
                 // One step on a real disk too: it can't stop halfway.
-                if halfway || !self.has(from) || self.folders.contains(to) {
+                if halfway || !self.has(from) || self.folders.contains(to) || self.in_use.contains(to) {
                     return failed();
+                }
+                if self.in_use.remove(from) {
+                    self.in_use.insert(to.clone());
                 }
                 let tree = Self::tree(&self.files, from);
                 self.delete(from);
@@ -448,7 +455,7 @@ impl Machine {
                 if halfway { failed() } else { Reply::Done }
             }
             Action::Remove { path } => {
-                if self.mounted.as_ref().is_some_and(|mount| mount.starts_with(path.as_str())) {
+                if self.in_use.contains(path) || self.mounted.as_ref().is_some_and(|mount| mount.starts_with(path.as_str())) {
                     self.is_cleanup_broken = true;
                     return failed();
                 }
@@ -635,6 +642,50 @@ impl Machine {
             });
             !old.is_empty() && !std::iter::once(part.clone()).chain(copies).any(|copy| Self::tree(&self.files, &copy) == old)
         }).collect()
+    }
+
+    /// The installed copy starts, so its files are in use.
+    fn run_app(&mut self) {
+        if self.scene.kind == Kind::Portable {
+            let parts = self.parts();
+            self.in_use.extend(parts.into_iter().filter(|part| self.files.contains_key(part)));
+        }
+    }
+
+    /// The app starts again and does what the tray does then. Another window of the last one may
+    /// still be open.
+    pub fn restart(&mut self, has_window: bool) {
+        if !has_window {
+            self.in_use.clear();
+        }
+        self.run_app();
+        self.delete(&self.site.updates_dir.clone());
+        for folder in self.site.staging_folders().unwrap() {
+            let inside = format!("{folder}{}", if self.site.platform == Platform::Windows { '\\' } else { '/' });
+            let names: BTreeSet<String> = self.files.keys().chain(&self.folders).filter_map(|path| path.strip_prefix(&inside)?.split(['/', '\\']).next().map(String::from)).collect();
+            for action in self.site.tidy(&folder, &names.into_iter().collect::<Vec<_>>()).unwrap() {
+                if self.run(&action, None) != Reply::Done {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Whether there is something to start.
+    pub fn can_start(&self) -> bool {
+        let program = if self.scene.kind == Kind::Image { &self.site.appimage } else { &self.site.exe };
+        self.files.contains_key(program)
+    }
+
+    /// Whether the copy can start and has libraries of its own version.
+    pub fn is_sound(&self) -> bool {
+        if self.scene.kind != Kind::Portable {
+            return self.is_old() || self.is_new();
+        }
+        let is_old_exe = self.files.get(&self.site.exe).is_some_and(|text| text == "old");
+        // A library where there was none does no harm to the old version.
+        let keeps_old = self.parts().iter().all(|part| self.before.get(part).is_none_or(|text| self.files.get(part) == Some(text)));
+        self.is_new() || is_old_exe && keeps_old
     }
 
     /// Files and folders that only the update could have made.

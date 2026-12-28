@@ -36,8 +36,9 @@ fn shape(system: &mut TextSystem, request: LineRequest) -> HostLine {
     let mut glyphs = Vec::new();
     for item in shaped.visual_clusters() {
         let bytes = item.cluster.byte_range();
+        let rtl = shaped.glyph_runs().any(|run| run.is_rtl() && run.text_range().contains(&bytes.start));
         // Spaces have no picture, but the caret needs to know where they are.
-        let empty = |index| HostGlyph { index, x: item.x0, y: 0., left: 0, top: 0, width: 0, height: 0, color: false, pixels: Vec::new() };
+        let empty = |index| HostGlyph { index, x: item.x0, y: 0., left: 0, top: 0, width: 0, height: 0, color: false, rtl, pixels: Vec::new() };
         let before = glyphs.len();
         for quad in quads.iter().filter(|quad| bytes.contains(&(quad.byte as usize))) {
             let picture = match system.color_glyph_opt(quad.color) {
@@ -95,5 +96,13 @@ mod tests {
         let last = letter.pixels.iter().rposition(|ink| *ink > 127).unwrap() as u32 / letter.width;
         assert_eq!(letter.top + last as i32, -1, "sits on the baseline");
         assert_eq!((line.glyphs[1].width, line.glyphs[1].color), (0, false));
+    }
+
+    #[test]
+    fn hebrew_runs_from_right_to_left() {
+        let mut system = TextSystem::for_child_surface();
+        let line = shape(&mut system, LineRequest { line: "a שלם b".into(), size: 20., em: 24. });
+        let order: Vec<_> = line.glyphs.iter().map(|glyph| (glyph.index, glyph.rtl)).collect();
+        assert_eq!(order, [(0, false), (1, false), (6, true), (4, true), (2, true), (8, false), (9, false)]);
     }
 }

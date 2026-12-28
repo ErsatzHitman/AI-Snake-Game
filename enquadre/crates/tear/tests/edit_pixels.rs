@@ -303,9 +303,11 @@ fn the_frame_goes_around_the_picture() {
         prop_assert_eq!((stage.view.width, stage.view.height), (framed.width, framed.height));
         // Corners are round and shapes may reach over them, but the middle is the picture itself.
         let round = frame.radius.ceil() as u32 + 1;
-        let rim = [(round, 0), (0, round), (59 - round.min(59), 49)];
-        for (x, y) in [(30, 25)].into_iter().chain(rim.into_iter().filter(|_| round < 25)) {
-            prop_assert_eq!(at(&framed, edge + x, edge + y), at(&bare, x, y), "at {x} {y} with {frame:?}");
+        let inner = |v: u32, size: u32| v >= round && v + round < size;
+        for (x, y) in (0..60).flat_map(|x| (0..50).map(move |y| (x, y))).filter(|&(x, y)| (x, y) == (30, 25) || inner(x, 60) || inner(y, 50)) {
+            let (a, b) = (at(&framed, edge + x, edge + y), at(&bare, x, y));
+            // A soft edge moved by the padding is rounded anew, which can tip it to the next level.
+            prop_assert!(a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) <= 1), "{a:?} not {b:?} at {x} {y} with {frame:?}");
         }
         stage.act(Action::FrameOn);
         prop_assert_eq!(stage.output(), bare);

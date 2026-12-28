@@ -2,8 +2,9 @@
 /// line each way over `tray.sock` on Unix, `WM_COPYDATA` and a reply file on Windows.
 namespace update
 
-/// Maximum IPC request or reply payload size (matches the release manifest cap).
-pub const MAX_IPC_BYTES: u64 = 512 * 1024
+/// Maximum IPC request or reply payload size. A release written anew can be three times as long as
+/// its manifest: `\b` becomes `\u0008`.
+pub const MAX_IPC_BYTES: u64 = 3 * MAX_RESPONSE_BYTES + 64 * 1024
 /// `COPYDATASTRUCT::dwData` of an update request.
 pub const UPDATE_COPYDATA_TAG: u64 = 0x454E_5155
 /// `WM_COPYDATA` result when the tray accepted and started the update.

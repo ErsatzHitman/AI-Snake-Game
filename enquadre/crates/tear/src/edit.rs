@@ -192,7 +192,8 @@ impl App {
     /// The window position of a pixel corner of the image on the stage.
     fn on(&self, at: (i32, i32)) -> Pt {
         let view = &self.last.view;
-        pt(view.image.x + at.0 as f32 * view.scale, view.image.y + at.1 as f32 * view.scale)
+        let k = pixel(view);
+        pt(view.image.x + at.0 as f32 * k.w, view.image.y + at.1 as f32 * k.h)
     }
 
     /// Closes whatever covers the stage.
@@ -309,7 +310,8 @@ impl App {
         let (visible, padding) = (scene.layout.visible, scene.layout.padding);
         let view = &self.last.view;
         let at = pt(at.x - visible.x + padding, at.y - visible.y + padding);
-        Ok(Some(pt(view.image.x + at.x * view.scale, view.image.y + at.y * view.scale)))
+        let k = pixel(view);
+        Ok(Some(pt(view.image.x + at.x * k.w, view.image.y + at.y * k.h)))
     }
 }
 
@@ -364,6 +366,11 @@ pub struct Model {
     saves: Vec<(u64, Document)>,
     /// The pointer is down.
     held: bool,
+    /// Whether that gesture is on the color picker's sliders.
+    picking: bool,
+    /// Where the gesture was pressed on the stage, and whether the pointer moved since.
+    pressed: Option<Pt>,
+    moved: bool,
     seen: std::collections::BTreeSet<&'static str>,
 }
 
@@ -405,6 +412,7 @@ fn looks_only(command: &Command) -> bool {
 fn keeps_gesture(command: &Command, before: &View) -> bool {
     match command {
         Command::Move { held, .. } => *held == Held::Left,
+        Command::Act { action: Action::SampleColor } => false,
         Command::Act { action } => looks_only(command) || matches!(action, Action::Delete if before.selected.is_none()),
         Command::InsertText { .. } | Command::MarkText { .. } | Command::PastedText { .. } | Command::PastedHex { .. } => true,
         // An arrow key moves the selection, as a step of its own.
@@ -444,7 +452,8 @@ impl Model {
             document.shapes.remove(index);
             image = 0;
         }
-        if self.held && let Some(placed) = placed(&before.output, before.view.selected)? {
+        // Holding still leaves a picture where it is, even off the canvas.
+        if self.held && self.moved && let Some(placed) = placed(&before.output, before.view.selected)? {
             document = placed;
             image = 0;
         }
@@ -460,6 +469,9 @@ impl Model {
         let document = &after.output.document;
         let name = command.map_or("Layer".into(), |command| format!("{command:?}"));
 
+        if let Some(Command::Move { at, held: Held::Left, .. }) = command {
+            self.moved |= self.pressed.is_some_and(|pressed| pressed != *at);
+        }
         match command {
             Some(Command::Act { action: Action::Undo }) => {
                 if typing { self.settle(&before)? }
@@ -483,7 +495,7 @@ impl Model {
                 self.push(document, after.image);
                 self.seen.insert("delete");
             }
-            Some(command) if looks_only(command) && !(matches!(command, Command::Move { .. }) && self.held) => {
+            Some(command) if looks_only(command) && !(self.held && matches!(command, Command::Move { .. } | Command::Act { action: Action::SampleColor })) => {
                 expect_eq!("view-only-document", document, &before.output.document);
                 expect_eq!("view-only-pixels", after.image, before.image);
                 expect_eq!("view-only-selection", after.view.selected, before.view.selected);
@@ -503,17 +515,25 @@ impl Model {
                     (None, _) => true,
                     (Some(_), None) => false,
                 };
-                let survives = command.is_some_and(|command| keeps_gesture(command, &before.view));
+                // Closing the color picker lets go of its slider.
+                let view = &before.view;
+                let closes = self.picking && matches!(command, Some(Command::Key { key, .. }) if key == "escape")
+                    && (view.picker.is_some() || view.shortcuts || view.format_menu) && view.discard.is_none() && view.ocr.is_none();
+                let survives = !closes && command.is_some_and(|command| keeps_gesture(command, view));
                 let release = matches!(command, Some(Command::Release { .. } | Command::Move { .. }));
                 if busy && (!same_text || (self.held && !survives && !release && !typing)) {
                     self.settle(&before)?;
                     if self.held { self.seen.insert("interrupted-gesture"); }
                 }
                 match command {
-                    Some(Command::Slide { .. }) => self.held = true,
-                    Some(Command::Press { .. }) => {
+                    Some(Command::Slide { slider, .. }) => {
+                        (self.held, self.pressed, self.moved) = (true, None, false);
+                        self.picking = matches!(slider, Slider::Hue | Slider::Shade);
+                    }
+                    Some(Command::Press { at, .. }) => {
+                        (self.pressed, self.moved) = (Some(*at), false);
                         let covered = before.view.shortcuts || before.view.discard.is_some() || before.view.ocr.is_some();
-                        self.held = !covered;
+                        (self.held, self.picking) = (!covered, self.picking && covered);
                     }
                     Some(_) if survives => {}
                     _ => self.held = false,
@@ -729,12 +749,17 @@ fn place(scene: &Scene, shape: &Shape) -> Result<Pt, Failure> {
     Ok(corners(&points(scene, shape)?).0)
 }
 
+/// The size of a pixel of the image on the stage.
+fn pixel(view: &View) -> Size {
+    Size { w: view.image.w / view.width as f32, h: view.image.h / view.height as f32 }
+}
+
 /// The point of the image under a window position.
 fn under(report: &Report, at: Pt) -> Pt {
-    let (view, layout) = (&report.view, &report.shown.layout);
+    let (view, layout, k) = (&report.view, &report.shown.layout, pixel(&report.view));
     pt(
-        (at.x - view.image.x) / view.scale + layout.visible.x - layout.padding,
-        (at.y - view.image.y) / view.scale + layout.visible.y - layout.padding,
+        (at.x - view.image.x) / k.w + layout.visible.x - layout.padding,
+        (at.y - view.image.y) / k.h + layout.visible.y - layout.padding,
     )
 }
 
@@ -800,7 +825,8 @@ fn judged(step: &Step, trail: &[(Option<Command>, Report)], start: &Report) -> R
             expect_eq!("carries", new.shapes.len(), old.shapes.len());
             let picture = matches!(old.shapes[i].kind, Kind::Image { .. });
             let (a, b) = (points(&before.output, &old.shapes[i])?, points(&after.output, &new.shapes[i])?);
-            let (dx, dy) = ((to.x - from.x) / before.view.scale, (to.y - from.y) / before.view.scale);
+            let k = pixel(&before.view);
+            let (dx, dy) = ((to.x - from.x) / k.w, (to.y - from.y) / k.h);
             let slack = if picture { 0.51 + slack } else { slack };
             if a.iter().zip(&b).any(|(a, b)| (b.x - a.x - dx).abs() > slack || (b.y - a.y - dy).abs() > slack) {
                 return fail("carries-by", format!("{dx} {dy}"));
@@ -968,6 +994,8 @@ impl Test for Session {
         if w.state.held {
             choices.push(tagged("Move", vec![("at", point()), ("held", g::frequency([(6, g::constant(Held::Left)), (1, g::constant(Held::None))])), ("shift", g::boolean())]).weight(12));
             choices.push(tagged("Release", vec![("at", point())]).weight(4));
+            choices.push(key("escape", false).weight(5));
+            choices.push(act(Action::SampleColor).weight(2));
         }
         choices.extend([
             tagged("Press", vec![("at", point()), ("clicks", g::int(1, 2))]).weight(3),

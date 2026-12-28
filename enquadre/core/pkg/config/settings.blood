@@ -132,7 +132,8 @@ pub struct Settings {
     pub other: Vec<str> = []
 }
 
-/// The settings in the file's `text`. Never fails: a line that doesn't parse changes nothing.
+/// The settings in the file's `text`. Never fails. A switch is on only for `on`, and a number, a
+/// shortcut or a region that doesn't parse changes nothing.
 pub fn parse(text: str) -> Settings {
     let s = Settings {}
     // Windows editors may start the file with a byte-order mark.
@@ -386,19 +387,21 @@ pub struct Places {
     pub temp: str
 }
 
-/// Per-user app folder holding `settings.txt`, lock files and the opt-in `debug.jsonl`.
+/// Per-user app folder holding `settings.txt`, lock files and the opt-in `debug.jsonl`. A
+/// variable that is empty or a relative path counts as unset: it would mean another folder for
+/// each process.
 pub fn app_folder(platform: Platform, places: Places) -> str {
-    if places.settings_dir is .Some(dir) { return dir.clone() }
+    if places.settings_dir is .Some(dir) && !dir.is_empty() { return dir.clone() }
     let base: Option<str> = match platform {
-        .Windows => places.local_app_data.clone()
+        .Windows => if places.local_app_data is .Some(dir) && !dir.is_empty() { .Some(dir.clone()) } else { .None }
         .Macos => below_home(places.home, "Library/Application Support")
-        .Linux => if places.xdg_config_home is .Some(dir) { .Some(dir.clone()) } else { below_home(places.home, ".config") }
+        .Linux => if places.xdg_config_home is .Some(dir) && dir.starts_with("/") { .Some(dir.clone()) } else { below_home(places.home, ".config") }
     }
     join(platform, base ?? places.temp.clone(), "Enquadre")
 }
 
 priv fn below_home(home: Option<str>, folder: str) -> Option<str> {
-    if home is .Some(home) { .Some(join(.Linux, home, folder)) } else { .None }
+    if home is .Some(home) && home.starts_with("/") { .Some(join(.Linux, home, folder)) } else { .None }
 }
 
 /// The program that opens the settings file as text, and its first arguments.

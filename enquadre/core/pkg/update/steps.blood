@@ -195,6 +195,8 @@ pub struct Installer {
     replaced: Vec<bool>
     /// How many of `CORE_LIBRARIES` were looked for in the archive.
     looked: u64
+    /// How many backups of an earlier update were deleted.
+    cleared: u64
     /// The signing team of the installed app.
     team: str
     license: str
@@ -222,6 +224,7 @@ pub fn Installer.new(config: Config, current: Version, release: Release, site: S
         set_aside: 0
         replaced: []
         looked: 0
+        cleared: 0
         team: ""
         license: ""
         problem: ""
@@ -314,8 +317,6 @@ priv fn Reply.is_kind(r: Reply, want: FileKind) -> bool {
 
 priv fn join(i: Installer, dir: str, name: str) -> str { std.path.join_in(i.site.platform.flavor(), dir, name) }
 
-priv fn Platform.flavor(p: Platform) -> std.path.PathFlavor { if p == .Windows { .Windows } else { .Posix } }
-
 /// Checks the release and starts the update for this kind of install.
 priv fn begin(mut i: Installer) -> Action {
     if !is_stable_update(i.current, i.release.version) { return stop(mut i, "No newer stable release is available.") }
@@ -357,7 +358,7 @@ priv fn aim(mut i: Installer, target: str) -> bool {
 /// A staging folder beside the target proves write access and guarantees same-volume renames.
 priv fn stage_beside(mut i: Installer, step: Step) -> Action {
     let dirs: Vec<str> = [i.folder.clone()]
-    expect(mut i, step, .MakeTempDir { dirs, prefix: ".enquadre-update-", same_volume_as: "" })
+    expect(mut i, step, .MakeTempDir { dirs, prefix: STAGING, same_volume_as: "" })
 }
 
 priv fn cannot_write(mut i: Installer, reply: Reply) -> Action {
@@ -494,14 +495,22 @@ priv fn installed_part(i: Installer, part: str) -> str {
     if part == i.fresh { i.target.clone() } else { join(i, i.folder, std.path.file_name_in(.Windows, part) ?? "") }
 }
 
-/// Looks for the next library in the archive; after the last one, the swap begins with what was found.
+/// Looks for the next library in the archive; after the last one, the swap can begin with what was found.
 priv fn look_for_library(mut i: Installer) -> Action {
     if i.looked == CORE_LIBRARIES.len {
         i.parts.push(i.fresh.clone())
-        return swap_part(mut i)
+        return clear_backup(mut i)
     }
     let path = join(i, join(i, i.stage, "extract"), CORE_LIBRARIES[i.looked])
     expect(mut i, .ZipLibrary, .Inspect { path, follow: false })
+}
+
+/// Deletes the next backup of an earlier update, that of the executable last. All go before the swap
+/// begins, so that afterwards [[Site.tidy]] can tell how far it came.
+priv fn clear_backup(mut i: Installer) -> Action {
+    if i.cleared > CORE_LIBRARIES.len { return swap_part(mut i) }
+    let file = if i.cleared == CORE_LIBRARIES.len { i.target.clone() } else { join(i, i.folder, CORE_LIBRARIES[i.cleared]) }
+    expect(mut i, .ZipClear, .Remove { path: portable_backup_path(file) })
 }
 
 /// Swaps the next file by way of a `.old` backup, since a running one can't be replaced.
@@ -510,8 +519,8 @@ priv fn swap_part(mut i: Installer) -> Action {
         i.license = join(i, join(i, i.stage, "extract"), "LICENSE.txt")
         return check_license(mut i)
     }
-    let path = portable_backup_path(installed_part(i, i.parts[i.set_aside]))
-    expect(mut i, .ZipClear, .Remove { path })
+    let path = installed_part(i, i.parts[i.set_aside])
+    expect(mut i, .ZipLook, .Inspect { path, follow: false })
 }
 
 priv fn place_part(mut i: Installer, is_replaced: bool) -> Action {
@@ -577,8 +586,10 @@ priv fn next_zip(mut i: Installer, reply: Reply) -> Action {
             look_for_library(mut i)
         },
         .ZipClear => {
-            let path = installed_part(i, i.parts[i.set_aside])
-            expect(mut i, .ZipLook, .Inspect { path, follow: false })
+            // Another window may still run from it.
+            if !reply.is_ok() { return stop_with(mut i, "Could not remove the backup of an earlier update", reply) }
+            i.cleared += 1
+            clear_backup(mut i)
         },
         .ZipLook => {
             // A copy whose runtime came with the system has nothing to set aside.
@@ -659,7 +670,10 @@ priv fn begin_app(mut i: Installer) -> Action {
 
 priv fn codesign_identity(bundle: str) -> Action { run("/usr/bin/codesign", ["-dv", "--verbose=2", bundle.clone()]) }
 
-priv fn app_caches(i: Installer) -> str { join(i, i.site.home, "Library/Caches/Enquadre") }
+/// Within `HOME`.
+priv const APP_CACHES: str = "Library/Caches/Enquadre"
+
+priv fn app_caches(i: Installer) -> str { join(i, i.site.home, APP_CACHES) }
 
 /// Downloads and mounts the disk image, then checks the app's Apple code signature, bundle
 /// identifier and signing team before anything is copied out.
@@ -739,7 +753,7 @@ priv fn stage_app(mut i: Installer) -> Action {
     if i.site.home.len > 0 { dirs.push(app_caches(i)) }
     dirs.push(i.site.temp_dir.clone())
     let same_volume_as = i.target.clone()
-    expect(mut i, .AppStage, .MakeTempDir { dirs, prefix: ".enquadre-update-", same_volume_as })
+    expect(mut i, .AppStage, .MakeTempDir { dirs, prefix: STAGING, same_volume_as })
 }
 
 /// The image is gone: carry on with the copied app, or finish cleaning up.
@@ -802,7 +816,7 @@ priv fn begin_image(mut i: Installer) -> Action {
     if image.len == 0 { return stop(mut i, "APPIMAGE path is not set.") }
     if !aim(mut i, image) { return stop(mut i, "Could not determine AppImage folder.") }
     let dir = i.folder.clone()
-    expect(mut i, .ImageFile, .MakeTempFile { dir, prefix: ".enquadre-update-", suffix: "" })
+    expect(mut i, .ImageFile, .MakeTempFile { dir, prefix: STAGING, suffix: "" })
 }
 
 priv fn next_image(mut i: Installer, reply: Reply) -> Action {

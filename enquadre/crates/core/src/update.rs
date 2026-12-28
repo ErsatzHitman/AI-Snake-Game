@@ -35,6 +35,10 @@ unsafe extern "C" {
     ) -> bool;
     fn enq_update_cask_probes(prefix: *const u8, prefix_len: usize, version: *const u8, version_len: usize, sink: Sink, context: *mut c_void) -> bool;
     fn enq_update_package(site: *const u8, len: usize, sink: Sink, context: *mut c_void) -> bool;
+    fn enq_update_staging_folders(site: *const u8, len: usize, sink: Sink, context: *mut c_void) -> bool;
+    fn enq_update_tidy(
+        site: *const u8, site_len: usize, folder: *const u8, folder_len: usize, names: *const u8, names_len: usize, sink: Sink, context: *mut c_void,
+    ) -> bool;
     fn enq_update_checks_in_background(config: *const u8, config_len: usize, method: *const u8, method_len: usize) -> bool;
     fn enq_update_checker_new(saved: *const u8, len: usize) -> u64;
     fn enq_update_checker_free(handle: u64) -> bool;
@@ -70,7 +74,7 @@ unsafe extern "C" {
 /// The most of a manifest worth reading; [`manifest_output`] and [`manifest_response`] refuse more.
 pub const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 /// The most of a tray request or reply worth reading.
-pub const MAX_IPC_BYTES: usize = 512 * 1024;
+pub const MAX_IPC_BYTES: usize = 3 * MAX_RESPONSE_BYTES + 64 * 1024;
 /// `COPYDATASTRUCT::dwData` of an update request.
 pub const UPDATE_COPYDATA_TAG: usize = 0x454E_5155;
 /// `WM_COPYDATA` result when the tray accepted and started the update.
@@ -438,6 +442,23 @@ impl Site {
     pub fn package(&self) -> Result<Option<UpdatePackage>, Trap> {
         let site = json(self);
         let (_, out) = collected(|sink, context| unsafe { enq_update_package(site.as_ptr(), site.len(), sink, context) })?;
+        Ok(read(&out))
+    }
+
+    /// The folders where a stopped update of this copy may have left something.
+    pub fn staging_folders(&self) -> Result<Vec<String>, Trap> {
+        let site = json(self);
+        let (_, out) = collected(|sink, context| unsafe { enq_update_staging_folders(site.as_ptr(), site.len(), sink, context) })?;
+        Ok(read(&out))
+    }
+
+    /// What to do about `names`, the entries of one of [`Site::staging_folders`], at the start of the
+    /// app: run the actions in order up to the first that fails, while no update runs.
+    pub fn tidy(&self, folder: &str, names: &[String]) -> Result<Vec<Action>, Trap> {
+        let (site, names) = (json(self), json(&names));
+        let (_, out) = collected(|sink, context| unsafe {
+            enq_update_tidy(site.as_ptr(), site.len(), folder.as_ptr(), folder.len(), names.as_ptr(), names.len(), sink, context)
+        })?;
         Ok(read(&out))
     }
 }

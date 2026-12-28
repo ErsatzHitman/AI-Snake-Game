@@ -73,3 +73,13 @@ test "cleanup leaves fresh replies" {
     assert !keeps_leftover("reply-1-1.json", .Some(60)) && !keeps_leftover("reply-1-1.json", .None)
     assert !keeps_leftover("setup-1.tmp", .Some(0))
 }
+
+test "the longest manifest reaches the tray" {
+    let release = Release {
+        manifest: .Some(SignedManifest { sha256sums: std.text.repeat("\x08", MAX_RESPONSE_BYTES / 2), sha256sums_sig: "s", assets: [ReleaseAsset { name: "a", url: "$PAGE/download/v0.2.0/a", size: 1 }] })
+        ..plain_release("0.2.0", "$PAGE/tag/v0.2.0")
+    }
+    assert parse_socket_request(site(), std.bytes.of_str(release.to_json())) is .Some(got) && got == release
+    let request = TrayRequest { reply_id: std.text.repeat("9", 48), release }
+    assert TrayRequest.parse(site(), std.bytes.of_str(request.encode())) is .Some(got) && got == request
+}

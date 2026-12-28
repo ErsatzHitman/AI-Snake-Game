@@ -104,7 +104,7 @@ test "shifted digits record as global shortcuts across layouts" {
 
 test "keys nothing types with work alone" {
     for p in ALL {
-        for (key, code) in [("f1", "F1"), ("f24", "F24"), ("print", "PrintScreen"), ("printscreen", "PrintScreen"), ("insert", "Insert")] {
+        for (key, code) in [("f1", "F1"), ("f20", "F20"), ("print", "PrintScreen"), ("printscreen", "PrintScreen"), ("insert", "Insert")] {
             assert accelerator(p, press(key, Mods {}, .None)) == .Ok(code.clone())
         }
         for (key, code) in [("delete", "Delete"), ("home", "Home"), ("end", "End"), ("pageup", "PageUp"), ("pagedown", "PageDown")] {
@@ -112,8 +112,30 @@ test "keys nothing types with work alone" {
             assert accelerator(p, press(key, Mods { alt: true }, .None)) == .Ok("alt+$code")
         }
         for key in ["a", "Q", "5", "space", "up"] { assert accelerator(p, press(key, Mods {}, .None)) is .Err(_) }
+        // macOS has no code for F24.
+        assert accelerator(p, press("f24", Mods {}, .None)) is .Ok(_) == !(p is .Macos)
     }
     assert accelerator(.Linux, press("s", Mods { ctrl: true, alt: true, shift: true, meta: true }, .None)) == .Ok("ctrl+alt+shift+super+KeyS")
+}
+
+test "a key known by its place is one the system registers" {
+    let ctrl = Mods { ctrl: true }
+    for p in ALL {
+        for code in ["Fn", "FnLock", "ControlLeft", "Unidentified", "", "+", "Digit10", "KeyboardLayoutSelect"] {
+            for mods in [Mods {}, ctrl] {
+                assert accelerator(p, press("a", mods, .Some(PhysicalKey { code: code.clone(), mods }))) == .Err("That key can't be a global shortcut.")
+            }
+        }
+        assert accelerator(p, press("a", ctrl, .Some(PhysicalKey { code: "KeyQ", mods: ctrl }))) == .Ok("ctrl+KeyQ")
+    }
+    assert accelerator(.Linux, press("find", Mods {}, .Some(PhysicalKey { code: "Find", mods: Mods {} }))) == .Err("Add a modifier key: that key is needed for typing.")
+}
+
+test "shortcuts are the same when the system gets the same keys" {
+    assert same_accelerator(.Macos, "ctrl+Help", "ctrl+Insert") && !same_accelerator(.Linux, "ctrl+Help", "ctrl+Insert")
+    assert same_accelerator(.Linux, "ctrl+Backslash", "ctrl+IntlBackslash") && !same_accelerator(.Macos, "ctrl+Backslash", "ctrl+IntlBackslash")
+    assert same_accelerator(.Macos, "MediaPlayPause", "mediaplaypause") && !same_accelerator(.Macos, "MediaPlayPause", "MediaRewind")
+    for p in ALL { assert !same_accelerator(p, "ctrl+Fn", "ctrl+Fn") }
 }
 
 test "every recorded key registers on every platform" {

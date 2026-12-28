@@ -103,31 +103,45 @@ priv fn for_sh(command: str, file: str) -> str {
 /// `text` in single quotes for a POSIX shell.
 priv fn quote(text: str) -> str { "'${text.replace("'", r"'\''")}'" }
 
-/// The link a finished command printed, if any. An error is the first line of its error output.
+/// The link a finished command printed, if any. An error is the first line of its error output
+/// that says something.
 pub fn command_outcome(ok: bool, output: str, errors: str) -> Answer<Option<str>> {
     if ok { return .Ok(link_in(output)) }
-    let lines = lines_of(errors)
-    .Err(if lines.is_empty() { "the command failed" } else { trimmed(lines[0]) })
+    for line in lines_of(errors) {
+        let line = trimmed(line)
+        if !line.is_empty() { return .Err(line) }
+    }
+    .Err("the command failed")
 }
 
-/// The first http(s) link in the command's output, which may be bare or inside JSON.
+/// The first http(s) link in the command's output, which may be bare, colored or inside JSON.
 pub fn link_in(output: str) -> Option<str> {
     // JSON may escape slashes as \/.
     let output = output.replace(r"\/", "/")
-    let from = std.num.min(output.find("http://") ?? output.len(), output.find("https://") ?? output.len())
-    if from == output.len() { return .None }
-    let to = from
-    for c in output[from..].chars() {
-        if std.text.is_whitespace(c) || c == '"' || c == '\'' || c == '<' || c == '>' { break }
-        to += std.text.from_scalar(c).len()
+    let at: u64 = 0
+    while at < output.len() {
+        let from = at + (output[at..].find("http") ?? output.len() - at)
+        at = from + 4
+        let scheme: u64 = if output[from..].starts_with("http://") { 7 } else if output[from..].starts_with("https://") { 8 } else { continue }
+        let to = from
+        for c in output[from..].chars() {
+            if ends_link(c) { break }
+            to += std.text.from_scalar(c).len()
+        }
+        if to > from + scheme { return .Some(output[from..to].clone()) }
     }
-    .Some(output[from..to].clone())
+    .None
+}
+
+priv fn ends_link(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c) || c < ' ' || c == 0x7f || c == '"' || c == '\'' || c == '<' || c == '>' || c == '\\'
 }
 
 /// Formats an after-capture failure with a concrete next step for desktop notifications.
 pub fn command_failed(error: str) -> str {
     let detail = trimmed(error)
-    while detail.ends_with(".") { detail = detail[0..detail.len() - 1].clone() }
-    if detail.is_empty() { return "After-capture command failed. Check the After capture command in Settings." }
-    "After-capture command failed: $detail. Check the After capture command in Settings."
+    let to = detail.len()
+    while to > 0 && detail.byte(to - 1) == '.' { to -= 1 }
+    if to == 0 { return "After-capture command failed. Check the After capture command in Settings." }
+    "After-capture command failed: ${detail[0..to]}. Check the After capture command in Settings."
 }

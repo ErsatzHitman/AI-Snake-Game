@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -92,13 +92,41 @@ pub fn play_shutter() {
 
 // ---- Copies
 
-/// Counts what went on the clipboard, so a slow command's link can't replace a newer copy.
-static COPIES: AtomicU64 = AtomicU64::new(0);
+/// Counts copies and saves, so a slow command's link can't replace what came after it. The lock is
+/// held while something goes on the clipboard: a copy that takes long is newer from its start.
+struct Turns(Mutex<u64>);
+
+static TURNS: Turns = Turns(Mutex::new(0));
+
+impl Turns {
+    /// Does a copy, and says which turn it was if it worked.
+    fn copy(&self, copy: impl FnOnce() -> bool) -> Option<u64> {
+        let mut turn = self.0.lock().unwrap();
+        *turn += 1;
+        copy().then_some(*turn)
+    }
+
+    /// The turn of a save.
+    fn save(&self) -> u64 {
+        let mut turn = self.0.lock().unwrap();
+        *turn += 1;
+        *turn
+    }
+
+    /// Copies the link that belongs to `turn`, unless there was a newer one.
+    fn link(&self, turn: u64, copy: impl FnOnce() -> bool) {
+        let newest = self.0.lock().unwrap();
+        if *newest == turn {
+            copy();
+        }
+    }
+}
+
 /// This process put something on the clipboard and, on Linux, takes it along when it exits.
 static OWNS_CLIPBOARD: AtomicBool = AtomicBool::new(false);
 
-/// Which copy this was, or `None`, after telling why, when the clipboard refused.
-fn set(clip: &Clip) -> Option<u64> {
+/// False, after telling why, when the clipboard refused.
+fn set(clip: &Clip) -> bool {
     let span = log::span("clipboard.set");
     let result = platform::copy(clip);
     span.finish_with(|| match clip {
@@ -107,10 +135,10 @@ fn set(clip: &Clip) -> Option<u64> {
     });
     if let Err(error) = &result {
         notify(&format!("Could not copy to the clipboard. {error}"));
-        return None;
+        return false;
     }
     OWNS_CLIPBOARD.store(true, Ordering::SeqCst);
-    Some(COPIES.fetch_add(1, Ordering::SeqCst) + 1)
+    true
 }
 
 /// Copies from this process. False, after telling why, when the clipboard refused. An image also
@@ -120,13 +148,13 @@ pub fn copy_here(clip: &Clip) -> bool {
 }
 
 fn copy_quick(clip: &Clip, quick: bool) -> bool {
-    let Some(number) = set(clip) else { return false };
+    let Some(turn) = TURNS.copy(|| set(clip)) else { return false };
     sound::play(Cue::Done);
     if let Clip::Image(image) = clip {
         if quick {
             notify_done(&format!("Copied {} × {}", image.width, image.height));
         }
-        after_capture(number, |command| files::run_on_image(command, image));
+        after_capture(|| turn, |command| files::run_on_image(command, image));
     }
     true
 }
@@ -182,13 +210,14 @@ pub fn take(report: Report) {
     }
 }
 
-/// Runs the after-capture command, if there is one, and copies the link it prints unless something
-/// newer than copy `number` is on the clipboard.
-fn after_capture(number: u64, run: impl FnOnce(&str) -> Result<Option<String>, String>) {
+/// Runs the after-capture command, if there is one, and copies the link it prints unless a copy or
+/// save came after its own `turn`.
+fn after_capture(turn: impl FnOnce() -> u64, run: impl FnOnce(&str) -> Result<Option<String>, String>) {
     let Some(command) = log::answer(store::load().command()).flatten() else { return };
+    let turn = turn();
     match run(&command) {
-        Ok(Some(link)) if COPIES.load(Ordering::SeqCst) == number => drop(set(&Clip::Text(link))),
-        Ok(_) => {}
+        Ok(Some(link)) => TURNS.link(turn, || set(&Clip::Text(link))),
+        Ok(None) => {}
         Err(error) => notify(&log::answer(config::command_failed(&error)).unwrap_or(error)),
     }
 }
@@ -197,7 +226,7 @@ fn after_capture(number: u64, run: impl FnOnce(&str) -> Result<Option<String>, S
 
 fn saved_here(path: &Path) {
     sound::play(Cue::Done);
-    after_capture(COPIES.load(Ordering::SeqCst), |command| files::run(command, path));
+    after_capture(|| TURNS.save(), |command| files::run(command, path));
 }
 
 /// Tells about a file that was written: the sound and the after-capture command.
@@ -263,6 +292,7 @@ pub fn quick_finish(image: Image, quick: QuickActions) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
     use tear_pbt::prelude::*;
 
     /// `RUNNING` is one for the process.
@@ -312,5 +342,93 @@ mod tests {
         })
         .runs(50)
         .check();
+    }
+
+    /// Editors copy and save at once, each with a command that takes its time to print a link: nothing
+    /// replaces what came after it, and the last one's link arrives.
+    #[tear_pbt::test]
+    fn no_link_replaces_something_newer() {
+        let time = || gens::u64_range(0..=3);
+        // A save or a copy, when it starts, how long the clipboard takes and how long the command.
+        let job = gens::tuple((bool::arbitrary(), time(), time(), gens::option(time())));
+        property(gens::vec(job, 1..=5), |cx, jobs| {
+            let sleep = |millis| std::thread::sleep(std::time::Duration::from_millis(millis));
+            let turns = Turns(Mutex::new(0));
+            // The turns whose image or link went on the clipboard.
+            let clipboard = Mutex::new(Vec::new());
+            let ends = std::thread::scope(|scope| {
+                let jobs = jobs.iter().map(|&(is_save, start, copying, link)| {
+                    let (turns, clipboard) = (&turns, &clipboard);
+                    scope.spawn(move || {
+                        sleep(start);
+                        let mut own = None;
+                        let turn = if is_save {
+                            turns.save()
+                        } else {
+                            let turn = turns.copy(|| {
+                                sleep(copying);
+                                let mut clipboard = clipboard.lock().unwrap();
+                                own = Some(clipboard.len());
+                                clipboard.push(0);
+                                true
+                            });
+                            turn.unwrap()
+                        };
+                        if let Some(own) = own {
+                            clipboard.lock().unwrap()[own] = turn;
+                        }
+                        let Some(link) = link else { return (turn, false) };
+                        sleep(link);
+                        turns.link(turn, || {
+                            sleep(copying);
+                            clipboard.lock().unwrap().push(turn);
+                            true
+                        });
+                        (turn, true)
+                    })
+                });
+                let jobs: Vec<_> = jobs.collect();
+                jobs.into_iter().map(|job| job.join().unwrap()).collect::<Vec<_>>()
+            });
+            let clipboard = clipboard.into_inner().unwrap();
+            let mut order: Vec<_> = ends.iter().map(|(turn, _)| *turn).collect();
+            order.sort_unstable();
+            prop_assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "turns {order:?}");
+            prop_assert!(clipboard.is_sorted(), "{clipboard:?}");
+            let last = ends.iter().max().unwrap();
+            cx.collect(if last.1 { "link" } else { "no link" });
+            prop_assert!(!last.1 || clipboard.last() == Some(&last.0), "{clipboard:?} after {ends:?}");
+        })
+        .cover("link", 20.)
+        .runs(100)
+        .check();
+    }
+
+    /// What TEAR found, one after the other: a link after a save, and one during a copy.
+    #[test]
+    fn an_older_link_is_dropped() {
+        let turns = Turns(Mutex::new(0));
+        let copied = turns.copy(|| true).unwrap();
+        let saved = turns.save();
+        turns.link(copied, || panic!("a save came after it"));
+        let mut is_linked = false;
+        turns.link(saved, || {
+            is_linked = true;
+            true
+        });
+        assert!(is_linked);
+        std::thread::scope(|scope| {
+            let (started, start) = std::sync::mpsc::channel();
+            let turns = &turns;
+            scope.spawn(move || {
+                turns.copy(|| {
+                    started.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    true
+                })
+            });
+            start.recv().unwrap();
+            turns.link(saved, || panic!("a copy has begun"));
+        });
     }
 }

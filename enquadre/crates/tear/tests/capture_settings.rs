@@ -183,6 +183,52 @@ fn a_change_keeps_every_other_line() {
     .check();
 }
 
+/// A line this version can't read never does harm: a switch goes off (discarding still asks),
+/// and anything else stays as it was. The original's tests ask for the same.
+#[tear_pbt::test]
+fn a_line_that_does_not_parse_is_harmless() {
+    let strange = gens::constant_from(["", "On", "yes", "1", "on ", " on", "true", "x y", "1000", "-1", "é", "Main", "newer"]);
+    let strange = gens::one_of([strange.map(str::to_owned), gens::string().max_len(6)]);
+    let texts = ["hotkey", "folder", "editor", "copy-shortcut", "save-shortcut", "last-save", "after"];
+    let name = gens::constant_from(NAMES).filter(move |name| !texts.contains(name));
+    property((settings(), name, strange), |cx, (settings, name, strange)| {
+        let line = format!("{name} {strange}");
+        let line = line.trim_end_matches('\r');
+        // What a value means is known from the other files; here it means nothing.
+        let known = ["on", "off", "main", "own", "system", "paddle"];
+        let means = known.contains(&line.split_once(' ').map_or("", |(_, value)| value)) || strange.trim().parse::<u32>().is_ok() || strange.contains(['\n', '\r']);
+        assume!(!means);
+        let text = format(&settings).unwrap();
+        cx.collect(name);
+        let same = match name {
+            "quality" | "delay" | "shortcut" | "region" => String::new(),
+            "confirm-discard" => format!("{name} on\n"),
+            "exports" => format!("{name} 0\n"),
+            _ => format!("{name} off\n"),
+        };
+        prop_assert_eq!(parse(&format!("{text}{line}\n")).unwrap(), parse(&format!("{text}{same}")).unwrap(), "{line:?}");
+    })
+    .check();
+}
+
+/// Every process finds the same settings, whatever folder it is started in.
+#[tear_pbt::test]
+fn the_settings_folder_is_a_fixed_place() {
+    let place = |set: &'static str| gens::option(gens::constant_from(["", set, set, "relative", "é 日"]).map(str::to_owned));
+    let platform = gens::constant_from([Platform::Linux, Platform::Macos]);
+    property((place("/sets"), place("/xdg"), place("/home/me"), platform), |cx, (settings_dir, xdg_config_home, home, platform)| {
+        let places = Places { settings_dir: settings_dir.clone(), local_app_data: None, xdg_config_home, home, temp: "/tmp".into() };
+        let folder = app_folder(platform, &places).unwrap();
+        let given = settings_dir.as_deref().is_some_and(|dir| dir != "/sets" && !dir.is_empty());
+        cx.collect(if given { "asked for" } else { "fixed" });
+        // A test may ask for any folder.
+        prop_assert!(given || folder.is_absolute(), "{folder:?} for {places:?}");
+        prop_assert!(settings_dir.as_deref() == Some("/sets") || given || folder.ends_with("Enquadre"), "{folder:?}");
+    })
+    .cover("fixed", 30.)
+    .check();
+}
+
 // ---- Saving
 
 fn settings() -> Gen<Settings> {
@@ -299,6 +345,8 @@ fn path() -> Gen<String> {
     gens::frequency([(5, parts), (1, below_home), (1, gens::string().max_len(12))])
 }
 
+/// The standard library splits by the rules of the system it runs on, so Linux paths need Linux or macOS.
+#[cfg(unix)]
 #[tear_pbt::test]
 fn paths_split_as_the_system_splits_them() {
     let home = gens::constant_from(["/home/me", "/", "", "/home/me/"]);

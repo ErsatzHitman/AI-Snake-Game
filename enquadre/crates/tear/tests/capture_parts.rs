@@ -184,6 +184,38 @@ fn a_desktop_screenshot_splits_into_its_outputs() {
     .check();
 }
 
+/// Monitors have real modes and any fractional scale, so their logical size is a rounded one.
+#[tear_pbt::test]
+fn rounded_logical_sizes_still_split() {
+    let mode = gens::constant_from([(1366, 768), (1920, 1080), (1920, 1200), (2256, 1504), (2560, 1440), (2880, 1800), (3440, 1440), (3840, 2160), (1080, 1920), (1600, 900)]);
+    let scale = gens::one_of([gens::constant_from([120, 150, 160, 180, 200, 210, 240, 360]), gens::i32_range(120..=360)]);
+    property((gens::vec(gens::tuple((mode, scale)), 1..=3),), |cx, (outputs,)| {
+        let most = f64::from(outputs.iter().map(|o| o.1).max().unwrap()) / 120.;
+        let mut x = 0;
+        let layout: Vec<OutputLayout> = outputs
+            .iter()
+            .map(|&((native_width, native_height), scale)| {
+                let logical = |v: i32| (f64::from(v) * 120. / f64::from(scale)).round() as i32;
+                let (left, w) = (x, logical(native_width));
+                x += w;
+                OutputLayout { logical: Rect::new(left, 0, x, logical(native_height)), native_width, native_height }
+            })
+            .collect();
+        let px = |v: i32| (f64::from(v) * most).round() as i32;
+        let (width, height) = (px(x), px(layout.iter().map(|o| o.logical.bottom).max().unwrap()));
+        cx.collect(if outputs.iter().any(|o| o.1 % 120 != 0) { "fractional" } else { "whole" });
+        let crops = portal_crops(&layout, width, height).unwrap();
+        prop_assert!(crops.is_some(), "no crops of {width} x {height} for {layout:?}");
+        for (crop, o) in crops.unwrap().iter().zip(&layout) {
+            // A pixel of the desktop is at most a rounding away.
+            let near = |a: i32, b: i32| (f64::from(a) - f64::from(b) * most).abs() <= 1.;
+            prop_assert!(near(crop.left, o.logical.left) && near(crop.right, o.logical.right) && near(crop.bottom, o.logical.bottom), "{crop:?}");
+        }
+    })
+    .cover("fractional", 30.)
+    .check();
+}
+
 #[tear_pbt::test]
 fn no_layout_breaks_the_crops() {
     let output = gens::tuple((wild_rect(), wild(), wild()))
@@ -402,6 +434,119 @@ fn names_count_up() {
         let name = numbered_name(&stem, &ext, n).unwrap();
         prop_assert_eq!(name, if n <= 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") });
         prop_assert_eq!(format_hex(color).unwrap(), format!("#{:06X}", color & 0xff_ffff));
+    })
+    .check();
+}
+
+// ---- Extremes
+
+/// A screenshot is as large as the displays are, and events come from anywhere.
+#[tear_pbt::test(runs = 25)]
+fn a_screen_of_any_shape_takes_any_events() {
+    let size = gens::constant_from([(65535, 1), (1, 65535), (65535, 3), (3, 20000), (1, 1), (2, 7), (4000, 9), (300, 200)]);
+    let scale = gens::constant_from([0.1f32, 0.5, 1.0, 1.05, 2.5, 8.0, 100.0, f32::NAN, f32::INFINITY, -1.0, 0.0]);
+    let place = || gens::one_of([gens::i32_range(-9..=400), gens::constant_from([i32::MIN, i32::MAX, 65534, 65535, 65536, -1, 0])]);
+    let event = gens::constant_from([Pointer::Down, Pointer::Move, Pointer::Up, Pointer::Move, Pointer::RightDown, Pointer::RightUp]);
+    let key = gens::constant_from(["Up", "Down", "Left", "Right", "Space", "m", "g", "w", "r", "Tab"]);
+    let step = gens::one_of([gens::tuple((event, place(), place())).map(|(e, x, y)| (Some(e), x, y, "")), key.map(|k| (None, 0, 0, k))]);
+    property((size, scale, gens::vec(step, 0..=9), gens::bool(), gens::bool()), |cx, ((w, h), scale, steps, shift, chosen)| {
+        let output = Output::display(w, h, scale);
+        let mut session = screen(Options { toggles: Toggles { snap: false, loupe: true, guides: true }, ..Default::default() }, &output);
+        cx.collect(if chosen { "chosen" } else { "open" });
+        if chosen {
+            session.key(&press("r")).unwrap();
+        }
+        let mut last = vec![7; (w * h * 4) as usize];
+        session.render(0, true, &mut last).unwrap().unwrap();
+        for (event, x, y, key) in steps {
+            let reply = match event {
+                Some(event) => session.pointer(0, event, x, y).unwrap(),
+                None => session.key(&KeyPress { shift, ..press(key) }).unwrap(),
+            };
+            let state = session.state().unwrap();
+            let full = Rect::new(0, 0, w, h);
+            // A drag that has not moved yet has no pixels.
+            for r in state.live.filter(|r| !state.dragging || r.width() * r.height() > 0).into_iter().chain(reply.selection) {
+                prop_assert!(holds(full, r) && r.width() > 0 && r.height() > 0, "{r:?}");
+                let pixels = session.crop(0, r).unwrap().unwrap();
+                prop_assert_eq!(pixels.len(), r.width() as usize * r.height() as usize * 4);
+            }
+            // What changed is all inside what the reply to the last frame says.
+            let before = last.clone();
+            let changed = session.render(0, false, &mut last).unwrap().unwrap();
+            prop_assert!(changed.iter().all(|&r| holds(full, r)), "{changed:?}");
+            for (i, (a, b)) in (0..).zip(before.chunks(4).zip(last.chunks(4))) {
+                prop_assert!(a == b || changed.iter().any(|&r| has(r, i % w, i / w)), "{} {}", i % w, i / w);
+            }
+            let mut fresh = vec![9; last.len()];
+            session.render(0, true, &mut fresh).unwrap().unwrap();
+            prop_assert!(fresh == last);
+        }
+    })
+    .cover("chosen", 20.)
+    .check();
+}
+
+/// A buffer or an output that doesn't fit gets nothing, and the next frame is still right.
+#[tear_pbt::test(runs = 60)]
+fn a_frame_that_does_not_fit_is_left_alone() {
+    let len = gens::one_of([gens::usize_range(0..=60 * 40 * 4 + 9), gens::constant_from([0, 60 * 40 * 4 - 1, 60 * 40 * 4 + 4])]);
+    property((len, gens::constant_from([0u32, 1, 7, u32::MAX]), gens::bool(), gens::i32_range(0..=59)), |_, (len, output, fresh, x)| {
+        assume!(output != 0 || len != 60 * 40 * 4);
+        let mut session = screen(Options::default(), &Output::display(60, 40, 1.0));
+        let mut frame = vec![0; 60 * 40 * 4];
+        session.render(0, true, &mut frame).unwrap().unwrap();
+        session.pointer(0, Pointer::Move, x, 20).unwrap();
+        let mut wrong = vec![5; len];
+        prop_assert!(session.render(output, fresh, &mut wrong).unwrap().is_none());
+        prop_assert!(wrong.iter().all(|&v| v == 5));
+        session.render(0, false, &mut frame).unwrap().unwrap();
+        let mut whole = vec![0; frame.len()];
+        session.render(0, true, &mut whole).unwrap().unwrap();
+        prop_assert!(frame == whole);
+    })
+    .check();
+}
+
+/// Names taken by files, folders and links to nothing are passed over, and no free one is.
+#[tear_pbt::test(runs = 60)]
+fn the_first_free_name_is_taken() {
+    let stem = gens::constant_from(["Enquadre 2026-01-02 03.04.05", "é 日", "a (2)", "%s", "..a"]);
+    let kinds = gens::vec(gens::u8_range(0..=3), 0..=12);
+    let root = std::env::temp_dir().join(format!("enquadre-names-{}", std::process::id()));
+    let mut n = 0;
+    property((stem, gens::constant_from(["png", "jpg"]), kinds), move |_, (stem, ext, kinds)| {
+        n += 1;
+        let folder = root.join(n.to_string());
+        std::fs::create_dir_all(&folder).unwrap();
+        for (i, kind) in (1..).zip(&kinds) {
+            let path = folder.join(numbered_name(stem, ext, i).unwrap());
+            match kind {
+                0 => {}
+                1 => std::fs::write(path, "").unwrap(),
+                2 => std::fs::create_dir(path).unwrap(),
+                #[cfg(unix)]
+                _ => std::os::unix::fs::symlink("/nowhere/at all", path).unwrap(),
+                #[cfg(not(unix))]
+                _ => std::fs::write(path, "").unwrap(),
+            }
+        }
+        let free = kinds.iter().position(|&kind| kind == 0).unwrap_or(kinds.len()) as u64 + 1;
+        let found = free_path(&folder, stem, ext).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        prop_assert_eq!(found, folder.join(numbered_name(stem, ext, free).unwrap()));
+    })
+    .check();
+}
+
+/// Every second of the countdown looks different, whatever the display's scale.
+#[tear_pbt::test(runs = 60)]
+fn every_second_has_its_own_picture() {
+    let second = || gens::u8_range(1..=10);
+    property((gens::constant_from([1.0f32, 1.25, 1.5, 2.0, 3.0]), second(), second()), |_, (scale, a, b)| {
+        let (one, other) = (countdown_sprite(scale, a).unwrap(), countdown_sprite(scale, b).unwrap());
+        prop_assert_eq!(one == other, a == b);
+        prop_assert_eq!((one.width, one.height, one.inset), (other.width, other.height, other.inset));
     })
     .check();
 }

@@ -225,7 +225,11 @@ impl Installed {
 pub fn install(release: &Release) -> Result<Installed, String> {
     let span = log::span("update.install");
     let installer = current().and_then(|current| Installer::new(config(), &current, release, &this_copy()).map_err(|trap| trap.to_string()));
-    let result = installer.and_then(|installer| steps::run(installer, &store::file("update.lock"), &net::download));
+    let result = installer.and_then(|installer| {
+        // The backups of an update that was stopped may be the only copies of the old files.
+        tidy_up();
+        steps::run(installer, &store::file("update.lock"), &net::download)
+    });
     span.finish_with(|| format!("{} ok={}", release.version, result.is_ok()));
     result
 }
@@ -234,13 +238,13 @@ pub fn install(release: &Release) -> Result<Installed, String> {
 pub fn clean_up() {
     let Ok(_lock) = Lock::take(&store::file("update.lock")) else { return };
     clear_folder(&updates_folder());
-    #[cfg(windows)]
-    if let Ok(exe) = platform::executable() {
-        for file in [exe.with_file_name("enquadre_core.dll"), exe.with_file_name("vcruntime140.dll"), exe] {
-            let mut old = file.into_os_string();
-            old.push(".old");
-            let _ = fs::remove_file(old);
-        }
+    steps::tidy(&this_copy());
+}
+
+/// The part of it beside this copy, which also ends an update that something stopped.
+fn tidy_up() {
+    if let Ok(_lock) = Lock::take(&store::file("update.lock")) {
+        steps::tidy(&this_copy());
     }
 }
 

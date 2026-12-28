@@ -50,6 +50,8 @@ pub fn accelerator(platform: Platform, press: KeyPress) -> Answer<str> {
         let .Some(code) = code_of(press.key) else { return .Err("That key can't be a global shortcut.") }
         (code.clone(), press.mods)
     }
+    // The windowing system also names keys no shortcut can hold ("Fn", "ControlLeft").
+    if native_key(platform, code) is .None { return .Err("That key can't be a global shortcut.") }
     let out = ""
     if m.ctrl { out.push("ctrl+") }
     if m.alt { out.push("alt+") }
@@ -96,7 +98,7 @@ priv fn code_of(key: str) -> Option<str> {
 /// Keys nothing types with. Windows also allows the navigation keys (people pick Delete); macOS
 /// and Linux desktops use them too much.
 priv fn works_alone(platform: Platform, code: str) -> bool {
-    if code.starts_with("F") || code == "PrintScreen" || code == "Insert" { return true }
+    if (code.len() > 1 && code.starts_with("F") && std.text.is_ascii_digit(code.byte(1))) || code == "PrintScreen" || code == "Insert" { return true }
     platform is .Windows && code is "Delete" | "Home" | "End" | "PageUp" | "PageDown"
 }
 
@@ -179,14 +181,13 @@ pub fn virtual_key_label(k: VirtualKey, key_name: Option<str>) -> str {
     out
 }
 
-/// Whether two accelerators are the same shortcut. One that can't be registered equals nothing.
+/// Whether two accelerators are the same shortcut: the system would get the same keys. One that
+/// can't be registered equals nothing.
 pub fn same_accelerator(platform: Platform, left: str, right: str) -> bool {
-    if platform is .Windows {
-        let .Some(key) = to_virtual_key(left) else { return false }
-        return to_virtual_key(right) == .Some(key)
-    }
-    let .Some(key) = parse_hotkey(platform, left) else { return false }
-    parse_hotkey(platform, right) == .Some(key)
+    let .Some(key) = native_key(platform, left) else { return false }
+    if native_key(platform, right) != .Some(key) { return false }
+    // macOS has no numbers for media keys.
+    !key.media || parse_hotkey(platform, left) == parse_hotkey(platform, right)
 }
 
 /// A quick shortcut: the saved one, or the main shortcut plus a modifier it doesn't already use

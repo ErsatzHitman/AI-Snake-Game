@@ -37,21 +37,33 @@ pub fn Session.placement(s: Session) -> Placement {
 
 priv fn snapped(s: Session, v: f32) -> f32 { (v * s.scale).round() / s.scale }
 
-/// Logical pixels per output pixel.
-pub fn Session.view_scale(s: Session) -> f32 { s.placement().rect.w / frame_size(s).w }
+/// Logical pixels per output pixel. The longer side tells best: rounding to device pixels bends it
+/// least.
+pub fn Session.view_scale(s: Session) -> f32 {
+    let k = pixel_size(s)
+    let size = frame_size(s)
+    if size.w >= size.h { k.w } else { k.h }
+}
+
+/// The size of a painted output pixel, which on a long thin image isn't square.
+priv fn pixel_size(s: Session) -> model.Size {
+    let rect = s.placement().rect
+    let size = frame_size(s)
+    model.Size { w: rect.w / size.w, h: rect.h / size.h }
+}
 
 /// Window position to oriented image space, and back.
 pub fn Session.to_work(s: Session, p: model.Pt) -> model.Pt {
     let rect = s.placement().rect
-    let k = rect.w / frame_size(s).w
-    s.editor.layout(cropping(s)).from_output(model.pt((p.x - rect.x) / k, (p.y - rect.y) / k))
+    let k = pixel_size(s)
+    s.editor.layout(cropping(s)).from_output(model.pt((p.x - rect.x) / k.w, (p.y - rect.y) / k.h))
 }
 
 pub fn Session.to_view(s: Session, p: model.Pt) -> model.Pt {
     let rect = s.placement().rect
-    let k = rect.w / frame_size(s).w
+    let k = pixel_size(s)
     let out = s.editor.layout(cropping(s)).to_output(p)
-    model.pt(rect.x + out.x * k, rect.y + out.y * k)
+    model.pt(rect.x + out.x * k.w, rect.y + out.y * k.h)
 }
 
 priv fn rect_view(s: Session, r: model.Rect) -> model.Rect {
@@ -199,7 +211,9 @@ priv fn press_shape(mut s: Session, p: model.Pt, hit: Option<u64>, clicks: u32) 
         s.editing_fill = false
         if clicks == 2 && text_at(s, i).is_some() {
             begin_typing(mut s, i)
-        } else if s.typing_index() != .Some(i) {
+        } else if s.typing_index() == .Some(i) {
+            ask_caret(mut s, i, p)
+        } else {
             s.drag = .Move { index: i, last: p }
         }
         return
@@ -214,12 +228,8 @@ priv fn press_shape(mut s: Session, p: model.Pt, hit: Option<u64>, clicks: u32) 
         s.selected = .Some(i)
         if s.typing_index() != .Some(i) {
             begin_typing(mut s, i)
-            return
-        }
-        commit_composition(mut s)
-        let shape = s.editor.oriented(i)
-        if shape.kind is .Text { at, text, .. } {
-            s.caret_wait = .Some(CaretAsk { text: text.clone(), at: p.sub(at), font_size: shape.font_size() })
+        } else {
+            ask_caret(mut s, i, p)
         }
         return
     }
@@ -228,6 +238,15 @@ priv fn press_shape(mut s: Session, p: model.Pt, hit: Option<u64>, clicks: u32) 
     let index = s.editor.push_oriented(new_shape(s, model.pt(p.x, p.y - font * 0.625)))
     s.typing = .Some(TextEdit.at_end(index, ""))
     s.selected = .Some(index)
+}
+
+/// A click at `p` in text `index`, which is being typed, moves the caret there.
+priv fn ask_caret(mut s: Session, index: u64, p: model.Pt) {
+    commit_composition(mut s)
+    let shape = s.editor.oriented(index)
+    if shape.kind is .Text { at, text, .. } {
+        s.caret_wait = .Some(CaretAsk { text: text.clone(), at: p.sub(at), font_size: shape.font_size() })
+    }
 }
 
 priv fn place_caret(mut s: Session, offset: u64) {
@@ -318,10 +337,11 @@ priv fn drag_to(mut s: Session, at: model.Pt, shift: bool) {
         .CropMove(offset) => {
             let crop = s.crop_rect()
             let area = s.editor.layout(true).visible
+            // On whole pixels before both ends are rounded, or half a pixel could change the size.
             let origin = p.sub(offset)
             s.editor.set_crop(model.Rect {
-                x: origin.x.max(area.x + 1.0 - crop.w).min(area.right() - 1.0)
-                y: origin.y.max(area.y + 1.0 - crop.h).min(area.bottom() - 1.0)
+                x: origin.x.round().max(area.x + 1.0 - crop.w).min(area.right() - 1.0)
+                y: origin.y.round().max(area.y + 1.0 - crop.h).min(area.bottom() - 1.0)
                 w: crop.w
                 h: crop.h
             })

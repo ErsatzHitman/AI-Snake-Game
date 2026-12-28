@@ -317,7 +317,7 @@ test "swaps a portable Windows executable through a backup" {
     let d = disk_for(portable())
     let a = drive(mut d, portable())
     assert a is .Finish { launch } && launch.program == r"D:\Tools\Enquadre.exe" && launch.env_remove.is_empty()
-    assert log_of(d) == "lock stage download mkdir tar.exe inspect inspect inspect remove inspect rename rename remove inspect rename rename remove inspect rename rename inspect inspect copy remove"
+    assert log_of(d) == "lock stage download mkdir tar.exe inspect inspect inspect remove remove remove inspect rename rename inspect rename rename inspect rename rename inspect inspect copy remove"
     assert read(d, r"D:\Tools\Enquadre.exe") == "new" && read(d, r"D:\Tools\Enquadre.exe.old") == "old"
     assert read(d, r"D:\Tools\enquadre_core.dll") == "new core" && read(d, r"D:\Tools\enquadre_core.dll.old") == "old core"
     assert read(d, r"D:\Tools\vcruntime140.dll") == "new runtime" && read(d, r"D:\Tools\vcruntime140.dll.old") == "old runtime"
@@ -334,7 +334,7 @@ test "a portable copy without a runtime of its own gets one" {
 test "a portable copy keeps its executable and library of one version when a swap fails" {
     let placing = "Could not put updated executable in place: boom"
     let moving = "Could not move current executable out of the way: boom"
-    for (at, is_placing) in [(10u64, false), (11u64, true), (14u64, false), (15u64, true), (18u64, false), (19u64, true)] {
+    for (at, is_placing) in [(12u64, false), (13u64, true), (15u64, false), (16u64, true), (18u64, false), (19u64, true)] {
         let d = Disk { fault_at: at, ..disk_for(portable()) }
         assert failure(drive(mut d, portable())) == (if is_placing { placing } else { moving })
         assert read(d, r"D:\Tools\Enquadre.exe") == "old" && read(d, r"D:\Tools\enquadre_core.dll") == "old core"

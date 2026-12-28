@@ -99,7 +99,9 @@ fn write(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Re
     if new == old && path.exists() {
         return Ok(());
     }
-    let mut temp = tempfile::NamedTempFile::new_in(folder).map_err(told)?;
+    // Always the same name, so what a killed writer left goes with the next change. The lock keeps others off it.
+    let _ = fs::remove_file(path.with_extension("tmp"));
+    let mut temp = tempfile::Builder::new().prefix(path.file_stem().unwrap_or_default()).suffix(".tmp").rand_bytes(0).tempfile_in(folder).map_err(told)?;
     temp.write_all(new.as_bytes()).map_err(told)?;
     replace(temp, path).map_err(told)
 }
@@ -191,6 +193,16 @@ mod tests {
         assert!(write(&path, |text| Ok(text.into())).is_err());
     }
 
+    #[test]
+    fn what_a_killed_writer_left_goes() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.txt");
+        fs::write(folder.path().join("settings.tmp"), "half a fi").unwrap();
+        write(&path, |_| Ok("sound off\n".into())).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "sound off\n");
+        assert!(!folder.path().join("settings.tmp").exists());
+    }
+
     /// Not a test by itself: `writers_in_other_processes` runs it as another process of the app.
     #[test]
     fn a_writer() {
@@ -253,6 +265,9 @@ mod tests {
             prop_assert!((7 + told..=7 + told + killed).contains(&exports), "{exports} after {ends:?}");
             // And nothing keeps the next one from writing.
             write(&path, |text| config::merge(text, |settings| settings.exports = 1).unwrap()).unwrap();
+            let mut names: Vec<_> = fs::read_dir(folder.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            prop_assert_eq!(names, ["settings.lock", "settings.txt"]);
         })
         .cover("whole", 5.)
         .runs(15)

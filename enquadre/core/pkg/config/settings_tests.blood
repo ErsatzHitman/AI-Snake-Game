@@ -274,4 +274,11 @@ test "the app folder follows each platform's variables" {
     assert app_folder(.Linux, Places { home: .Some("/h"), temp: "/t" }) == "/h/.config/Enquadre"
     for platform in [Platform.Macos, .Linux] { assert app_folder(platform, Places { temp: "/t" }) == "/t/Enquadre" }
     assert app_folder(.Linux, Places { settings_dir: .Some("d"), home: .Some("/h"), temp: "/t" }) == "d"
+    // An empty or relative variable is no place.
+    for bad in ["", "x"] {
+        let places = Places { xdg_config_home: .Some(bad.clone()), home: .Some("/h"), temp: "/t" }
+        assert app_folder(.Linux, places) == "/h/.config/Enquadre"
+        for platform in [Platform.Macos, .Linux] { assert app_folder(platform, Places { home: .Some(bad.clone()), temp: "/t" }) == "/t/Enquadre" }
+    }
+    assert app_folder(.Windows, Places { settings_dir: .Some(""), local_app_data: .Some(""), temp: r"C:\T" }) == r"C:\T\Enquadre"
 }

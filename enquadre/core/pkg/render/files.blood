@@ -27,13 +27,51 @@ pub fn Format.extension(f: Format) -> str {
 /// flatten onto white. WebP is lossless, and holds at most 16384 pixels a side.
 pub fn encode(source: image.Image, format: Format, quality: u32) -> Vec<u8> fails { image.Error } {
     match format {
-        .Png => image.png_encode(source)?
+        // `image` refuses larger ones.
+        .Png => if source.w.to_u64() * source.h.to_u64() > MAX_DECODED { large_png(source.w, source.h, source.pixels) } else { image.png_encode(source)? }
         .Webp => image.webp_encode(source)?
         .Jpeg => {
             let q = std.num.clamp(quality, 1, 100)
             if is_opaque(source.pixels) { image.jpeg_encode(source, q)? } else { image.jpeg_encode(on_white(source), q)? }
         }
     }
+}
+
+/// A PNG file of any size, with less effort for a small file than `image` makes.
+priv fn large_png(w: u32, h: u32, pixels: [u8]) -> Vec<u8> {
+    let row = w.to_u64() * 4
+    // Each row says how it was filtered: here every byte becomes the difference to the one above.
+    let rows = Vec.filled<u8>((row + 1) * h.to_u64(), 0)
+    for y in 0..h.to_u64() {
+        let at = y * (row + 1)
+        let from = y * row
+        rows[at] = 2
+        for i in 0..row {
+            let above: u8 = if y > 0 { pixels[from - row + i] } else { 0 }
+            rows[at + 1 + i] = pixels[from + i].wrapping_sub(above)
+        }
+    }
+    let out = b"\x89PNG\r\n\x1a\n".to_vec()
+    let size: Vec<u8> = []
+    push_big_endian(mut size, w)
+    push_big_endian(mut size, h)
+    // 8 bits a channel, RGBA, no interlacing.
+    size.push_bytes(b"\x08\x06\x00\x00\x00")
+    push_chunk(mut out, b"IHDR", size)
+    push_chunk(mut out, b"IDAT", std.compress.deflate.deflate_zlib_level(rows, 3))
+    push_chunk(mut out, b"IEND", [])
+    out
+}
+
+priv fn push_chunk(mut out: Vec<u8>, name: [u8], data: [u8]) {
+    push_big_endian(mut out, data.len().to_u32())
+    out.push_bytes(name)
+    out.push_bytes(data)
+    push_big_endian(mut out, std.hash.crc32_from(std.hash.crc32(name), data))
+}
+
+priv fn push_big_endian(mut out: Vec<u8>, v: u32) {
+    for shift in [24u32, 16, 8, 0] { out.push((v >> shift).to_u8()) }
 }
 
 /// [[encode]] for pixels that aren't an image yet. `None` when they aren't `w` x `h` or don't
@@ -82,10 +120,48 @@ priv fn opened(bytes: [u8]) -> image.Image fails { image.Error } {
     let caps = image.Caps { max_pixels: MAX_DECODED, max_chunks: 65536 }
     let header = image.inspect(bytes, caps)?
     match header.format {
-        .Png | .Jpeg | .Gif | .Webp | .Bmp => image.decode(bytes, caps)?
+        .Png | .Jpeg | .Webp | .Bmp => image.decode(bytes, caps)?
+        .Gif => {
+            let out = image.decode(bytes, caps)?
+            clear_around_gif_frame(bytes, mut out)
+            out
+        }
         _ => fail image.Error.Unsupported
     }
 }
+
+/// Clears what the first frame leaves free. `image` fills it with the file's background color, which
+/// browsers ignore.
+priv fn clear_around_gif_frame(file: [u8], mut out: image.Image) {
+    // Every table is there: the file has been decoded.
+    let at: u64 = 13
+    if gif_byte(file, 10) & 0x80 != 0 { at += 6 << (gif_byte(file, 10) & 7) }
+    while gif_byte(file, at) == 0x21 {
+        at += 2
+        while gif_byte(file, at) > 0 { at += gif_byte(file, at) + 1 }
+        at += 1
+    }
+    if gif_byte(file, at) != 0x2c { return }
+    let area = model.PixelRect {
+        x0: std.num.min(gif_side(file, at + 1), out.w)
+        y0: std.num.min(gif_side(file, at + 3), out.h)
+        x1: std.num.min(gif_side(file, at + 1) + gif_side(file, at + 5), out.w)
+        y1: std.num.min(gif_side(file, at + 3) + gif_side(file, at + 7), out.h)
+    }
+    for y in 0..out.h {
+        if y < area.y0 || y >= area.y1 {
+            fill_span(mut out, y, 0, out.w, 0)
+        } else {
+            fill_span(mut out, y, 0, area.x0, 0)
+            fill_span(mut out, y, area.x1, out.w, 0)
+        }
+    }
+}
+
+/// A byte of the file, or 0 past its end.
+priv fn gif_byte(file: [u8], at: u64) -> u64 { if at < file.len() { file[at].to_u64() } else { 0 } }
+
+priv fn gif_side(file: [u8], at: u64) -> u32 { (gif_byte(file, at) | (gif_byte(file, at + 1) << 8)).to_u32() }
 
 /// A PNG file with only the chunks that make up the picture, or `None` for another format. `image`
 /// refuses an empty `tRNS` chunk, bytes after the end and a missing end. Other readers don't.

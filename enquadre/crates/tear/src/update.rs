@@ -14,14 +14,14 @@ const BUG: &str = "lost-piece";
 const DAY: u64 = 24 * 60 * 60;
 /// More than any update takes.
 const MANY: usize = 60;
-const REACHED: [&str; 7] = ["installed", "failed", "undone", "three at once", "digest", "checked", "slept"];
+const REACHED: [&str; 8] = ["installed", "restarted", "failed", "undone", "three at once", "digest", "checked", "slept"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Act {
     Begin { scene: Scene },
     /// Runs the next `count` actions of an update; the first one with `fault`.
     Step { n: usize, count: usize, fault: Option<Fault> },
-    /// Drops an update in the middle, as a killed app does.
+    /// Drops an update in the middle, as a killed app does, and starts the app again.
     Kill { n: usize },
     Hash { n: usize, len: usize, byte: u8 },
     Digest { n: usize },
@@ -125,8 +125,20 @@ impl Office {
             }
             Act::Kill { n } => {
                 if !self.updates.is_empty() {
-                    let update = self.updates.remove(n % self.updates.len());
-                    update.check()?;
+                    let Update { mut machine, .. } = {
+                        let update = self.updates.remove(n % self.updates.len());
+                        update.check()?;
+                        update
+                    };
+                    machine.mounted = None;
+                    // Another backup without the executable's is not of an update that finished.
+                    if machine.can_start() && (machine.scene.stale == 0 || machine.scene.stale & 1 == 1) {
+                        machine.restart(false);
+                        if !machine.is_sound() || !machine.leftovers().is_empty() {
+                            return Err(wrong(format!("the next start left {:?} after {:?}", machine.files, machine.log)));
+                        }
+                        self.seen.push("restarted");
+                    }
                 }
             }
             Act::Hash { n, len, byte } => {

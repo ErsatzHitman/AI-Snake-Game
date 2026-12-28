@@ -99,6 +99,8 @@ pub struct Model {
     hover: Option<Rect>,
     phase: Phase,
     right: bool,
+    /// The output the pointer was last on, and where.
+    pointer: Option<(usize, Point)>,
 }
 
 const ORDER: [Action; 3] = [Action::Copy, Action::Save, Action::Edit];
@@ -161,6 +163,7 @@ impl Model {
             hover: None,
             phase: Phase::Idle,
             right: false,
+            pointer: None,
         }
     }
 
@@ -244,6 +247,7 @@ impl Model {
         if index >= self.outputs.len() {
             return told(Response::Ignored);
         }
+        self.pointer = Some((index, p));
         match kind {
             Kind::RightDown => {
                 self.right = true;
@@ -274,7 +278,7 @@ impl Model {
             switched = true;
         }
         let bar = bar.filter(|_| !switched);
-        let button = bar.and_then(|bar| [bar.copy, bar.save, bar.edit].iter().position(|&r| holds(r, p)).map(|i| ORDER[i]));
+        let button = bar.and_then(|bar| button_at(bar, p));
         Told { response: self.press(kind, p, button), switched }
     }
 
@@ -284,23 +288,16 @@ impl Model {
         }
         let (w, h) = self.size();
         let inside = at(p.x.clamp(0, w), p.y.clamp(0, h));
-        if let Phase::Chosen { hot, focus, pressed, .. } = &mut self.phase {
+        if let Phase::Chosen { focus, pressed, .. } = &mut self.phase {
             match kind {
                 Kind::Down if button.is_some() => {
                     (*pressed, *focus) = (button, button);
                     return Response::Redraw;
                 }
                 Kind::Down => {}
-                Kind::Move => {
-                    if pressed.is_some() || *hot == button {
-                        return Response::Ignored;
-                    }
-                    *hot = button;
-                    return Response::Redraw;
-                }
+                Kind::Move => return Response::Ignored,
                 _ => {
                     let Some(held) = pressed.take() else { return Response::Ignored };
-                    *hot = button;
                     return if button == Some(held) { Response::Done { action: held } } else { Response::Redraw };
                 }
             }
@@ -509,6 +506,16 @@ impl Model {
         }
     }
 
+    /// The button under the pointer is lit, unless one is held. `bar` is the one that shows now.
+    fn light(&mut self, bar: Option<BarLayout>) -> bool {
+        let over = self.pointer.filter(|(index, _)| *index == self.active);
+        let under = over.zip(bar).and_then(|((_, p), bar)| button_at(bar, p));
+        match &mut self.phase {
+            Phase::Chosen { hot, pressed: None, .. } if !self.right => std::mem::replace(hot, under) != under,
+            _ => false,
+        }
+    }
+
     fn live(&self) -> Option<Rect> {
         match &self.phase {
             Phase::Idle => self.hover,
@@ -540,6 +547,10 @@ impl Model {
     fn held(&self) -> bool {
         self.right || self.is_dragging() || matches!(self.phase, Phase::Chosen { pressed: Some(_), .. })
     }
+}
+
+fn button_at(bar: BarLayout, p: Point) -> Option<Action> {
+    [bar.copy, bar.save, bar.edit].iter().position(|&r| holds(r, p)).map(|i| ORDER[i])
 }
 
 fn span(drag: &Drag) -> Rect {
@@ -627,8 +638,7 @@ impl Screen {
             _ => (0, at(0, 0)),
         };
         let before = self.model.toggles;
-        let was = self.model.active;
-        let expected = self.model.apply(event, index, p, self.bar);
+        let mut expected = self.model.apply(event, index, p, self.bar);
         let s = &mut self.session;
         let reply = match event {
             Event::Pointer { kind, .. } => {
@@ -653,6 +663,13 @@ impl Screen {
             }
         };
         let state = sound(self.session.state())?;
+        if let Some(told) = &mut expected
+            && self.model.light(state.bar)
+            && told.response == Response::Ignored
+        {
+            told.response = Response::Redraw;
+            self.seen.insert("lit by itself");
+        }
         ensure!(state == self.model.state(state.bar), "{event:?} left {state:?}, not {:?}", self.model.state(state.bar));
         ensure!(state.bar.is_some() == state.selected, "the bar shows with a selection, and only then: {state:?}");
         self.bar = state.bar;
@@ -666,10 +683,7 @@ impl Screen {
             ensure!(inside, "{r:?} leaves the {w}x{h} screen");
         }
         if let (Some(reply), Some(told)) = (&reply, expected) {
-            let on_active = matches!(event, Event::Pointer { kind: Kind::Down | Kind::Move | Kind::Up, .. });
-            // An event the session passes by tells nothing about the bar.
-            let passed = index as usize >= count || (!told.switched && index as usize != was);
-            self.check_reply(reply, &told, before, p, on_active && !passed)?;
+            self.check_reply(reply, &told, before)?;
         }
         self.follow(event, reply.as_ref())?;
         Ok(reply)
@@ -692,7 +706,7 @@ impl Screen {
         see(state.live.is_some_and(|r| state.dragging && r.width() == 0), "empty drag");
     }
 
-    fn check_reply(&mut self, reply: &Reply, told: &Told, before: Toggles, p: Point, on_bar: bool) -> Result<(), String> {
+    fn check_reply(&mut self, reply: &Reply, told: &Told, before: Toggles) -> Result<(), String> {
         let m = &self.model;
         let color = match told.response {
             Response::PickColor { at } => {
@@ -712,7 +726,7 @@ impl Screen {
             color,
             toggles: (m.toggles != before).then_some(m.toggles),
             captured: m.held(),
-            on_bar: on_bar && self.bar.is_some_and(|bar| holds(bar.frame, p)),
+            on_bar: m.pointer.zip(self.bar).is_some_and(|((index, p), bar)| index == m.active && holds(bar.frame, p)),
         };
         ensure!(*reply == expected, "told {reply:?}, not {expected:?}");
         match told.response {
@@ -819,30 +833,33 @@ impl Screen {
         }
         let mut line = 0;
         if let Some(r) = live {
-            let k = display_at(o, at(r.left, r.top)).scale;
+            let on = display_at(o, at(r.left, r.top));
+            let k = on.scale;
             line = (k.round() as i32).max(1);
             let digits = format!("{} x {}", r.width(), r.height()).len() as f32;
             let (w, h) = (((digits * 7.2).ceil() + 17.) * k, 25. * k);
-            let left = r.left.min(o.width - w as i32).max(0);
+            let left = r.left.min(on.area.right - w as i32).max(on.area.left);
             let reach = (h + 7. * k) as i32 + line + 1;
             covers.push(Rect::new(left - 1, r.top - reach, left + w as i32 + 2, r.top + reach));
         }
         if active && let Some(bar) = self.bar {
             let on = display_at(o, at(live.unwrap().right - 1, live.unwrap().bottom - 1));
-            let rim = (13. * on.scale) as i32 + 1;
+            let rim = (13. * on.scale).ceil() as i32 + 1;
             // The picture is as wide as the bar would like to be.
-            let right = bar.frame.right.max(bar.edit.right + (5. * on.scale) as i32) + rim;
+            let right = bar.frame.right.max(bar.edit.right + (5. * on.scale).ceil() as i32) + rim;
             covers.push(Rect::new(bar.frame.left - rim, bar.frame.top - rim, right, bar.frame.bottom + rim));
         }
         let p = m.cursor;
         let mut loupe = None;
         if active && m.toggles.loupe && !chosen && p.x >= 0 && p.y >= 0 {
-            let k = display_at(o, p).scale;
+            let on = display_at(o, p);
+            let k = on.scale;
             let (cell, gap, label) = (((8. * k).round() as i32).max(2), (20. * k) as i32, (48. * k) as i32);
             let side = cell * 15;
-            let x = if p.x + gap + side <= o.width { p.x + gap } else { p.x - gap - side };
-            let y = if p.y + gap + side + label <= o.height { p.y + gap } else { p.y - gap - side - label };
-            let wide = side.max((121. * k) as i32 + 1);
+            let text = format!("{}, {}", p.x, p.y).len() as f32;
+            let wide = side.max((((text * 7.2).ceil() + 16.).max(120.) * k).ceil() as i32);
+            let x = if p.x + gap + wide <= on.area.right { p.x + gap } else { p.x - gap - wide };
+            let y = if p.y + gap + side + label <= on.area.bottom { p.y + gap } else { p.y - gap - side - label };
             covers.push(Rect::new(x, y, x + wide, y + side + label));
             loupe = Some((x, y, cell));
         }
@@ -1001,11 +1018,11 @@ impl Test for CaptureScreen {
                 act(key("c")),
                 act(key("r")),
             ],
-            Phase::Drag(_) => vec![
+            Phase::Drag(ref drag) => vec![
                 Choice::generated("drag", any_pointer([0, 1, 1])).weight(8),
-                Choice::generated("edge", to_the_edge()).weight(4),
-                act(key("Space")).weight(3),
-                act(Event::SpaceUp).weight(4),
+                Choice::generated("edge", to_the_edge()).weight(if drag.carried { 12 } else { 4 }),
+                act(key("Space")).weight(5),
+                act(Event::SpaceUp).weight(if drag.carried { 8 } else { 1 }),
             ],
             Phase::Chosen { .. } => vec![Choice::generated("bar", on("Button", ["Move", "Down", "Up"])).weight(12)],
         });

@@ -157,6 +157,8 @@ exports! {
     enq_update_install_method(b b b s) bool;
     enq_update_cask_probes(b b s) bool;
     enq_update_package(b s) bool;
+    enq_update_staging_folders(b s) bool;
+    enq_update_tidy(b b b s) bool;
     enq_update_checks_in_background(b b) bool;
     enq_update_checker_new(b) u64;
     enq_update_checker_free(h) bool;

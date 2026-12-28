@@ -1,0 +1,75 @@
+/// What the start of the app does about updates that something stopped in the middle: a crash, a
+/// power cut, or an undo that failed itself.
+namespace update
+
+/// The start of the name of every staging file and folder.
+priv const STAGING: str = ".enquadre-update-"
+
+/// The folders where an update of this copy may leave something, but for the `updates` folder.
+pub fn Site.staging_folders(s: Site) -> Vec<str> {
+    let flavor = s.platform.flavor()
+    let .Some(package) = s.package() else { return [] }
+    let target = match package.kind {
+        .LinuxAppImage => s.appimage.clone(),
+        .MacOsDmg => macos_app_bundle(s.exe) ?? "",
+        .WindowsInstaller | .WindowsPortable | .LinuxTarball => s.exe.clone(),
+    }
+    let out: Vec<str> = []
+    if std.path.parent_view_in(flavor, target) is .Some(folder) && folder.len > 0 { out.push(folder.to_owned()) }
+    if package.kind == .MacOsDmg {
+        if s.home.len > 0 { out.push(std.path.join_in(flavor, s.home, APP_CACHES)) }
+        if s.temp_dir.len > 0 { out.push(s.temp_dir.clone()) }
+    }
+    out
+}
+
+/// What to do about `names`, the entries of `folder`, one of [[Site.staging_folders]]. Run the
+/// actions in order up to the first that fails, while holding `update.lock`.
+pub fn Site.tidy(s: Site, folder: str, names: Vec<str>) -> Vec<Action> {
+    let flavor = s.platform.flavor()
+    let out: Vec<Action> = []
+    let is_portable = (s.package() is .Some(package)) && package.kind == .WindowsPortable
+        && (std.path.parent_view_in(flavor, s.exe) ?? "") == folder
+    if is_portable { tidy_backups(s, folder, names, mut out) }
+    for name in names {
+        if std.text.starts_with(name, STAGING) { out.push(.Remove { path: std.path.join_in(flavor, folder, name) }) }
+    }
+    // Last, because one that is still in use can't be deleted.
+    if is_portable {
+        for library in CORE_LIBRARIES {
+            let spare = "$library.new"
+            if has_name(names, spare) { out.push(.Remove { path: std.path.join_in(flavor, folder, spare) }) }
+        }
+    }
+    out
+}
+
+/// The executable is set aside last, and its backup deleted last. So with that backup the update was
+/// complete, and all backups may go. Without it the old executable is in place, and a library's backup
+/// is the version it needs.
+priv fn tidy_backups(s: Site, folder: str, names: Vec<str>, mut out: Vec<Action>) {
+    let exe = std.path.file_name_in(.Windows, s.exe) ?? ""
+    let is_complete = has_name(names, portable_backup_path(exe))
+    for library in CORE_LIBRARIES {
+        let path = std.path.join_in(.Windows, folder, library)
+        let backup = portable_backup_path(path)
+        let spare = "$path.new"
+        if has_name(names, portable_backup_path(library)) {
+            if is_complete {
+                out.push(.Remove { path: backup })
+            } else {
+                // A library in use can be renamed but not replaced.
+                if has_name(names, library) { out.push(.Rename { from: path.clone(), to: spare }) }
+                out.push(.Rename { from: backup, to: path })
+            }
+        }
+    }
+    if is_complete { out.push(.Remove { path: portable_backup_path(s.exe) }) }
+}
+
+/// Whether Windows finds `name` among `names`.
+priv fn has_name(names: Vec<str>, name: str) -> bool {
+    let want = std.text.ascii_lower_str(name)
+    for n in names { if std.text.ascii_lower_str(n) == want { return true } }
+    false
+}

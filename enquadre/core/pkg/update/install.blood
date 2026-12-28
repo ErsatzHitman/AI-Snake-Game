@@ -57,7 +57,8 @@ pub enum Platform {
     Linux
 }
 
-priv fn Platform.paths(p: Platform) -> std.path.PathFlavor { if p == .Windows { .Windows } else { .Posix } }
+/// How this system writes paths.
+pub fn Platform.flavor(p: Platform) -> std.path.PathFlavor { if p == .Windows { .Windows } else { .Posix } }
 
 /// Inputs read from the environment and filesystem for install-method detection. An unset
 /// variable is empty.
@@ -200,9 +201,21 @@ pub fn Package.asset_name(p: Package, version: Version) -> str {
     }
 }
 
+/// `path` without `.` parts and doubled slashes, as macOS reports a program started as `./MacOS/Foo`.
+priv fn tidy_path(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in std.text.split(path, "/") {
+        if part.len == 0 || part == "." { continue }
+        parts.push(part.clone())
+    }
+    let joined = std.text.join(parts, "/")
+    if std.text.starts_with(path, "/") { "/$joined" } else { joined }
+}
+
 /// Returns the enclosing `*.app` bundle for `.../Foo.app/Contents/MacOS/Foo`.
 pub fn macos_app_bundle(exe: str) -> Option<str> {
-    let .Some(macos) = std.path.parent_view_in(.Posix, exe) else { return .None }
+    let path = tidy_path(exe)
+    let .Some(macos) = std.path.parent_view_in(.Posix, path) else { return .None }
     if (std.path.file_name_view_in(.Posix, macos) ?? "") != "MacOS" { return .None }
     let .Some(contents) = std.path.parent_view_in(.Posix, macos) else { return .None }
     if (std.path.file_name_view_in(.Posix, contents) ?? "") != "Contents" { return .None }

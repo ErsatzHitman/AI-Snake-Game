@@ -8,8 +8,8 @@ use enquadre_core::{
     render::Image,
 };
 use rune::{
-    AppSpec, CpuFirst, Cursor, Cx, El, ImageFilter, LogicalKey, Mods, PointerButton, RawKeyEvent, RunOptions, Tx, WindowEvent,
-    WindowHandle, WindowOptions, WindowSpec, el,
+    AppSpec, CpuFirst, Cursor, Cx, El, ImageFilter, LogicalKey, Mods, PhysicalKey, PointerButton, RawKeyEvent, RunOptions, Tx,
+    WindowEvent, WindowHandle, WindowOptions, WindowSpec, el,
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
@@ -262,7 +262,11 @@ fn base(key: &RawKeyEvent) -> Option<&str> {
 
 fn press(key: &RawKeyEvent) -> Option<KeyPress> {
     let name = base(key)?;
-    let name = name.strip_prefix("Arrow").unwrap_or(name).to_owned();
+    let name = match &key.physical_key {
+        // Letters of other alphabets stand where Latin ones do.
+        PhysicalKey::Code(code) if !name.is_ascii() && format!("{code:?}").starts_with("Key") => format!("{code:?}").split_off(3),
+        _ => name.strip_prefix("Arrow").unwrap_or(name).to_owned(),
+    };
     let Mods { shift, ctrl, alt, logo, .. } = key.mods;
     Some(KeyPress { key: name, shift, ctrl, alt, logo })
 }
@@ -334,6 +338,30 @@ mod tests {
         assert!(shared.borrow().ending.is_none());
         send(&mut window, WindowEvent::CloseRequested);
         assert_eq!(shared.borrow().ending, Some(Ending::Cancel));
+    }
+
+    /// Shortcuts work in any alphabet: by the letter, or by the key's place when it is no Latin one.
+    #[tear_pbt::test]
+    fn letters_of_every_alphabet_are_keys() {
+        use rune::{KeyLocation, PhysicalKeyCode as Code};
+        use tear_pbt::prelude::*;
+        let place = gens::constant_from([(Code::KeyC, "C"), (Code::KeyS, "S"), (Code::KeyM, "M"), (Code::KeyW, "W"), (Code::Semicolon, "")]);
+        let typed = gens::constant_from(["c", "w", "s", "\u{441}", "\u{44b}", "\u{3c8}", "\u{5d1}", "\u{3148}", "\u{e9}", "Escape"]);
+        property((place, typed, gens::bool()), |cx, ((code, place), typed, ctrl)| {
+            let logical = if typed == "Escape" { LogicalKey::Named(typed.into()) } else { LogicalKey::Character(typed.into()) };
+            let mods = Mods { ctrl, ..Mods::NONE };
+            let event = RawKeyEvent::from_parts(
+                PhysicalKey::Code(code), logical.clone(), Some(logical), KeyLocation::Standard, true, false, None, mods, Mods::NONE,
+            );
+            let press = press(&event).unwrap();
+            prop_assert_eq!(press.ctrl, ctrl);
+            let foreign = !typed.is_ascii() && !place.is_empty();
+            cx.collect(if foreign { "by place" } else { "by letter" });
+            prop_assert_eq!(press.key.to_lowercase(), if foreign { place.to_lowercase() } else { typed.to_lowercase() });
+        })
+        .cover("by place", 10.)
+        .example(((Code::KeyC, "C"), "\u{441}", true))
+        .check();
     }
 
     #[test]

@@ -92,7 +92,7 @@ priv fn has_ink(pixels: [u8], ink: u32) -> bool {
 }
 
 priv fn glyph(index: u64, x: f32, color: bool, pixels: [u8]) -> HostGlyph {
-    HostGlyph { index, x, y: 0.0, left: 1, top: -2, width: 2, height: 1, color, pixels: pixels.to_vec() }
+    HostGlyph { index, x, y: 0.0, left: 1, top: -2, width: 2, height: 1, color, rtl: false, pixels: pixels.to_vec() }
 }
 
 test "host lines replace the box for missing glyphs" {
@@ -148,7 +148,7 @@ test "host lines must match their bitmaps" {
     assert !r.text.provide(HostLine { line: "x", size: 20.0, width: 3.0, glyphs: [glyph(0, 0.0, false, [1])] })
     assert !r.text.provide(HostLine { line: "x", size: 20.0, width: 3.0, glyphs: [glyph(0, 0.0, true, [1, 2])] })
     assert !r.text.provide(HostLine { line: "x", size: 0.0, width: 3.0, glyphs: [] })
-    let json = "{\"line\":\"x\",\"size\":9.0,\"width\":4.0,\"glyphs\":[{\"index\":0,\"x\":0.0,\"y\":0.0,\"left\":0,\"top\":0,\"width\":2,\"height\":2,\"color\":true}]}"
+    let json = "{\"line\":\"x\",\"size\":9.0,\"width\":4.0,\"glyphs\":[{\"index\":0,\"x\":0.0,\"y\":0.0,\"left\":0,\"top\":0,\"width\":2,\"height\":2,\"color\":true,\"rtl\":false}]}"
     assert HostLine.read(json, Vec.filled<u8>(16, 7)) is .Some(_)
     assert HostLine.read(json, Vec.filled<u8>(15, 7)) is .None
     assert HostLine.read(json, Vec.filled<u8>(17, 7)) is .None

@@ -41,7 +41,7 @@ priv fn apply(mut s: Session, action: Action) {
         .CopyText => return copy_text(mut s)
         .ReadText(engine) => return read_text(mut s, engine)
         .FormatMenu => {
-            if !s.format_menu { commit_composition(mut s) }
+            if !s.format_menu { cover_fields(mut s) }
             s.format_menu = !s.format_menu
         }
         .SetFormat(format) => {
@@ -51,7 +51,7 @@ priv fn apply(mut s: Session, action: Action) {
             focus_editor(mut s)
         }
         .Shortcuts => {
-            if !s.shortcuts { commit_composition(mut s) }
+            if !s.shortcuts { cover_fields(mut s) }
             s.shortcuts = !s.shortcuts
         }
         .Repository => effect(mut s, .OpenRepository)
@@ -115,7 +115,7 @@ priv fn apply(mut s: Session, action: Action) {
         .EditFill(on) => {
             s.editing_fill = on && can_fill(s)
             s.picker = .None
-            return refocus_typing(mut s)
+            return
         }
         .ClearFill => {
             s.picker = .None
@@ -136,8 +136,7 @@ priv fn apply(mut s: Session, action: Action) {
             }
         }
         .CopyColor(color) => {
-            copy_hex(mut s, color & 0xffffff)
-            return refocus_typing(mut s)
+            return copy_hex(mut s, color & 0xffffff)
         }
         .SampleColor => {
             commit_composition(mut s)
@@ -200,19 +199,18 @@ priv fn apply(mut s: Session, action: Action) {
             commit_unless_typing(mut s)
         }
     }
-    refocus_typing(mut s)
     store_prefs(mut s)
     if s.tool is .Frame && s.picker.is_some() && action is .Undo | .Redo | .GradientStop(_) | .Background(_) { sync_picker(mut s) }
     changed(mut s)
 }
 
-/// Whether an action changes the document or takes it out. A gesture in progress is finished first:
+/// Whether an action changes the document, takes it out or puts another tool under the pointer. A gesture in progress is finished first:
 /// what it drew is its own undo step, and it can't go on in a document that turned around it.
 /// Undo, Redo and Delete drop the gesture instead.
 priv fn ends_gesture(action: Action) -> bool {
     action is .Tool(_) | .Shape(_) | .Copy | .Save | .SaveAs | .CopyText | .ReadText(_) | .Rotate | .Flip | .Reset | .Color(_) | .ClearFill
         | .Style(_) | .Outside(_) | .Aspect(_) | .CropDone | .Background(_) | .FrameOn | .Shadow | .Forward | .Backward
-        | .Duplicate | .Adjust { .. }
+        | .Duplicate | .Adjust { .. } | .SampleColor
 }
 
 priv fn changes_frame(action: Action) -> bool {
@@ -228,6 +226,12 @@ priv fn refocus_typing(mut s: Session) {
 /// Whether the platform's text input goes to the text being typed.
 pub fn Session.takes_text(s: Session) -> bool {
     s.typing.is_some() && !s.format_menu && !s.shortcuts && s.ocr_prompt.is_none() && s.sampling_return.is_none() && !s.hex_focused
+}
+
+/// A sheet opens over the text and the hex field: neither gets keys until it closes.
+priv fn cover_fields(mut s: Session) {
+    commit_composition(mut s)
+    if s.hex_focused { focus_editor(mut s) }
 }
 
 priv fn sync_picker(mut s: Session) {
@@ -274,6 +278,11 @@ priv fn read_text(mut s: Session, engine: OcrEngine) {
     changed(mut s)
 }
 
+priv fn dismiss_ocr(mut s: Session) {
+    s.ocr_prompt = .None
+    refocus_typing(mut s)
+}
+
 priv fn text_read(mut s: Session, request: u64, engine: OcrEngine, text: Option<str>, error: Option<str>) {
     s.ocr_status = .None
     // Reading with PaddleOCR installs it first.
@@ -281,6 +290,7 @@ priv fn text_read(mut s: Session, request: u64, engine: OcrEngine, text: Option<
     if s.copy_request != request { return }
     if error is .Some(message) {
         if s.settings.paddle.is_none() { return confirm(mut s, "No text recognition") }
+        commit_composition(mut s)
         s.ocr_prompt = .Some(OcrPrompt { choice: other_engine(engine), error: .Some(message.clone()) })
         return focus_editor(mut s)
     }
@@ -370,13 +380,16 @@ priv fn press_key(mut s: Session, k: Stroke) {
         let choice = prompt.choice
         let error = prompt.error.clone()
         match key {
-            "escape" => s.ocr_prompt = .None
+            "escape" => dismiss_ocr(mut s)
             "enter" | "space" => apply(mut s, .ReadText(choice))
             "tab" | "up" | "down" => s.ocr_prompt = .Some(OcrPrompt { choice: other_engine(choice), error })
             _ => {}
         }
         return
     }
+    // A sheet covers the color sampling and the text being typed.
+    let covered = s.shortcuts || s.format_menu
+    if covered && key == "escape" { return escape(mut s) }
     if s.sampling_return is .Some(tool) {
         if key == "escape" {
             s.sampling_return = .None
@@ -385,6 +398,7 @@ priv fn press_key(mut s: Session, k: Stroke) {
             s.drag = .None
             // A slider may be in the middle of an edit.
             if s.typing.is_none() { s.editor.cancel() }
+            refocus_typing(mut s)
             changed(mut s)
         }
         return
@@ -392,7 +406,7 @@ priv fn press_key(mut s: Session, k: Stroke) {
     if s.typing is .Some(edit) {
         // While a composition is active, let the platform input method own every key (Space
         // converts candidates, Enter commits, Backspace edits preedit, Escape cancels).
-        s.handled = edit.marked.is_none() && typing_key(mut s, k)
+        s.handled = !covered && edit.marked.is_none() && typing_key(mut s, k)
         return
     }
     if key == "escape" { return escape(mut s) }
@@ -529,6 +543,7 @@ priv fn escape(mut s: Session) {
         s.picker = .None
         s.hex_select_all = false
         s.format_menu = false
+        refocus_typing(mut s)
     } else if s.drag != .None {
         s.drag = .None
         s.editor.cancel()

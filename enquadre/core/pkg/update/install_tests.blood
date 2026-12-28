@@ -114,6 +114,7 @@ test "selects the matching update package on every platform" {
 
 test "finds the app bundle around an executable" {
     assert macos_app_bundle("/Applications/Enquadre.app/Contents/MacOS/Enquadre") == .Some("/Applications/Enquadre.app")
+    assert macos_app_bundle("/Applications/./Enquadre.app//Contents/./MacOS/Enquadre") == .Some("/Applications/Enquadre.app")
     for bad in ["", "/", "Enquadre", "/MacOS/Enquadre", "/Contents/MacOS/Enquadre", "/a.app/MacOS/Enquadre", "/a/Contents/MacOS/Enquadre", "/.app/Contents/MacOS/Enquadre"] {
         assert macos_app_bundle(bad) is .None
     }

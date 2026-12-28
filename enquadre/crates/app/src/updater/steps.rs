@@ -1,8 +1,8 @@
 //! Runs the core's `Installer`: files, programs and the lock, each exactly as an `Action` asks.
 
 use super::Installed;
-use crate::store::Locked;
-use enquadre_core::update::{Action, FileKind, Installer, Reply};
+use crate::{log, store::Locked};
+use enquadre_core::update::{Action, FileKind, Installer, Reply, Site};
 use std::{
     fs::{self, OpenOptions, TryLockError},
     io::{self, ErrorKind},
@@ -55,6 +55,18 @@ pub fn run(mut installer: Installer, lock_file: &Path, download: &dyn Fn(&Action
             _ => perform(&action),
         };
         action = installer.next(&reply).map_err(|trap| trap.to_string())?;
+    }
+}
+
+/// Deletes what a stopped update left beside the copy at `site`, or puts the old files back. Hold the lock.
+pub fn tidy(site: &Site) {
+    for folder in log::answer(site.staging_folders()).unwrap_or_default() {
+        let names: Vec<String> = fs::read_dir(&folder).into_iter().flatten().flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
+        for action in log::answer(site.tidy(&folder, &names)).unwrap_or_default() {
+            if perform(&action) != Reply::Done {
+                break;
+            }
+        }
     }
 }
 
@@ -199,7 +211,7 @@ fn remove(path: &Path) -> io::Result<()> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use enquadre_core::update::{Config, InstallMethod, Platform, Release, ReleaseAsset, Sha256, SignedManifest, Site, Version};
+    use enquadre_core::update::{Config, InstallMethod, Platform, Release, ReleaseAsset, Sha256, SignedManifest, Version};
     use std::{os::unix::fs::PermissionsExt, thread, time::Duration};
     use tear_pbt::prelude::*;
 
@@ -230,6 +242,24 @@ mod tests {
             names
         }
 
+        fn site(&self) -> Site {
+            let exe = self.exe().to_string_lossy().into_owned();
+            Site {
+                platform: Platform::Linux,
+                cpu: "x86_64".into(),
+                method: self.method,
+                has_uninstaller: false,
+                appimage: if self.method == InstallMethod::AppImage { exe.clone() } else { String::new() },
+                exe,
+                updates_dir: self.folder.path().join("updates").to_string_lossy().into_owned(),
+                system_root: String::new(),
+                home: String::new(),
+                temp_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                agent: "Enquadre/0.1.0".into(),
+                pid: std::process::id(),
+            }
+        }
+
         /// Updates to the release of the fixtures, whose downloads are `serve`d.
         fn update(&self, serve: &[u8]) -> Result<Installed, String> {
             self.update_by(&|dest| {
@@ -256,22 +286,7 @@ mod tests {
             };
             let version = |text| Version::parse(text).unwrap().unwrap();
             let release = Release { version: version("0.2.0"), url: format!("{SITE}/tag/v0.2.0"), manifest: Some(manifest) };
-            let exe = self.exe().to_string_lossy().into_owned();
-            let site = Site {
-                platform: Platform::Linux,
-                cpu: "x86_64".into(),
-                method: self.method,
-                has_uninstaller: false,
-                appimage: if self.method == InstallMethod::AppImage { exe.clone() } else { String::new() },
-                exe,
-                updates_dir: self.folder.path().join("updates").to_string_lossy().into_owned(),
-                system_root: String::new(),
-                home: String::new(),
-                temp_dir: std::env::temp_dir().to_string_lossy().into_owned(),
-                agent: "Enquadre/0.1.0".into(),
-                pid: std::process::id(),
-            };
-            let installer = Installer::new(&config, &version("0.1.0"), &release, &site).unwrap();
+            let installer = Installer::new(&config, &version("0.1.0"), &release, &self.site()).unwrap();
             run(installer, &self.folder.path().join("update.lock"), &|action| {
                 let Action::Download { dest, .. } = action else { panic!("{action:?}") };
                 download(dest)
@@ -378,6 +393,44 @@ mod tests {
         .cover("installed", 10.)
         .cover("refused", 10.)
         .runs(60)
+        .check();
+    }
+
+    /// The start of the app takes away what stopped updates left, and nothing else.
+    #[tear_pbt::test]
+    fn the_start_takes_only_staging_away() {
+        let name = gens::one_of(vec![
+            gens::constant_from([".enquadre-update-a1", ".enquadre-update-", ".enquadre-update-漢 \n"].map(String::from)),
+            gens::constant_from(["enquadre-update-a", ".enquadre-updates", ".Enquadre-update-a", "Enquadre.old", "LICENSE", "x.enquadre-update-"].map(String::from)),
+        ]);
+        let entries = gens::vec(gens::tuple((name, gens::u8_range(0..=2))), 0..=6);
+        property(gens::tuple((bool::arbitrary(), entries)), |cx, (is_image, entries)| {
+            let copy = Copy::new(if is_image { InstallMethod::AppImage } else { InstallMethod::Direct });
+            let outside = tempfile::tempdir().unwrap();
+            fs::write(outside.path().join("mine"), "mine").unwrap();
+            let mut keep = vec!["Enquadre".to_owned()];
+            for (name, kind) in entries {
+                let path = copy.folder.path().join(&name);
+                if fs::symlink_metadata(&path).is_ok() {
+                    continue;
+                }
+                match kind {
+                    0 => fs::write(path, "x").unwrap(),
+                    1 => fs::create_dir_all(path.join("extract/deep")).unwrap(),
+                    _ => std::os::unix::fs::symlink(outside.path(), path).unwrap(),
+                }
+                if !name.starts_with(".enquadre-update-") {
+                    keep.push(name);
+                } else {
+                    cx.collect("staging");
+                }
+            }
+            tidy(&copy.site());
+            keep.sort();
+            prop_assert_eq!(copy.files(), keep);
+            prop_assert!(outside.path().join("mine").exists());
+        })
+        .cover("staging", 30.)
         .check();
     }
 

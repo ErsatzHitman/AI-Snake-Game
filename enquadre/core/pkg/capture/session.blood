@@ -83,12 +83,14 @@ pub struct Session {
     outputs: Vec<Output>
     active: u64
     sel: Selector
+    /// The output the pointer was last on, and where.
+    pointer: Option<(u64, Point)>
 }
 
 pub fn Session.new(options: Options) -> Session {
     let sel = Selector.new(0, 0, [], .None, 0, options.toggles)
     sel.instant = options.instant
-    Session { options, outputs: [], active: 0, sel }
+    Session { options, outputs: [], active: 0, sel, pointer: .None }
 }
 
 pub fn Session.len(s: Session) -> u64 { s.outputs.len() }
@@ -129,25 +131,37 @@ pub fn Session.bar(s: Session) -> Option<BarLayout> {
 /// elsewhere do nothing.
 pub fn Session.pointer(mut s: Session, index: u64, event: Pointer, p: Point) -> Reply {
     if index >= s.outputs.len() { return reply(s, .Ignored, false) }
+    s.pointer = .Some((index, p))
+    let before = s.sel.toggles
     // Right-click cancels from any output without switching the active one.
-    if event == .RightDown { return finish(s, s.sel.right_down(), false, s.sel.toggles) }
-    if event == .RightUp { return finish(s, s.sel.right_up(), false, s.sel.toggles) }
+    if event == .RightDown {
+        let response = s.sel.right_down()
+        return finish(mut s, response, false, before)
+    }
+    if event == .RightUp {
+        let response = s.sel.right_up()
+        return finish(mut s, response, false, before)
+    }
     let switch = index != s.active && match event {
         .Down => !s.sel.right_pressed
         .Move => !s.sel.dragging && !s.sel.selected && !s.sel.right_pressed
         _ => false
     }
-    if switch { activate(mut s, index) } else if index != s.active { return reply(s, .Ignored, false) }
-    let bar = s.bar()
-    let button: Option<Action> = if bar is .Some(bar) { bar.button_at(p) } else { .None }
+    if switch { activate(mut s, index) } else if index != s.active { return finish(mut s, .Ignored, false, before) }
+    let button = under_pointer(s)
     let response = match event {
         .Down => s.sel.pointer_down(p, button)
         .Up => s.sel.pointer_up(p, button)
         _ => s.sel.pointer_move(p, button)
     }
-    let out = finish(s, response, switch, s.sel.toggles)
-    if s.bar() is .Some(bar) { out.on_bar = bar.contains(p) }
-    out
+    finish(mut s, response, switch, before)
+}
+
+/// The bar's button under the pointer.
+priv fn under_pointer(s: Session) -> Option<Action> {
+    let .Some((index, p)) = s.pointer else { return .None }
+    if index != s.active { return .None }
+    s.bar()?.button_at(p)
 }
 
 /// A key press. R brings the last region back on the output it was on, which may not be this one. One
@@ -167,7 +181,7 @@ pub fn Session.key(mut s: Session, key: Key, mods: Mods) -> Reply {
         }
     }
     let response = s.sel.key(key, mods)
-    finish(s, response, switch, before)
+    finish(mut s, response, switch, before)
 }
 
 /// A key press as the window system reports it. Other keys do nothing.
@@ -191,7 +205,8 @@ pub fn Session.space_up(mut s: Session) { s.sel.space_up() }
 /// The platform took the pointer away mid-press: drops the drag or button press without acting on it.
 pub fn Session.lost_capture(mut s: Session) -> Reply {
     s.sel.lost_capture()
-    finish(s, .Redraw, false, s.sel.toggles)
+    let toggles = s.sel.toggles
+    finish(mut s, .Redraw, false, toggles)
 }
 
 priv fn reply(s: Session, response: Response, switched: bool) -> Reply {
@@ -204,14 +219,16 @@ priv fn reply(s: Session, response: Response, switched: bool) -> Reply {
         color: .None
         toggles: .None
         captured: s.sel.dragging || s.sel.pressed.is_some() || s.sel.right_pressed
-        on_bar: false
+        on_bar: if s.pointer is .Some((index, p)) && s.bar() is .Some(bar) { index == s.active && bar.contains(p) } else { false }
     }
 }
 
 /// The reply to `response`, with what the app needs to act on it. `before`: the switches before the
 /// event.
-priv fn finish(s: Session, response: Response, switched: bool, before: Toggles) -> Reply {
-    let out = reply(s, response, switched)
+priv fn finish(mut s: Session, response: Response, switched: bool, before: Toggles) -> Reply {
+    // The bar may have moved, or the pointer left it for another output.
+    let lit = s.sel.point(under_pointer(s))
+    let out = reply(s, if lit && response == .Ignored { .Redraw } else { response }, switched)
     match response {
         .Done(_) | .Quick => out.selection = .Some(s.sel.rect())
         .PickColor(p) => out.color = .Some(format_hex(s.outputs[s.active].color_at(p)))

@@ -326,6 +326,38 @@ pub fn update_installer_next(
     true
 }
 
+/// Emits a JSON list of the folders where an update of the copy at `site` may leave something.
+@export("enq_update_staging_folders")
+pub fn update_staging_folders(
+    site_json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(site) = update_decode<update.Site>(site_json) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(site.staging_folders()))) }
+    }
+    true
+}
+
+/// Emits a JSON list of actions that tidy `folder`, whose entries are the JSON list `names`.
+@export("enq_update_tidy")
+pub fn update_tidy(
+    site_json: [u8],
+    folder_text: [u8],
+    names_json: [u8],
+    sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
+    context: Option<std.ffi.MutPtr<()>>,
+) -> bool {
+    let .Some(site) = update_decode<update.Site>(site_json) else { return false }
+    let .Some(folder) = update_text(folder_text) else { return false }
+    let .Some(names) = update_decode<Vec<str>>(names_json) else { return false }
+    provide { std.Unsafe } {
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(site.tidy(folder, names)))) }
+    }
+    true
+}
+
 /// A running SHA-256 for a download.
 @export("enq_update_sha256_new")
 pub fn update_sha256_new() -> u64 {

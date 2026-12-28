@@ -313,9 +313,12 @@ pub fn Session.update(mut s: Session, now: u64, command: Command) {
         }
         .PressHex => press_hex(mut s)
         .BlurHex => s.hex_focused = false
-        .Act(action) => apply(mut s, action)
+        .Act(action) => {
+            apply(mut s, action)
+            refocus_typing(mut s)
+        }
         .Discard(choice) => answer_discard(mut s, choice)
-        .DismissOcr => s.ocr_prompt = .None
+        .DismissOcr => dismiss_ocr(mut s)
         .OcrButton(inset) => s.ocr_button = .Some(inset)
         .ImageCopied { request, ok } => {
             if ok {
@@ -376,6 +379,8 @@ priv fn begin(mut s: Session, now: u64, answer: bool) {
 priv fn finish(mut s: Session) {
     // Closing the picker removes the hex field; its keys belong to the editor again.
     if s.hex_focused && s.picker.is_none() { focus_editor(mut s) }
+    // A save that finished, or an undo, leaves nothing to ask about.
+    if s.discard.is_some() && !s.editor.has_unsaved_edits() { s.discard = .None }
     // Keep only the sizes the document still uses.
     let texts = std.mem.take(mut s.text_sizes)
     for t in move texts {
@@ -470,7 +475,6 @@ priv fn image_saved(mut s: Session, snapshot: u64, ask: bool, ok: bool) {
         }
     }
     if !ok { return }
-    if s.discard.is_some() && !s.editor.has_unsaved_edits() { s.discard = .None }
     if !ask { confirm(mut s, "Saved") }
     exported(mut s)
 }

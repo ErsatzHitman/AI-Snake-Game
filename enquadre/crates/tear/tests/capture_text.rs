@@ -65,6 +65,53 @@ fn an_accepted_shortcut_can_be_registered() {
     .check();
 }
 
+/// The window system may tell any key it knows by its place.
+#[tear_pbt::test]
+fn a_key_known_by_its_place_can_be_registered_too() {
+    let code = gens::frequency([
+        (3, gens::constant_from(["Digit0", "Digit9", "KeyA", "KeyZ", "F1", "F24", "PrintScreen", "Delete", "ArrowUp", "Space"])),
+        (2, gens::constant_from(["Fn", "FnLock", "Find", "F25", "F35", "ControlLeft", "ShiftRight", "MetaLeft", "Unidentified", "Semicolon", "Enter", "Tab"])),
+        (1, gens::constant_from(["", "+", "KeyAA", "Digit10", "a", "KeyboardLayoutSelect", "digit1", "ctrl", "F0", "\u{e9}"])),
+    ]);
+    property((platform(), code, key(), mods()), |cx, (platform, code, key, mods)| {
+        let press = KeyPress { key, mods: Mods::default(), physical: Some(PhysicalKey { code: code.to_owned(), mods }) };
+        let answer = accelerator(platform, &press).unwrap();
+        cx.collect(if answer.is_ok() { "accepted" } else { "refused" });
+        let Ok(keys) = answer else { return };
+        prop_assert!(native_key(platform, &keys).unwrap().is_some(), "{keys}");
+        prop_assert!(with_main_shortcut(platform, &Settings::default(), &keys).unwrap().is_ok(), "{keys}");
+        prop_assert!(!hotkey_label(platform, &keys).unwrap().split('+').any(str::is_empty), "{keys}");
+    })
+    .cover("accepted", 20.)
+    .cover("refused", 10.)
+    .check();
+}
+
+/// Two accelerators are the same shortcut exactly when the system would be asked for the same keys.
+#[tear_pbt::test]
+fn the_same_shortcut_is_the_same_keys() {
+    let code = || gens::constant_from([
+        "KeyS", "s", "S", "keyS", "F9", "Insert", "Help", "Backslash", "\\", "IntlBackslash", "Fn", "MediaPlayPause", "MediaTrackNext", "MediaRewind", "Lang3",
+        "Katakana", "Up", "ArrowUp", "PrintScreen", "Enter", "NumpadEnter", "Pause", "F30", "Copy", "Num1", "Numpad1", "1",
+    ]);
+    let typed = || gens::tuple((gens::vec(gens::constant_from(["ctrl", "Control", "shift", "SHIFT", "alt", "option", "cmd", "super"]), 0..=2), code()))
+        .map(|(mods, code)| mods.into_iter().chain([code]).collect::<Vec<_>>().join("+"));
+    property((platform(), typed(), typed(), code()), |cx, (platform, a, b, code)| {
+        // Often the same modifiers with another name of the key.
+        let c = a.rsplit_once('+').map_or(code.to_owned(), |(mods, _)| format!("{mods}+{code}"));
+        for b in [b, c] {
+            let (x, y) = (native_key(platform, &a).unwrap(), native_key(platform, &b).unwrap());
+            // macOS has no number for its media keys.
+            let named = |keys: &str| parse_hotkey(platform, keys).unwrap().map(|hotkey| hotkey.code);
+            let same = x.is_some() && x == y && (x.is_none_or(|key| !key.media) || named(&a) == named(&b));
+            cx.collect(if same { "same" } else { "other" });
+            prop_assert_eq!(same_accelerator(platform, &a, &b).unwrap(), same, "{a} and {b}: {x:?} and {y:?}");
+        }
+    })
+    .cover("same", 3.)
+    .check();
+}
+
 #[tear_pbt::test]
 fn virtual_keys_come_back() {
     let key = gens::frequency([(5, gens::u32_range(0..=255)), (1, gens::u32_range(0..=u32::MAX))]);
@@ -263,6 +310,7 @@ fn hostile_name() -> Gen<String> {
 }
 
 /// A command and what it prints for a file name.
+#[cfg(unix)]
 const COMMANDS: [(&str, &str); 18] = [
     ("printf %s", "@"),
     ("printf %s {file}", "@"),
@@ -284,18 +332,21 @@ const COMMANDS: [(&str, &str); 18] = [
     ("printf %s \"x\"; : ", "x"),
 ];
 
+#[cfg(unix)]
 fn scratch(name: &str) -> PathBuf {
     let folder = std::env::temp_dir().join(format!("enquadre-tear-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     folder
 }
 
+#[cfg(unix)]
 fn run(line: &ShellLine, folder: &Path) -> String {
     let out = std::process::Command::new(&line.program).arg(&line.flag).arg(&line.line).current_dir(folder).output().unwrap();
     String::from_utf8(out.stdout).unwrap()
 }
 
 /// `@@` in `shape` after `=` is a literal `@` and the name.
+#[cfg(unix)]
 fn filled(shape: &str, name: &str) -> String {
     if let Some((head, tail)) = shape.split_once("=@@") {
         return format!("{head}=@{name}{tail}");
@@ -303,6 +354,7 @@ fn filled(shape: &str, name: &str) -> String {
     shape.replace('@', name)
 }
 
+#[cfg(unix)]
 #[tear_pbt::test(runs = 200)]
 fn a_file_name_reaches_the_command_as_it_is() {
     let folder = scratch("after");
@@ -320,6 +372,7 @@ fn a_file_name_reaches_the_command_as_it_is() {
 }
 
 /// Even a command with quotes that don't match runs nothing the name says.
+#[cfg(unix)]
 #[tear_pbt::test(runs = 200)]
 fn no_command_runs_a_file_name() {
     let folder = scratch("odd");
@@ -354,6 +407,7 @@ fn windows_keeps_the_name_in_one_pair_of_quotes() {
     .check();
 }
 
+#[cfg(unix)]
 #[tear_pbt::test(runs = 60)]
 fn the_command_to_bind_starts_this_installation() {
     let folder = scratch("bind");
@@ -375,9 +429,9 @@ fn the_command_to_bind_starts_this_installation() {
 
 #[tear_pbt::test]
 fn a_printed_link_is_found() {
-    let around = || gens::constant_from(["", "ok ", "{\"url\":\"", "<a href='", "\n", "http", "日 "]);
+    let around = || gens::constant_from(["", "ok ", "{\"url\":\"", "<a href='", "\n", "http", "日 ", "http:// and https:// work: ", "\u{1b}[32m", "{\\\"url\\\":\\\""]);
     let link = gens::constant_from(["https://a.b/c", "http://x.y/日?q=1&z=%20", "https:\\/\\/a.b\\/c"]);
-    let after = gens::constant_from(["", " done", "\"}", "'>x</a>", "\n", "\u{3000}x"]);
+    let after = gens::constant_from(["", " done", "\"}", "'>x</a>", "\n", "\u{3000}x", "\u{1b}[0m\n", "\\\"}", "\0"]);
     property((around(), link, after, gens::bytes_len(0..=20)), |_, (before, link, after, junk)| {
         let output = format!("{before}{link}{after}");
         let found = command_outcome(true, output.as_bytes(), &junk).unwrap();
@@ -387,6 +441,25 @@ fn a_printed_link_is_found() {
         prop_assert!(command_failed(&failed).unwrap().ends_with("in Settings."));
         command_outcome(true, &junk, b"").unwrap().unwrap();
     })
+    .check();
+}
+
+/// What a failed command says reaches the notification, wherever in the output it is.
+#[tear_pbt::test]
+fn a_failure_says_what_the_command_said() {
+    let blank = gens::vec(gens::constant_from(["", " ", "\t", "\r"]), 0..=3);
+    let text = gens::constant_from(["curl: (6) Could not resolve host", "x", "é 日", "Error."]);
+    let more = gens::vec(gens::constant_from(["", "at line 3", "  hint"]), 0..=3);
+    property((blank, gens::option(text), more), |cx, (blank, text, more)| {
+        let mut lines = blank;
+        cx.collect(if lines.is_empty() { "first" } else { "later" });
+        lines.extend(text);
+        lines.extend(more.iter().copied().filter(|line| text.is_some() || line.is_empty()));
+        let said = command_outcome(false, b"https://a.b/c", lines.join("\n").as_bytes()).unwrap().unwrap_err();
+        prop_assert_eq!(said.as_str(), text.unwrap_or("the command failed"));
+        prop_assert!(command_failed(&said).unwrap().contains(said.trim_end_matches('.')));
+    })
+    .cover("later", 20.)
     .check();
 }
 
@@ -427,6 +500,40 @@ fn captures_sort_by_their_time() {
 }
 
 // ---- The debug log
+
+fn some_path() -> Gen<String> {
+    let part = gens::constant_from(["/", "/", "a", "b.jsonl", "debug.jsonl", ".", "..", "é日", " ", "//", "./"]);
+    gens::vec(part, 0..=5).map(|parts| parts.concat())
+}
+
+/// The log is one file wherever a process runs, and the default one is only moved under its lock.
+#[tear_pbt::test]
+fn a_log_has_one_place() {
+    let kind = gens::u8_range(0..=2);
+    let cwd = gens::option(gens::constant_from(["/work", "/", "/config"]));
+    let path = gens::one_of([some_path(), gens::constant_from(["/config/debug.jsonl", "/config//debug.jsonl", "debug.jsonl", "./debug.jsonl"]).map(str::to_owned)]);
+    property((kind, path, cwd, gens::bool(), big()), |cx, (kind, path, cwd, alone, bytes)| {
+        let request = match kind {
+            0 => LogRequest::Default,
+            1 => LogRequest::Flag { path: path.clone() },
+            _ => LogRequest::Inherited { path: path.clone() },
+        };
+        let folder = Path::new("/config");
+        let target = log_target(Platform::Linux, &request, folder, cwd.map(Path::new)).unwrap();
+        prop_assert_eq!(target.is_none(), kind == 2 && path.is_empty());
+        let Some(target) = target else { return };
+        let whole = if kind == 0 { folder.join("debug.jsonl") } else { cwd.map_or(PathBuf::from(&path), |cwd| Path::new(cwd).join(&path)) };
+        prop_assert_eq!(target.path.components().collect::<PathBuf>(), whole.components().collect::<PathBuf>());
+        let is_default = whole.components().eq(folder.join("debug.jsonl").components());
+        cx.collect(if is_default { "the default" } else { "another" });
+        prop_assert_eq!(target.lock.clone(), is_default.then(|| folder.join("debug.lock")));
+        prop_assert_eq!((target.rotates, target.announce), (kind == 0, kind != 2));
+        prop_assert_eq!(should_rotate(&target, alone, bytes).unwrap(), kind == 0 && alone && bytes >= 16 << 20);
+    })
+    .cover("the default", 20.)
+    .cover("another", 20.)
+    .check();
+}
 
 fn big() -> Gen<u64> {
     gens::one_of([gens::u64_range(0..=1_000_000), gens::u64_range(0..=u64::MAX), gens::constant_from([u64::MAX, 1 << 53, (1 << 53) + 1, i64::MAX as u64 + 1])])
@@ -641,6 +748,62 @@ fn a_download_comes_only_for_machines_it_runs_on() {
         }
         let files: HashSet<_> = paddle.iter().flat_map(|p| p.models.iter().map(|m| m.file.clone())).collect();
         prop_assert_eq!(files.len(), if runs { 3 } else { 0 });
+    })
+    .check();
+}
+
+/// Every key the table knows can be written in any case, and its own code is one of its names.
+#[tear_pbt::test]
+fn every_name_of_a_key_is_that_key() {
+    let table = include_str!("../../../core/pkg/config/keys.blood").split("];").next().unwrap();
+    let keys: Vec<(&str, &str)> = table
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Key { code: \"")?.split_once("\", names: "))
+        .map(|(code, rest)| (code, rest.trim_start_matches('r').split('"').nth(1).unwrap()))
+        .flat_map(|(code, names)| names.split(' ').map(move |name| (code, name)).chain([(code, code)]))
+        .collect();
+    assert!(keys.len() > 400);
+    property((gens::constant_from(keys), platform(), mods(), gens::vec(gens::bool(), 25)), |_, ((code, name), platform, m, small)| {
+        let name: String = name.chars().zip(small).map(|(c, small)| if small { c.to_ascii_lowercase() } else { c }).collect();
+        let mut text = String::new();
+        for (on, name) in [(m.ctrl, "Ctrl+"), (m.alt, "option+"), (m.shift, "shift +"), (m.meta, " META+")] {
+            text += if on { name } else { "" };
+        }
+        let hotkey = parse_hotkey(platform, &format!("{text}{name}")).unwrap();
+        // After another part, Super is a modifier.
+        let key = (code != "Super" || text.is_empty()).then(|| (m, code.to_owned()));
+        prop_assert_eq!(hotkey.map(|hotkey| (hotkey.mods, hotkey.code)), key, "{text}{name}");
+    })
+    .check();
+}
+
+/// Programs print and files hold as much as they like. No text takes time that grows with its square.
+#[tear_pbt::test(runs = 24)]
+fn long_text_takes_little_time() {
+    let piece = gens::constant_from([
+        "http://", "https:// ", "http", "a", "\n", "\r", "\\/", "\"", "'", "{file}", "$(", "`", "\\", " ", ".", "\u{3000}", "é", "snap on\n", "x y\n", "region 1 2\n", "+", "ctrl+", "/", "../",
+    ]);
+    let what = gens::constant_from(["output", "errors", "settings", "command", "folder", "event", "lines", "shortcut"]);
+    property((gens::vec(piece, 1..=2), what), |cx, (pieces, what)| {
+        let text = pieces.concat().repeat((400_000 / pieces.concat().len()).max(1));
+        cx.collect(what);
+        let start = std::time::Instant::now();
+        match what {
+            "output" => drop(command_outcome(true, text.as_bytes(), b"").unwrap()),
+            "errors" => drop(command_failed(&command_outcome(false, b"", text.as_bytes()).unwrap().unwrap_err()).unwrap()),
+            "settings" => drop(format(&parse(&text).unwrap()).unwrap()),
+            "command" => {
+                drop(command_setting(&text).unwrap());
+                for platform in [Platform::Linux, Platform::Windows] {
+                    shell_line(platform, &text, Path::new("/tmp/a b.png")).unwrap();
+                }
+            }
+            "folder" => drop(expand_tilde(Platform::Linux, &format!("~{text}"), Path::new("/home/me")).unwrap()),
+            "event" => drop(file_name(Platform::Windows, Path::new(&text)).unwrap()),
+            "lines" => drop(ocr_text(&text.split('\n').take(20_000).map(str::to_owned).collect::<Vec<_>>()).unwrap()),
+            _ => drop((hotkey_label(Platform::Macos, &text).unwrap(), native_key(Platform::Linux, &text).unwrap())),
+        }
+        prop_assert!(start.elapsed().as_secs_f32() < 1.5, "{what} of {pieces:?} took {:?}", start.elapsed());
     })
     .check();
 }

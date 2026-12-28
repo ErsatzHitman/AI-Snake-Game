@@ -246,6 +246,7 @@ mod winhttp {
 mod tests {
     use super::*;
     use enquadre_core::update::{Action, ManifestRequest, Reply};
+    use tear_pbt::prelude::*;
 
     fn sh(script: &str) -> ManifestRequest {
         ManifestRequest { host: String::new(), path: String::new(), program: "/bin/sh".into(), args: vec!["-c".into(), script.into()] }
@@ -283,6 +284,102 @@ mod tests {
         assert_eq!(run("printf 123 > \"$1\""), Reply::Downloaded { bytes: 3, sha256 });
         assert_eq!(run("printf 1 > \"$1\"; echo slow >&2; exit 28"), Reply::Failed { error: "slow".into() });
         assert!(!dest.exists());
+    }
+
+    /// The words of a tool that failed.
+    fn first_words(output: &[u8], or: &str) -> String {
+        String::from_utf8_lossy(output).lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or(or).to_owned()
+    }
+
+    /// Whatever `curl` prints and however it ends, a manifest comes whole or not at all, and an error
+    /// has words.
+    #[tear_pbt::test]
+    fn a_manifest_comes_whole_or_not_at_all() {
+        const MOST: usize = enquadre_core::update::MAX_RESPONSE_BYTES;
+        let body = gens::one_of(vec![
+            gens::string().map(String::into_bytes),
+            gens::bytes(),
+            gens::constant_from([1 << 16, MOST - 1, MOST, MOST + 1, MOST + 200, 4 * MOST]).map(|len| vec![b'x'; len]),
+        ]);
+        let end = gens::constant_from(["\n200", "\n200", "\n200", "\n404", "\n000", "200", "\n", ""]);
+        let code = gens::constant_from([0, 0, 0, 6, 28]);
+        let folder = tempfile::tempdir().unwrap();
+        let (out, err) = (folder.path().join("out"), folder.path().join("err"));
+        property(gens::tuple((body, end, gens::string(), code)), |cx, (body, end, error, code)| {
+            std::fs::write(&out, [&body[..], end.as_bytes()].concat()).unwrap();
+            std::fs::write(&err, &error).unwrap();
+            let request = ManifestRequest {
+                args: ["-c", "cat \"$1\"; cat \"$2\" >&2; exit $3", "sh", out.to_str().unwrap(), err.to_str().unwrap(), &code.to_string()].map(String::from).into(),
+                ..sh("")
+            };
+            let got = manifest(&request);
+            cx.collect(if got.is_ok() { "whole" } else { "refused" });
+            let fits = body.len() <= MOST;
+            match got {
+                Ok(text) => {
+                    prop_assert_eq!(code, 0);
+                    // Without a line of its own the status is the last line of the body.
+                    let is_body = text.as_bytes() == body || !end.starts_with("\n200") && body.starts_with(text.as_bytes());
+                    prop_assert!(is_body, "{} of {} bytes", text.len(), body.len());
+                }
+                Err(problem) => {
+                    prop_assert!(!problem.is_empty());
+                    prop_assert!(!(fits && code == 0 && end == "\n200" && String::from_utf8(body.clone()).is_ok()), "{problem}");
+                    if fits && code != 0 {
+                        prop_assert_eq!(problem, first_words(error.as_bytes(), "Could not reach the update server."));
+                    }
+                }
+            }
+        })
+        .cover("whole", 10.)
+        .cover("refused", 10.)
+        .runs(60)
+        .check();
+    }
+
+    /// What `curl` saved is measured and hashed in full; after a failure nothing stays.
+    #[tear_pbt::test]
+    fn a_download_is_measured_in_full() {
+        let sizes = gens::constant_from([0, 1, (1 << 16) - 1, 1 << 16, (1 << 16) + 1, 3 << 16]);
+        let body = gens::one_of(vec![gens::bytes(), gens::tuple((sizes, u8::arbitrary())).map(|(len, byte)| vec![byte; len])]);
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("source");
+        property(gens::tuple((gens::option(body), gens::constant_from([0, 0, 22]), gens::constant_from(["it's a file", "a\nb", "-o", "漢"]))), |cx, (body, code, name)| {
+            let dest = folder.path().join(name);
+            let _ = std::fs::remove_file(&source);
+            if let Some(body) = &body {
+                std::fs::write(&source, body).unwrap();
+            }
+            let script = "if [ -f \"$1\" ]; then cat \"$1\" > \"$2\"; fi; exit $3";
+            let reply = download(&Action::Download {
+                url: String::new(),
+                host: String::new(),
+                path: String::new(),
+                dest: dest.to_str().unwrap().into(),
+                size: 1,
+                program: "/bin/sh".into(),
+                args: ["-c", script, "sh", source.to_str().unwrap(), dest.to_str().unwrap(), &code.to_string()].map(String::from).into(),
+            });
+            match (body, reply) {
+                (Some(body), Reply::Downloaded { bytes, sha256 }) => {
+                    cx.collect("saved");
+                    let mut hash = enquadre_core::update::Sha256::new().unwrap();
+                    hash.push(&body).unwrap();
+                    prop_assert_eq!((code, bytes, sha256), (0, body.len() as u64, hash.finish().unwrap()));
+                    std::fs::remove_file(&dest).unwrap();
+                }
+                (body, Reply::Failed { error }) => {
+                    cx.collect("failed");
+                    prop_assert!(!error.is_empty() && (body.is_none() || code != 0), "{error}");
+                    prop_assert!(!dest.exists());
+                }
+                odd => panic!("{odd:?}"),
+            }
+        })
+        .cover("saved", 20.)
+        .cover("failed", 20.)
+        .runs(60)
+        .check();
     }
 
     #[cfg(target_os = "linux")]

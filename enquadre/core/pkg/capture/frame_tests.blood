@@ -168,6 +168,36 @@ test "each piece has the scale of its display" {
     assert bar.frame == rect(300, 116, 540, 196)
 }
 
+/// Two displays of 480 by 600 side by side, the second `down` lower.
+priv fn beside(down: i32, scale: f32) -> Output {
+    let monitors: Vec<Monitor> = []
+    for area in [rect(0, 0, 480, 600), rect(480, down, 960, 600 + down)] { monitors.push(Monitor { area, work: area, scale }) }
+    output(960, 600 + down, monitors)
+}
+
+test "the badge and the magnifier stay on their display" {
+    let o = beside(31, 1.0)
+    let s = selecting(o, Toggles { snap: false, loupe: true, guides: false })
+    let out = Vec.filled<u8>(o.image.len(), 1)
+    s.pointer_down(at(480, 31), .None)
+    s.pointer_move(at(540, 91), .None)
+    o.render(s, true, .Labeled, mut out, true)
+    let .Some(badge) = o.painted.badge else { assert false; return }
+    assert (badge.left, badge.top) == (480, 37)
+    for scale in [1.0f32, 1.05, 1.3] {
+        let o = beside(0, scale)
+        let out = Vec.filled<u8>(o.image.len(), 1)
+        for x in [300i32, 339, 340, 479] {
+            let s = selecting(o, Toggles { snap: false, loupe: true, guides: false })
+            s.pointer_move(at(x, 599), .None)
+            o.render(s, true, .Labeled, mut out, true)
+            let .Some(l) = o.painted.loupe else { assert false; return }
+            let place = rect(l.x, l.y, l.x + 15 * l.cell, l.y + 15 * l.cell).union(l.label)
+            assert place.right <= 480 && place.bottom <= 600 && !place.contains(at(x, 599))
+        }
+    }
+}
+
 test "bad displays fall back to the whole image" {
     let huge = rect(-2147483648, -2147483648, 2147483647, 2147483647)
     let o = output(50, 40, [Monitor { area: rect(90, 90, 95, 95), work: huge, scale: 1.0 }])

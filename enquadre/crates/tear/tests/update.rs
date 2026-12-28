@@ -549,7 +549,9 @@ fn checks_come_once_a_day_whatever_the_clock_says() {
         for (has_transport, is_allowed, saved, now) in polls {
             let want = if has_transport {
                 is_logged = false;
-                last = last.max(recorded(&saved));
+                // A time a day or more ahead is a clock that was wrong.
+                let believable = |at: u64| if at.saturating_sub(now) >= 86_400 { 0 } else { at };
+                last = believable(last).max(believable(recorded(&saved)));
                 if is_allowed && (last == 0 || now.saturating_sub(last) >= 86_400) {
                     last = now;
                     Poll::Check
