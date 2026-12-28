@@ -5,8 +5,10 @@
 
 use crate::{
     assets::icons,
-    child, log, output, platform,
-    settings_ui::{follow_dock_icon, in_order},
+    child, log,
+    output::{self, in_order},
+    platform,
+    settings_ui::follow_dock_icon,
     shortcuts, store,
     theme::{self, ACCENT, EDGE, MEDIUM, PROBLEM, QUIET, RAISED, REGULAR, ShortcutField, ShortcutHost, TEXT, glyph, label, rgb, rgba},
 };

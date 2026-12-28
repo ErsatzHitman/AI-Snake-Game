@@ -550,3 +550,34 @@ fn every_second_has_its_own_picture() {
     })
     .check();
 }
+
+/// A press on the bar that misses its buttons does nothing: the selection stays, wherever the button
+/// is let go. The bar is part of the screen's own controls, and has an arrow as the pointer.
+#[tear_pbt::test]
+fn a_press_beside_a_button_keeps_the_selection() {
+    let part = || gens::i32_range(0..=1000);
+    let spot = || gens::tuple((part(), part()));
+    property((gens::constant_from([1., 1.5, 2.]), gens::bool(), spot(), spot()), |cx, (scale, icons, press, release)| {
+        let buttons = if icons { Buttons::IconOnly } else { Buttons::Labeled };
+        let output = Output::display(900, 600, scale);
+        let mut s = screen(Options { buttons, ..Options::default() }, &output);
+        s.pointer(0, Pointer::Down, 100, 100).unwrap();
+        s.pointer(0, Pointer::Up, 700, 400).unwrap();
+        let before = s.state().unwrap();
+        let bar = before.bar.unwrap();
+        let on = |(x, y): (i32, i32)| (bar.frame.left + bar.frame.width() * x / 1001, bar.frame.top + bar.frame.height() * y / 1001);
+        let ((x, y), (to_x, to_y)) = (on(press), on(release));
+        let button = [bar.copy, bar.save, bar.edit].into_iter().find(|r| has(*r, x, y));
+        cx.collect(if button.is_some() { "button" } else { "beside" });
+        prop_assert!(s.pointer(0, Pointer::Move, x, y).unwrap().on_bar);
+        let down = s.pointer(0, Pointer::Down, x, y).unwrap();
+        prop_assert_eq!(down.captured, button.is_some());
+        let up = s.pointer(0, Pointer::Up, to_x, to_y).unwrap();
+        let done = button.is_some_and(|r| has(r, to_x, to_y));
+        prop_assert_eq!(matches!(up.response, Response::Done { .. }), done);
+        let after = s.state().unwrap();
+        prop_assert_eq!((after.live, after.selected, after.bar), (before.live, true, before.bar));
+    })
+    .cover("beside", 10.)
+    .check();
+}

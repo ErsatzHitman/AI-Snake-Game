@@ -301,9 +301,14 @@ pub fn Settings.quick_actions(s: Settings, trigger: Trigger) -> QuickActions {
     }
 }
 
-/// Configured save folder with a leading `~` expanded, if one is set.
+/// Configured save folder with a leading `~` expanded, if one is set. A relative one, typed into the
+/// file, is below `home`: from the working folder it would be another one for each process.
 pub fn Settings.configured_folder(s: Settings, platform: Platform, home: str) -> Option<str> {
-    if s.folder is .Some(folder) { .Some(expand_tilde(platform, folder, home)) } else { .None }
+    if s.folder is .Some(folder) && !folder.is_empty() {
+        .Some(join(platform, home, expand_tilde(platform, folder, home)))
+    } else {
+        .None
+    }
 }
 
 /// Where saves without a dialog go: the configured folder (with `~` expanded), else Pictures.

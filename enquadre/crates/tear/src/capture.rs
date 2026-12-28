@@ -279,6 +279,10 @@ impl Model {
         }
         let bar = bar.filter(|_| !switched);
         let button = bar.and_then(|bar| button_at(bar, p));
+        // The rest of the bar takes a press and does nothing with it.
+        if kind == Kind::Down && button.is_none() && bar.is_some_and(|bar| holds(bar.frame, p)) {
+            return told(Response::Ignored);
+        }
         Told { response: self.press(kind, p, button), switched }
     }
 
@@ -849,7 +853,8 @@ impl Screen {
             let right = bar.frame.right.max(bar.edit.right + (5. * on.scale).ceil() as i32) + rim;
             covers.push(Rect::new(bar.frame.left - rim, bar.frame.top - rim, right, bar.frame.bottom + rim));
         }
-        let p = m.cursor;
+        // Past the edge, the guides and the magnifier stay on the last pixel.
+        let p = at(m.cursor.x.min(o.width - 1), m.cursor.y.min(o.height - 1));
         let mut loupe = None;
         if active && m.toggles.loupe && !chosen && p.x >= 0 && p.y >= 0 {
             let on = display_at(o, p);
@@ -864,7 +869,7 @@ impl Screen {
             loupe = Some((x, y, cell));
         }
         let guides = active && m.toggles.guides && !chosen && p.x >= 0 && p.y >= 0;
-        let (column, row) = (p.x.min(o.width - 1), p.y.min(o.height - 1));
+        let (column, row) = (p.x, p.y);
         let ring = live.map(|r| Rect::new(r.left - line, r.top - line, r.right + line, r.bottom + line));
         for y in 0..o.height {
             let hidden: Vec<Rect> = covers.iter().filter(|r| y >= r.top && y < r.bottom).copied().collect();

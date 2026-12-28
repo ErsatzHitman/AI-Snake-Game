@@ -62,8 +62,9 @@ pub fn run(mut installer: Installer, lock_file: &Path, download: &dyn Fn(&Action
 pub fn tidy(site: &Site) {
     for folder in log::answer(site.staging_folders()).unwrap_or_default() {
         let names: Vec<String> = fs::read_dir(&folder).into_iter().flatten().flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
-        for action in log::answer(site.tidy(&folder, &names)).unwrap_or_default() {
-            if perform(&action) != Reply::Done {
+        for step in log::answer(site.tidy(&folder, &names, Path::new(&site.exe).exists())).unwrap_or_default() {
+            if perform(&step.action) != Reply::Done {
+                step.undo.iter().for_each(|undo| drop(perform(undo)));
                 break;
             }
         }

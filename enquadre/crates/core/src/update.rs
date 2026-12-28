@@ -37,7 +37,8 @@ unsafe extern "C" {
     fn enq_update_package(site: *const u8, len: usize, sink: Sink, context: *mut c_void) -> bool;
     fn enq_update_staging_folders(site: *const u8, len: usize, sink: Sink, context: *mut c_void) -> bool;
     fn enq_update_tidy(
-        site: *const u8, site_len: usize, folder: *const u8, folder_len: usize, names: *const u8, names_len: usize, sink: Sink, context: *mut c_void,
+        site: *const u8, site_len: usize, folder: *const u8, folder_len: usize, names: *const u8, names_len: usize, is_there: bool,
+        sink: Sink, context: *mut c_void,
     ) -> bool;
     fn enq_update_checks_in_background(config: *const u8, config_len: usize, method: *const u8, method_len: usize) -> bool;
     fn enq_update_checker_new(saved: *const u8, len: usize) -> u64;
@@ -453,14 +454,23 @@ impl Site {
     }
 
     /// What to do about `names`, the entries of one of [`Site::staging_folders`], at the start of the
-    /// app: run the actions in order up to the first that fails, while no update runs.
-    pub fn tidy(&self, folder: &str, names: &[String]) -> Result<Vec<Action>, Trap> {
+    /// app: take the steps in order while no update runs. When one fails, do its `undo` and stop.
+    /// `is_there` is whether the running executable still is where it was started.
+    pub fn tidy(&self, folder: &str, names: &[String], is_there: bool) -> Result<Vec<TidyStep>, Trap> {
         let (site, names) = (json(self), json(&names));
         let (_, out) = collected(|sink, context| unsafe {
-            enq_update_tidy(site.as_ptr(), site.len(), folder.as_ptr(), folder.len(), names.as_ptr(), names.len(), sink, context)
+            enq_update_tidy(site.as_ptr(), site.len(), folder.as_ptr(), folder.len(), names.as_ptr(), names.len(), is_there, sink, context)
         })?;
         Ok(read(&out))
     }
+}
+
+/// One step of [`Site::tidy`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct TidyStep {
+    pub action: Action,
+    /// What to do if `action` fails.
+    pub undo: Option<Action>,
 }
 
 /// What the background thread does on a poll, before it sleeps for [`POLL_INTERVAL`].

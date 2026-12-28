@@ -342,7 +342,8 @@ fn scratch(name: &str) -> PathBuf {
 #[cfg(unix)]
 fn run(line: &ShellLine, folder: &Path) -> String {
     let out = std::process::Command::new(&line.program).arg(&line.flag).arg(&line.line).current_dir(folder).output().unwrap();
-    String::from_utf8(out.stdout).unwrap()
+    // The shell of macOS cuts a character after a `$` in two.
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// `@@` in `shape` after `=` is a literal `@` and the name.
@@ -804,6 +805,90 @@ fn long_text_takes_little_time() {
             _ => drop((hotkey_label(Platform::Macos, &text).unwrap(), native_key(Platform::Linux, &text).unwrap())),
         }
         prop_assert!(start.elapsed().as_secs_f32() < 1.5, "{what} of {pieces:?} took {:?}", start.elapsed());
+    })
+    .check();
+}
+
+/// Whatever the file holds, a shortcut the settings window accepts is one the system can register.
+#[tear_pbt::test]
+fn an_accepted_choice_can_be_registered() {
+    let keys = || gens::frequency([(2, typed()), (1, gens::string().max_len(6)), (1, gens::constant_from(["F13", "shift+Fn", "MediaStop", "ctrl+Lang1", "alt+IntlRo"]).map(str::to_owned))]);
+    let trigger = gens::constant_from([Trigger::Copy, Trigger::Save]);
+    property((platform(), with_quick(), gens::option(keys()), gens::option(keys()), trigger, keys()), |cx, (platform, s, copy, save, trigger, main)| {
+        let s = Settings { copy_shortcut: copy, save_shortcut: save, ..s };
+        if let Ok(new) = with_own_shortcut(platform, &s, trigger, None).unwrap() {
+            cx.collect("own");
+            let keys = quick_accelerator(platform, &new, trigger).unwrap().unwrap();
+            prop_assert!(native_key(platform, &keys).unwrap().is_some(), "{keys:?} is turned on");
+        }
+        if let Ok(new) = with_main_shortcut(platform, &s, &main).unwrap() {
+            cx.collect("main");
+            let keys = main_accelerator(platform, &new).unwrap().unwrap();
+            prop_assert!(native_key(platform, &keys).unwrap().is_some(), "{keys:?} is the main one");
+        }
+    })
+    .cover("own", 10.)
+    .cover("main", 5.)
+    .check();
+}
+
+/// Two shortcuts with different keys never read the same.
+#[tear_pbt::test]
+fn a_label_names_one_shortcut() {
+    let code = || {
+        let codes = [
+            "KeyA", "KeyE", "KeyK", "KeyY", "Digit1", "Numpad1", "Numpad0", "Digit0", "F1", "F11", "KeyF", "Backquote", "Backslash", "Comma", "Period", "Slash", "NumpadDivide",
+            "NumpadDecimal", "NumpadEnter", "Enter", "Minus", "NumpadSubtract", "Equal", "NumpadEqual", "NumpadAdd", "Space", "Tab", "Escape", "ArrowUp", "PageUp", "Home", "End",
+            "Insert", "Delete", "Backspace", "PrintScreen", "Pause", "ScrollLock", "CapsLock", "NumLock", "Quote", "Semicolon", "BracketLeft", "BracketRight", "IntlRo", "IntlYen",
+        ];
+        gens::constant_from(codes)
+    };
+    let shortcut = || gens::tuple((mods(), code())).map(|(m, code)| {
+        let names = [(m.ctrl, "ctrl+"), (m.alt, "alt+"), (m.shift, "shift+"), (m.meta, "super+")];
+        names.into_iter().filter(|(on, _)| *on).map(|(_, name)| name).chain([code]).collect::<String>()
+    });
+    property((platform(), shortcut(), shortcut()), |cx, (platform, a, b)| {
+        let (Some(first), Some(second)) = (native_key(platform, &a).unwrap(), native_key(platform, &b).unwrap()) else { return cx.collect("no key") };
+        let (one, other) = (hotkey_label(platform, &a).unwrap(), hotkey_label(platform, &b).unwrap());
+        prop_assert!(!one.is_empty() && !one.split('+').any(str::is_empty), "{a} shows as {one:?}");
+        prop_assert!(first == second || one != other, "{a} and {b} both show as {one:?}");
+    })
+    .check();
+}
+
+/// The recognizer's answer may be anything, however deep.
+#[tear_pbt::test(runs = 60)]
+fn no_answer_breaks_the_text_recognition() {
+    let bit = gens::constant_from(["[", "{\"lines\":", "[{\"text\":", "\"a\"", "}", "]", ",", "1e999", "null", "-", "\"\\ud800\""]);
+    let deep = gens::tuple((bit.clone(), gens::constant_from([1, 10, 1_000, 200_000]))).map(|(bit, n)| bit.repeat(n));
+    property(gens::one_of([gens::vec(bit, 0..=9).map(|bits| bits.concat()), deep]), |_, output| {
+        let _ = paddle_text(&output).unwrap();
+    })
+    .check();
+}
+
+/// The files to download are fetched whole, over HTTPS alone, and only the right ones are used.
+#[tear_pbt::test]
+fn only_the_right_download_is_used() {
+    let machine = Machine { platform: Platform::Linux, arch: "x86_64".into(), gnu: true, flatpak: false };
+    let paddle = paddle(&machine).unwrap().unwrap();
+    let files: Vec<Download> = std::iter::once(&paddle.archive).chain(&paddle.models).cloned().collect();
+    property((gens::usize_range(0..=files.len() - 1), gens::usize_range(0..=files.len() - 1), gens::usize_range(0..=63), gens::i64_range(-2..=2)), move |_, (i, j, at, off)| {
+        let (file, other) = (&files[i], &files[j]);
+        prop_assert!(file.verifies(file.bytes, &file.sha256).unwrap());
+        prop_assert_eq!(file.verifies(other.bytes, &other.sha256).unwrap(), i == j);
+        prop_assert_eq!(file.verifies(file.bytes.wrapping_add_signed(off), &file.sha256).unwrap(), off == 0);
+        let mut wrong = file.sha256.clone().into_bytes();
+        wrong[at] = if wrong[at] == b'0' { b'1' } else { b'0' };
+        prop_assert!(!file.verifies(file.bytes, std::str::from_utf8(&wrong).unwrap()).unwrap());
+        prop_assert!(!file.verifies(file.bytes, &file.sha256[..at]).unwrap());
+        prop_assert!(file.url.starts_with("https://") && !file.file.contains(".."));
+        let args = file.curl_args().unwrap();
+        let after = |name: &str| args.iter().position(|arg| arg == name).and_then(|at| args.get(at + 1)).cloned();
+        prop_assert_eq!(args.last().map(String::as_str), Some("--output"));
+        prop_assert_eq!(after("--max-filesize"), Some(file.bytes.to_string()));
+        prop_assert_eq!((after("--proto"), after("--proto-redir")), (Some("=https".to_owned()), Some("=https".to_owned())));
+        prop_assert!(args.iter().any(|arg| arg == "--fail"));
     })
     .check();
 }

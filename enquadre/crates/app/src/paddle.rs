@@ -87,7 +87,14 @@ fn install_in(package: &Paddle, parent: &Path, fetch: &dyn Fn(&Download, &Path) 
         return Ok(());
     }
     fs::create_dir_all(parent).map_err(told)?;
-    let stage = tempfile::tempdir_in(parent).map_err(told)?;
+    // Another window may be at it: then this one waits for the engine to appear.
+    let lock = store::lock(&parent.join(LOCK)).map_err(told)?;
+    lock.0.lock().map_err(told)?;
+    if folder.is_dir() {
+        return Ok(());
+    }
+    remove_stages(parent);
+    let stage = tempfile::Builder::new().prefix(STAGE).tempdir_in(parent).map_err(told)?;
     let get = |file: &Download| -> Result<PathBuf, String> {
         let path = stage.path().join(&file.file);
         fs::create_dir_all(path.parent().unwrap_or(stage.path())).map_err(told)?;
@@ -104,8 +111,35 @@ fn install_in(package: &Paddle, parent: &Path, fetch: &dyn Fn(&Download, &Path) 
     for model in &package.models {
         get(model)?;
     }
-    // Another window may have been faster.
-    fs::rename(stage.path(), &folder).or_else(|error| if folder.is_dir() { Ok(()) } else { Err(told(error)) })
+    fs::rename(stage.path(), &folder).map_err(told)
+}
+
+/// The start of the name of the folder an unfinished install is in. Each gets its own: the `tar` of a
+/// window that was closed may still be writing to the last one.
+const STAGE: &str = ".paddle-part-";
+const LOCK: &str = "paddle.lock";
+
+/// Deletes what a closed window left behind, unless an install is running.
+pub fn clean_up() {
+    clean_up_in(&store::folder());
+}
+
+fn clean_up_in(parent: &Path) {
+    if parent.join(LOCK).is_file()
+        && let Ok(lock) = store::lock(&parent.join(LOCK))
+        && lock.0.try_lock().is_ok()
+    {
+        remove_stages(parent);
+    }
+}
+
+/// Hold the lock.
+fn remove_stages(parent: &Path) {
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(STAGE) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn fetch(file: &Download, path: &Path) -> Result<(), String> {
@@ -155,6 +189,7 @@ pub fn recognize(package: &Paddle, image: &Image, allow_download: bool) -> Resul
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
 
     fn file(name: &str, content: &[u8]) -> Download {
         let mut sha256 = Sha256::new().unwrap();
@@ -178,7 +213,10 @@ mod tests {
             models: vec![file("small/det.onnx", b"det"), file("dict.txt", b"dict")],
             tenths_of_mb: 1,
         };
-        let names = || fs::read_dir(&parent).unwrap().map(|entry| entry.unwrap().file_name()).collect::<Vec<_>>();
+        let names = || {
+            let names = fs::read_dir(&parent).unwrap().map(|entry| entry.unwrap().file_name());
+            names.filter(|name| name != "paddle.lock").collect::<Vec<_>>()
+        };
         let serve = |dict: &'static [u8]| {
             let archive = archive.clone();
             move |file: &Download, path: &Path| {
@@ -202,5 +240,123 @@ mod tests {
         assert!(!installed.join("engine.tar.gz").exists());
         // Nothing is fetched twice.
         install_in(&package, &parent, &|_, _| panic!("already installed")).unwrap();
+    }
+
+    fn tiny(source: &Path) -> (Paddle, Vec<u8>) {
+        fs::create_dir_all(source.join("qppocr-1")).unwrap();
+        fs::write(source.join("qppocr-1/qppocr"), "engine").unwrap();
+        let archive = source.join("engine.tar.gz");
+        if !archive.exists() {
+            assert!(Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(source).arg("qppocr-1").status().unwrap().success());
+        }
+        let archive = fs::read(archive).unwrap();
+        let package = Paddle {
+            folder: "qppocr-1".into(),
+            executable: "qppocr-1/qppocr".into(),
+            archive: file("engine.tar.gz", &archive),
+            models: vec![file("small/det.onnx", b"det"), file("dict.txt", b"dict")],
+            tenths_of_mb: 1,
+        };
+        (package, archive)
+    }
+
+    fn install_slowly(folder: &Path, millis: u64) -> Result<(), String> {
+        let (package, archive) = tiny(&folder.join("source"));
+        install_in(&package, &folder.join("app"), &|file, path| {
+            let content = match &*file.url {
+                "test:engine.tar.gz" => &archive[..],
+                "test:small/det.onnx" => b"det",
+                _ => b"dict",
+            };
+            fs::write(path, &content[..1]).map_err(told)?;
+            std::thread::sleep(std::time::Duration::from_millis(millis));
+            fs::write(path, content).map_err(told)
+        })
+    }
+
+    /// Not a test by itself: `windows_that_close_leave_no_half_engine` runs it as another process.
+    #[test]
+    fn an_installer() {
+        let (Some(folder), Ok(millis)) = (std::env::var_os("TEST_ENGINE"), std::env::var("TEST_MILLIS")) else { return };
+        install_slowly(Path::new(&folder), millis.parse().unwrap()).unwrap();
+    }
+
+    /// Several windows install the engine, and some close in the middle: it is there whole or not at all,
+    /// the next window gets it, and nothing of the others stays on the disk.
+    #[tear_pbt::test]
+    fn windows_that_close_leave_no_half_engine() {
+        let window = || gens::tuple((gens::u64_range(0..=15), gens::option(gens::u64_range(0..=120))));
+        // Often all of them close, or an installed engine is all there is to see.
+        let closed = gens::tuple((gens::u64_range(5..=15), gens::u64_range(0..=60).map(Some)));
+        let windows = gens::one_of(vec![gens::vec(window(), 1..=3), gens::vec(closed, 1..=3)]);
+        property(gens::tuple((windows, bool::arbitrary())), |cx, (windows, is_cleaned)| {
+            let folder = tempfile::tempdir().unwrap();
+            let (package, _) = tiny(&folder.path().join("source"));
+            let app = folder.path().join("app");
+            let is_whole = || {
+                let engine = app.join(&package.folder);
+                ["qppocr-1/qppocr", "small/det.onnx", "dict.txt"].map(|file| fs::read_to_string(engine.join(file)).unwrap_or_default()) == ["engine", "det", "dict"]
+            };
+            let left = || {
+                let names = fs::read_dir(&app).into_iter().flatten().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+                names.filter(|name| !["qppocr-1", LOCK].contains(&&**name)).collect::<Vec<_>>()
+            };
+            std::thread::scope(|scope| {
+                for (millis, kill) in &windows {
+                    let (folder, is_whole) = (folder.path(), &is_whole);
+                    scope.spawn(move || {
+                        let mut child = Command::new(std::env::current_exe().unwrap())
+                            .args(["paddle::tests::an_installer", "--exact"])
+                            .env("TEST_ENGINE", folder)
+                            .env("TEST_MILLIS", millis.to_string())
+                            .stdout(std::process::Stdio::null())
+                            .spawn()
+                            .unwrap();
+                        if let Some(after) = kill {
+                            std::thread::sleep(std::time::Duration::from_millis(*after));
+                            let _ = child.kill();
+                        }
+                        let is_done = child.wait().unwrap().success();
+                        assert!(is_done || kill.is_some(), "an installer failed");
+                        assert!(!is_done || is_whole());
+                    });
+                }
+            });
+            cx.collect(if is_whole() { "installed" } else { "stopped" });
+            prop_assert!(is_whole() || !app.join(&package.folder).exists());
+            // The tray's start or another window: both take the rest away.
+            if is_cleaned {
+                clean_up_in(&app);
+            } else {
+                install_slowly(folder.path(), 0).unwrap();
+                prop_assert!(is_whole());
+            }
+            // A `tar` that outlives its window may take a moment longer.
+            let start = std::time::Instant::now();
+            while !left().is_empty() && start.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                clean_up_in(&app);
+            }
+            prop_assert_eq!(left(), Vec::<String>::new());
+        })
+        .cover("installed", 20.)
+        .cover("stopped", 10.)
+        .runs(15)
+        .check();
+    }
+
+    /// What TEAR found: nobody removed the stage of a window that closed.
+    #[test]
+    fn a_start_removes_an_abandoned_stage() {
+        let folder = tempfile::tempdir().unwrap();
+        let stage = folder.path().join(format!("{STAGE}x"));
+        fs::create_dir_all(stage.join("small")).unwrap();
+        let lock = store::lock(&folder.path().join(LOCK)).unwrap();
+        lock.0.lock().unwrap();
+        clean_up_in(folder.path());
+        assert!(stage.exists(), "an install is running");
+        drop(lock);
+        clean_up_in(folder.path());
+        assert!(!stage.exists());
     }
 }

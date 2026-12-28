@@ -17,6 +17,12 @@ priv fn tools_copy() -> Site {
     }
 }
 
+priv fn actions_of(steps: Vec<TidyStep>) -> Vec<Action> {
+    let out: Vec<Action> = []
+    for step in steps { out.push(step.action.clone()) }
+    out
+}
+
 test "a stopped swap goes back to the old libraries" {
     let names: Vec<str> = ["enquadre.EXE", "enquadre_core.dll", "Enquadre_core.dll.old", "vcruntime140.dll.old", "notes.old", ".enquadre-update-a"]
     let want: Vec<Action> = [
@@ -25,7 +31,7 @@ test "a stopped swap goes back to the old libraries" {
         .Rename { from: r"D:\Tools\vcruntime140.dll.old", to: r"D:\Tools\vcruntime140.dll" },
         .Remove { path: r"D:\Tools\.enquadre-update-a" },
     ]
-    assert tools_copy().tidy(r"D:\Tools", names) == want
+    assert actions_of(tools_copy().tidy(r"D:\Tools", names, true)) == want
 }
 
 test "a complete swap loses its backups, the executable's last" {
@@ -35,12 +41,12 @@ test "a complete swap loses its backups, the executable's last" {
         .Remove { path: r"D:\Tools\Enquadre.exe.old" },
         .Remove { path: r"D:\Tools\vcruntime140.dll.new" },
     ]
-    assert tools_copy().tidy(r"D:\Tools", names) == want
+    assert actions_of(tools_copy().tidy(r"D:\Tools", names, true)) == want
 }
 
 test "a library in use keeps no staging folder" {
     let names: Vec<str> = ["Enquadre.exe", "enquadre_core.dll", "enquadre_core.dll.new", "enquadre_core.dll.old", ".enquadre-update-2"]
-    let actions = tools_copy().tidy(r"D:\Tools", names)
+    let actions = actions_of(tools_copy().tidy(r"D:\Tools", names, true))
     assert actions.len() == 4
     assert actions[2] == .Remove { path: r"D:\Tools\.enquadre-update-2" }
     assert actions[3] == .Remove { path: r"D:\Tools\enquadre_core.dll.new" }
@@ -56,5 +62,41 @@ test "only the folders of an update are tidied" {
     let managed = Site { method: .Scoop, ..site }
     assert managed.staging_folders().is_empty()
     // The backups of a copy elsewhere are not this one's.
-    assert tools_copy().tidy(r"D:\Other", ["enquadre_core.dll.old"]).is_empty()
+    assert tools_copy().tidy(r"D:\Other", ["enquadre_core.dll.old"], true).is_empty()
+}
+
+test "a library that can't go back leaves the other version's in place" {
+    let names: Vec<str> = ["Enquadre.exe", "enquadre_core.dll", "enquadre_core.dll.old"]
+    let steps = tools_copy().tidy(r"D:\Tools", names, true)
+    assert steps[0].undo is .None
+    assert steps[1].undo == .Some(.Rename { from: r"D:\Tools\enquadre_core.dll.new", to: r"D:\Tools\enquadre_core.dll" })
+}
+
+test "after a failed undo the old executable comes back first" {
+    let names: Vec<str> = ["Enquadre.exe.old", "enquadre_core.dll", "enquadre_core.dll.old", ".enquadre-update-a"]
+    let want: Vec<Action> = [
+        .Rename { from: r"D:\Tools\Enquadre.exe.old", to: r"D:\Tools\Enquadre.exe" },
+        .Rename { from: r"D:\Tools\enquadre_core.dll", to: r"D:\Tools\enquadre_core.dll.new" },
+        .Rename { from: r"D:\Tools\enquadre_core.dll.old", to: r"D:\Tools\enquadre_core.dll" },
+    ]
+    assert actions_of(tools_copy().tidy(r"D:\Tools", names, false)) == want
+}
+
+test "the only copy of a Mac app stays" {
+    let caches = "/Users/me/Library/Caches/Enquadre"
+    let names: Vec<str> = [".enquadre-update-a", ".enquadre-update-b"]
+    let site = Site { platform: .MacOs, exe: "/Applications/Enquadre.app/Contents/MacOS/Enquadre", home: "/Users/me", ..tools_copy() }
+    assert site.tidy(caches, names, false).is_empty()
+    assert site.tidy(caches, names, true).len() == 2
+    let old = Site { exe: "$caches/.enquadre-update-a/Enquadre.old.app/Contents/MacOS/Enquadre", ..site }
+    assert actions_of(old.tidy(caches, names, true)) == [Action.Remove { path: "$caches/.enquadre-update-b" }]
+}
+
+test "a backup is found in any case" {
+    let site = Site { exe: r"D:\Tools\CAFÉ.EXE", ..tools_copy() }
+    let names: Vec<str> = ["Café.exe", "Café.exe.old", "enquadre_core.dll.old"]
+    assert actions_of(site.tidy(r"D:\Tools", names, true)) == [
+        Action.Remove { path: r"D:\Tools\enquadre_core.dll.old" },
+        Action.Remove { path: r"D:\Tools\CAFÉ.EXE.old" },
+    ]
 }

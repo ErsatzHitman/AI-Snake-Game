@@ -282,3 +282,10 @@ test "the app folder follows each platform's variables" {
     }
     assert app_folder(.Windows, Places { settings_dir: .Some(""), local_app_data: .Some(""), temp: r"C:\T" }) == r"C:\T\Enquadre"
 }
+
+test "a relative save folder is below the home folder" {
+    for (folder, want) in [("Shots", "/home/me/Shots"), ("~me/a", "/home/me/~me/a"), ("/srv", "/srv"), ("", "/home/me/Pictures")] {
+        assert Settings { folder: .Some(folder.clone()) }.save_folder(.Linux, "/home/me") == want
+    }
+    assert Settings { folder: .Some("Shots") }.save_folder(.Windows, r"C:\Users\me") == r"C:\Users\me\Shots"
+}

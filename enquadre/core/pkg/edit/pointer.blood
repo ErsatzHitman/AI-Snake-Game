@@ -123,6 +123,17 @@ priv fn sampled_pixel(mut s: Session, wait: PixelWait, color: Option<u32>) {
     if wait.why is .Press { s.drag = .Sample }
 }
 
+/// The image may have moved under the pointer: the magnifier shows the pixel that is there now. The
+/// colors of another image than that of `before` aren't known yet.
+priv fn follow_sample(mut s: Session, before: model.Document) {
+    let .Some(sample) = s.hover_sample else { return }
+    if s.editor.doc != before {
+        s.hover_sample = .None
+    } else if s.pixel_wait.is_none() && s.pixel_at(sample.at) != .Some(PixelAsk { x: sample.x, y: sample.y }) {
+        if !ask_pixel(mut s, sample.at, if s.drag is .Sample { .Scrub } else { .Hover }) { s.hover_sample = .None }
+    }
+}
+
 /// Copies `#RRGGBB` for `color` and advances `copy_request` so text recognition in flight can't
 /// overwrite the newer clipboard value.
 priv fn copy_hex(mut s: Session, color: u32) {
@@ -429,6 +440,23 @@ priv fn release(mut s: Session, at: Option<model.Pt>) {
 /// Finishes a gesture that something else interrupts. A color being sampled isn't picked.
 priv fn end_gesture(mut s: Session) {
     if s.drag is .Sample { s.drag = .None } else { release(mut s, .None) }
+}
+
+/// Drops the gesture. What a slider changed goes back to what it was; the document is the caller's.
+priv fn drop_gesture(mut s: Session) {
+    if s.drag is .Slider(_) && s.held_ink is .Some(i) {
+        s.size = i.size
+        s.strength = i.strength
+        s.color = i.color
+        s.highlight = i.highlight
+        s.fill = i.fill
+        s.text_background = i.text_background
+    }
+    s.drag = .None
+}
+
+priv fn ink(s: Session) -> Ink {
+    Ink { size: s.size, strength: s.strength, color: s.color, highlight: s.highlight, fill: s.fill, text_background: s.text_background }
 }
 
 // ---- sliders ---------------------------------------------------------------------------------

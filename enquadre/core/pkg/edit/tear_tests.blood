@@ -371,3 +371,130 @@ test "a press on a picture off the canvas changes nothing" {
     assert s.selected == .Some(0)
     assert act(mut s, .Save).can_redo && s.editor.doc == before
 }
+
+/// Drags a slider of the tray to the far right without letting go.
+fn slide_right(mut s: Session, slider: Slider) -> View {
+    let track = box(0.0, 0.0, 100.0, 10.0)
+    run(mut s, .Slide { slider, at: model.pt(50.0, 5.0), bounds: track })
+    pull(mut s, model.pt(100.0, 5.0))
+}
+
+test "a slider that was dropped changes no later drawing" {
+    let s = open()
+    act(mut s, .Tool(.Arrow))
+    let size = s.size
+    slide_right(mut s, .Size)
+    assert s.size != size
+    press_name(mut s, "escape")
+    assert s.size == size && s.drag == .None && s.editor.doc.shapes.is_empty()
+    // Undo drops it, too.
+    slide_right(mut s, .Size)
+    act(mut s, .Undo)
+    assert s.size == size
+}
+
+test "undo after deleting a text being typed brings it back" {
+    let s = open()
+    act(mut s, .Tool(.Text))
+    run(mut s, .Press { at: on(10.0, 40.0), clicks: 1 })
+    type_text(mut s, "a")
+    let v = act(mut s, .Delete)
+    assert s.editor.doc.shapes.is_empty() && v.text.is_none()
+    act(mut s, .Undo)
+    assert shape_text(s, 0) == "a"
+}
+
+test "deleting an empty text leaves the other shapes" {
+    let s = open()
+    act(mut s, .Tool(.Shapes))
+    draw(mut s, on(10.0, 10.0), on(60.0, 50.0))
+    act(mut s, .Tool(.Text))
+    run(mut s, .Press { at: on(80.0, 80.0), clicks: 1 })
+    assert s.editor.doc.shapes.len() == 2
+    let v = act(mut s, .Delete)
+    assert s.editor.doc.shapes.len() == 1 && v.text.is_none() && v.selected.is_none()
+}
+
+test "a reminder answered in another window goes away" {
+    let asks = Settings { exports: 9, star_answered: false, ..defaults() }
+    let s = open()
+    run(mut s, .Settings(asks.clone()))
+    s.star_showing = true
+    let v = run(mut s, .Settings(Settings { star_answered: true, ..asks }))
+    assert !v.star
+}
+
+/// The number of the save that `action` starts.
+fn save_number(mut s: Session) -> u64 {
+    for effect in act(mut s, .Save).effects {
+        if effect is .SaveImage { snapshot, .. } { return snapshot }
+    }
+    0
+}
+
+test "a save that finishes late does not count over a newer one" {
+    let s = open()
+    act(mut s, .Shadow)
+    let old = save_number(mut s)
+    act(mut s, .Rotate)
+    let new = save_number(mut s)
+    assert old != 0 && new > old
+    assert !run(mut s, .ImageSaved { snapshot: new, ask: false, ok: true }).unsaved
+    assert !run(mut s, .ImageSaved { snapshot: old, ask: false, ok: true }).unsaved
+}
+
+test "the stored tool is the one sampling goes back to" {
+    let s = open()
+    act(mut s, .Tool(.Shapes))
+    let line = s.prefs_line()
+    act(mut s, .SampleColor)
+    assert s.tool == .ColorPicker && s.prefs_line() == line
+}
+
+test "the magnifier reads the pixel a zoom brings under it" {
+    let s = open()
+    act(mut s, .Tool(.ColorPicker))
+    let at = on(23.0, 25.0)
+    assert hover(mut s, at).loupe.is_some()
+    act(mut s, .Zoom(1))
+    assert s.hover_sample is .Some(sample) && s.pixel_at(at) == .Some(PixelAsk { x: sample.x, y: sample.y })
+    // Another image, whose colors aren't known yet.
+    assert act(mut s, .Rotate).loupe.is_none()
+}
+
+test "undo during a hue drag puts the picker back, too" {
+    let s = open()
+    act(mut s, .Tool(.Shapes))
+    let color = s.current_color()
+    act(mut s, .Picker)
+    run(mut s, .Slide { slider: .Hue, at: model.pt(50.0, 5.0), bounds: box(0.0, 0.0, 100.0, 10.0) })
+    assert s.current_color() != color
+    let v = act(mut s, .Undo)
+    assert s.current_color() == color && v.picker is .Some(p) && p.color == color
+}
+
+test "a color pasted during a hue drag ends the drag" {
+    let s = open()
+    act(mut s, .Tool(.Shapes))
+    draw(mut s, on(10.0, 10.0), on(60.0, 50.0))
+    act(mut s, .Picker)
+    let steps = s.editor.index
+    run(mut s, .Slide { slider: .Hue, at: model.pt(50.0, 5.0), bounds: box(0.0, 0.0, 100.0, 10.0) })
+    let v = run(mut s, .PastedHex("#123456"))
+    assert s.drag == .None && s.editor.doc.shapes[0].color == model.rgb(0x123456) && v.picker is .Some(p) && p.color == 0x123456
+    // The drag and the paste.
+    assert s.editor.index == steps + 2
+    pull(mut s, model.pt(90.0, 5.0))
+    assert s.editor.doc.shapes[0].color == model.rgb(0x123456) && s.color == 0x123456
+}
+
+test "no slider moves under a question" {
+    let s = open()
+    act(mut s, .Shadow)
+    assert press_name(mut s, "escape").discard.is_some()
+    let before = s.editor.doc.clone()
+    let size = s.size
+    slide_right(mut s, .Size)
+    slide_right(mut s, .Padding)
+    assert s.drag == .None && s.editor.doc == before && s.size == size
+}

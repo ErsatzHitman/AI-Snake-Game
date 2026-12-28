@@ -124,3 +124,13 @@ test "a large picture's PNG keeps every pixel" {
         assert decode(large_png(w, h, source.pixels))?.pixels == source.pixels
     }
 }
+
+test "a large picture's JPEG is the same in strips" {
+    // Two strips of 56 rows and one of 5.
+    let source = image.Image { w: 65535, h: 117, pixels: [] }
+    for y in 0u32..117 {
+        for x in 0u32..65535 { source.pixels.push_bytes([(x >> 8).to_u8(), (y * 2).to_u8(), (x * 5 ^ y).to_u8(), 255]) }
+    }
+    assert decode(large_jpeg(source, 80)?)?.pixels == decode(image.jpeg_encode(source, 80)?)?.pixels
+    assert (try large_jpeg(image.Image { w: 1, h: 65536, pixels: [] }, 80)) is .Err(_)
+}

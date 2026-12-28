@@ -284,3 +284,15 @@ pub fn add_layers(r: &mut Renderer, layers: [Picture; 3]) {
 pub fn layers() -> Gen<[Picture; 3]> {
     gens::tuple((picture(12), picture(12), picture(12))).map(|(a, b, c)| [a, b, c])
 }
+
+/// What follows the name and data of a PNG chunk.
+pub fn checksum(bytes: &[u8]) -> [u8; 4] {
+    let mut crc = !0u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { crc >> 1 ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    (!crc).to_be_bytes()
+}

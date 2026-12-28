@@ -119,3 +119,8 @@ test "finds the app bundle around an executable" {
         assert macos_app_bundle(bad) is .None
     }
 }
+
+test "a Scoop folder is known in any case" {
+    let ctx = InstallContext { scoop: r"D:\Señor\Ärger", ..nothing() }
+    assert detect_install_method(.Windows, r"d:\SEÑOR\ärger\apps\enquadre\current\Enquadre.exe", ctx) == .Scoop
+}

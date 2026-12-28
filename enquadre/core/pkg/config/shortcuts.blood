@@ -263,7 +263,7 @@ pub fn with_main_shortcut(platform: Platform, s: Settings, keys: str) -> Answer<
         candidate.shortcut = to_virtual_key(keys)
         if candidate.shortcut is .None { return .Err(shortcut_taken(platform, keys)) }
     } else {
-        if parse_hotkey(platform, keys) is .None { return .Err(shortcut_taken(platform, keys)) }
+        if native_key(platform, keys) is .None { return .Err(shortcut_taken(platform, keys)) }
         candidate.hotkey = .Some(keys.clone())
     }
     if main_shortcut_problem(platform, candidate) is .Some(problem) { return .Err(problem.clone()) }
@@ -281,9 +281,9 @@ pub fn with_own_shortcut(platform: Platform, s: Settings, trigger: Trigger, keys
         if keys.is_some() { candidate.copy_shortcut = keys.clone() }
         candidate.quick_copy = .Own
     }
-    let .Some(own) = quick_accelerator(platform, candidate, trigger) else {
-        return .Err("Record a shortcut to turn on Own shortcut.")
-    }
+    let own = quick_accelerator(platform, candidate, trigger) ?? ""
+    // The file may hold keys that are none.
+    if native_key(platform, own) is .None { return .Err("Record a shortcut to turn on Own shortcut.") }
     if shortcut_conflict(platform, candidate, trigger, own) is .Some(problem) { return .Err(problem.clone()) }
     .Ok(candidate)
 }

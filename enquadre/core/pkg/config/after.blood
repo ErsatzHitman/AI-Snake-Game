@@ -56,6 +56,11 @@ priv fn for_cmd(command: str, file: str) -> str {
     line
 }
 
+/// In the list of open quotes: `\"` between backticks that are between quotes themselves.
+priv const ESCAPED_QUOTE: u8 = 1
+/// `$'...'`, where a backslash hides a quote.
+priv const ANSI_QUOTE: u8 = 2
+
 /// A command with quotes gets the path in a variable: the shell never reads its value as code, even
 /// if this misjudges what is around a placeholder.
 priv fn for_sh(command: str, file: str) -> str {
@@ -64,40 +69,123 @@ priv fn for_sh(command: str, file: str) -> str {
         if command.byte(i) is '\'' | '"' | '\\' | '`' | '$' | '#' { plain = false }
     }
     if plain { return command.replace(PLACEHOLDER, quote(file)) }
-    let line = "enquadre_file=${quote(file)}; "
-    // The open quotes, and the parentheses of `$(`, innermost last.
+    // Exported for the shells the command starts itself.
+    "export enquadre_file=${quote(file)}; ${filled(command)}"
+}
+
+/// `command` with the variable for each placeholder, in the quotes it needs there.
+priv fn filled(command: str) -> str {
+    let line = ""
+    // The open quotes and backticks, and the parentheses of `$(`, innermost last.
     let open: Vec<u8> = []
     let from: u64 = 0
     let i: u64 = 0
+    // Just after a `$` that no backslash hides.
+    let dollar = false
     while i < command.len() {
         let c = command.byte(i)
+        let after_dollar = dollar
+        dollar = c == '$'
         let inner = if open.is_empty() { 0u8 } else { open[open.len() - 1] }
         // Only an ASCII byte is sure to start a character, where text can be cut.
         if c == '{' && command[i..].starts_with(PLACEHOLDER) {
             line.push(command[from..i])
             line.push(match inner {
                 '\'' => r#"'"${enquadre_file}"'"#
-                '"' => r"${enquadre_file}"
+                ANSI_QUOTE => r#"'"${enquadre_file}"$'"#
+                '"' | ESCAPED_QUOTE => r"${enquadre_file}"
                 _ => r#""${enquadre_file}""#
             })
             i += PLACEHOLDER.len()
             from = i
             continue
         }
-        if inner != 0 && c == inner {
+        if (c == '\'' || c == '"') && !after_dollar && (inner == 0 || inner == ')') && starts_code(command[..i])
+            && code_from(command, i) is .Some((code, end)) {
+            line.push(command[from..i + 1])
+            line.push(if c == '"' { escaped(filled(code)) } else { filled(code) })
+            from = end
+            i = end + 1
+            continue
+        }
+        if inner != 0 && c == if inner == ANSI_QUOTE { '\'' } else { inner } {
             open.truncate(open.len() - 1)
         } else if inner == '\'' {
         } else if c == '\\' {
             i += 1
-        } else if c == '"' || (c == '\'' && inner != '"') {
-            open.push(c)
-        } else if c == '(' && (inner == ')' || (i > 0 && command.byte(i - 1) == '$')) {
+            // Backticks between quotes take one backslash away, so this is a quote.
+            if i < command.len() && command.byte(i) == '"' && open.len() > 1 {
+                if inner == ESCAPED_QUOTE {
+                    open.truncate(open.len() - 1)
+                } else if inner == '`' && open[open.len() - 2] == '"' {
+                    open.push(ESCAPED_QUOTE)
+                }
+            }
+        } else if inner == ANSI_QUOTE {
+        } else if c == '"' || c == '`' || (c == '\'' && inner != '"' && inner != ESCAPED_QUOTE) {
+            open.push(if c == '\'' && after_dollar { ANSI_QUOTE } else { c })
+        } else if c == '(' && (inner == ')' || after_dollar) {
             open.push(')')
         }
         i += 1
     }
     line.push(command[from..])
     line
+}
+
+/// Whether what comes after `before` is code for another shell, as after `sh -c` or `eval`.
+priv fn starts_code(before: str) -> bool {
+    if !before.ends_with(" ") && !before.ends_with("\t") { return false }
+    let words = [word.clone() for word in before.replace("\t", " ").split(" ") if !word.is_empty()]
+    let i = words.len()
+    if i == 0 { return false }
+    if words[i - 1] == "eval" { return true }
+    if !words[i - 1].starts_with("-") || words[i - 1].starts_with("--") || !words[i - 1].ends_with("c") { return false }
+    while i > 0 && words[i - 1].starts_with("-") { i -= 1 }
+    if i == 0 { return false }
+    let shell = words[i - 1].split("/")
+    shell[shell.len() - 1] is "sh" | "bash" | "dash" | "zsh" | "ksh"
+}
+
+/// In code between double quotes: a `$` that the outer shell reads.
+const OUTER_DOLLAR: str = "\u{1}"
+
+/// The code in the quotes that open at byte `at`, as the inner shell gets it, and where they close.
+/// None if the outer shell writes a part of it with a command.
+priv fn code_from(command: str, at: u64) -> Option<(str, u64)> {
+    let mark = command.byte(at)
+    let code = ""
+    let from = at + 1
+    let i = from
+    while i < command.len() && command.byte(i) != mark {
+        if mark == '"' {
+            let next = if i + 1 < command.len() { command.byte(i + 1) } else { 0u8 }
+            match command.byte(i) {
+                '`' => return .None
+                '$' => {
+                    if next == '(' { return .None }
+                    code.push(command[from..i])
+                    code.push(OUTER_DOLLAR)
+                    from = i + 1
+                }
+                '\\' if next is '"' | '\\' | '$' | '`' => {
+                    code.push(command[from..i])
+                    from = i + 1
+                    i += 1
+                }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    if i >= command.len() { return .None }
+    code.push(command[from..i])
+    .Some((code, i))
+}
+
+/// `code` as it goes between double quotes.
+priv fn escaped(code: str) -> str {
+    code.replace("\\", r"\\").replace("\"", r#"\""#).replace("$", r"\$").replace("`", r"\`").replace(OUTER_DOLLAR, "$")
 }
 
 /// `text` in single quotes for a POSIX shell.
@@ -108,16 +196,55 @@ priv fn quote(text: str) -> str { "'${text.replace("'", r"'\''")}'" }
 pub fn command_outcome(ok: bool, output: str, errors: str) -> Answer<Option<str>> {
     if ok { return .Ok(link_in(output)) }
     for line in lines_of(errors) {
-        let line = trimmed(line)
+        let line = trimmed(plain(line))
         if !line.is_empty() { return .Err(line) }
     }
     .Err("the command failed")
 }
 
+/// `line` without the codes that color a terminal or move its cursor. Other control characters
+/// become spaces.
+priv fn plain(line: str) -> str {
+    let out = ""
+    let code: Code = .None
+    for c in line.chars() {
+        if c == 0x1b {
+            // Also the start of the two characters that end a title.
+            code = .Started
+            continue
+        }
+        match code {
+            .Started => code = match c {
+                '[' => .Style
+                ']' => .Title
+                '(' => .Letters
+                _ => .None
+            }
+            .Style => if c >= '@' && c <= '~' { code = .None }
+            .Title => if c == 0x07 { code = .None }
+            .Letters => code = .None
+            .None => if c < ' ' || (c >= 0x7f && c < 0xa0) { out.push(" ") } else { out.push_scalar(c) }
+        }
+    }
+    out
+}
+
+/// What the characters after an escape belong to.
+@derive(Copy)
+priv enum Code {
+    None
+    Started
+    /// `[`: a color or a movement, up to a letter.
+    Style
+    /// `]`: a window's title.
+    Title
+    /// `(` and the name of a character set.
+    Letters
+}
+
 /// The first http(s) link in the command's output, which may be bare, colored or inside JSON.
 pub fn link_in(output: str) -> Option<str> {
-    // JSON may escape slashes as \/.
-    let output = output.replace(r"\/", "/")
+    let output = unescaped(output)
     let at: u64 = 0
     while at < output.len() {
         let from = at + (output[at..].find("http") ?? output.len() - at)
@@ -131,6 +258,63 @@ pub fn link_in(output: str) -> Option<str> {
         if to > from + scheme { return .Some(output[from..to].clone()) }
     }
     .None
+}
+
+/// `text` with the characters JSON may write in another way, as slashes with a backslash or `&` by its
+/// number. JSON inside JSON has more than one backslash.
+priv fn unescaped(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '\\' {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < text.len() && text.byte(i) == '\\' { i += 1 }
+        if i == text.len() { break }
+        if text.byte(i) == '/' {
+            out.push(text[from..start])
+            from = i
+        } else if unit_at(text, i) is .Some(unit) {
+            out.push(text[from..start])
+            i += 5
+            let c = unit
+            if unit >= 0xd800 && unit < 0xdc00 {
+                // The first half of a character: the second is written the same way.
+                let next = i
+                while next < text.len() && text.byte(next) == '\\' { next += 1 }
+                if next > i && unit_at(text, next) is .Some(low) && low >= 0xdc00 && low < 0xe000 {
+                    c = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)
+                    i = next + 5
+                }
+            }
+            // Half a character is none.
+            out.push_scalar(if c >= 0xd800 && c < 0xe000 { 0xfffd } else { c })
+            from = i
+        }
+    }
+    out.push(text[from..])
+    out
+}
+
+/// The number in a `uXXXX` at byte `at`.
+priv fn unit_at(text: str, at: u64) -> Option<u32> {
+    if at + 5 > text.len() || text.byte(at) != 'u' { return .None }
+    let value: u32 = 0
+    for i in at + 1..at + 5 {
+        let c = text.byte(i)
+        let digit = if std.text.is_ascii_digit(c) {
+            c - '0'
+        } else if (c | 0x20) >= 'a' && (c | 0x20) <= 'f' {
+            (c | 0x20) - 'a' + 10
+        } else {
+            return .None
+        }
+        value = value * 16 + digit.to_u32()
+    }
+    .Some(value)
 }
 
 priv fn ends_link(c: std.text.Char) -> bool {

@@ -132,6 +132,8 @@ fn listen(mut child: Child, mut reports: PipeReader, mut finished: impl FnMut() 
                 report => output::take(report),
             }
         }
+        // After something this version doesn't know the child must not wait for its reader.
+        drop(reports);
         let _ = child.wait();
         finished();
         done();
@@ -264,8 +266,8 @@ impl Selection {
 
     /// Remembers `area` for R. Call it before the selection ends, so the next capture knows it.
     pub fn remember_region(&self, monitor: &str, area: Rect) {
-        if report::has_listener() {
-            let _ = report::send(&Report::Region { monitor: monitor.to_owned(), area });
+        // Without a listener, or when it has quit meanwhile, the settings keep it.
+        if report::send(&Report::Region { monitor: monitor.to_owned(), area }).is_ok() {
             return;
         }
         let Rect { left, top, right, bottom } = area;
@@ -505,5 +507,114 @@ mod tests {
         .cover("began", 20.)
         .cover("refused", 20.)
         .check();
+    }
+
+    /// A child of another version may say things this one doesn't know, and a lot of them. It is still
+    /// heard to its end, and then the next capture may begin.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn a_child_that_talks_nonsense_comes_to_its_end() {
+        let start = gens::constant_from([&b"X"[..], b"F", b"FX", b"R", b"", b"R\x01\0\0\0\x02\0\0\0\x03\0\0\0\x04\0\0\0\x01\0\0\0mZ", b"P\xff\xff\xff\xff"]);
+        property(gens::tuple((start, gens::constant_from([0, 1, 1000, 65_536, 200_000]))), |cx, (start, more)| {
+            cx.collect(if more > 65_535 { "more than a pipe holds" } else { "little" });
+            let folder = tempfile::tempdir().unwrap();
+            let file = folder.path().join("said");
+            std::fs::write(&file, [start, &vec![b'Z'; more][..]].concat()).unwrap();
+            let (reader, writer) = io::pipe().unwrap();
+            let mut command = Command::new("sh");
+            command.args(["-c", "cat \"$1\" > /dev/fd/$ENQUADRE_REPORT_FD 2> /dev/null", "sh"]).arg(&file);
+            let child = spawn_with_pipe(&mut command, &File::from(owned(writer))).unwrap();
+            let (tell, told) = mpsc::channel();
+            let finished = tell.clone();
+            listen(child, reader, move || _ = finished.send("finished"), move || _ = tell.send("done"));
+            let mut last = "";
+            while last != "done" {
+                last = told.recv_timeout(Duration::from_secs(10)).expect("the child is still waited for");
+            }
+        })
+        .cover("more than a pipe holds", 20.)
+        .runs(30)
+        .check();
+    }
+
+    #[cfg(unix)]
+    fn lines(file: &Path) -> Vec<String> {
+        std::fs::read_to_string(file).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    /// Not a test by itself: `a_slow_command_holds_up_nothing` runs it as a tray.
+    #[cfg(unix)]
+    #[test]
+    fn a_tray() {
+        let Some(folder) = std::env::var_os("TEST_TRAY").map(std::path::PathBuf::from) else { return };
+        store::update(|settings| {
+            settings.sound = false;
+            settings.after = Some(format!("sh {}", folder.join("after").display()));
+        })
+        .unwrap();
+        let (reader, writer) = io::pipe().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "cat \"$1\" > /dev/fd/$ENQUADRE_REPORT_FD", "sh"]).arg(folder.join("said"));
+        let child = spawn_with_pipe(&mut command, &File::from(owned(writer))).unwrap();
+        let (tell, told) = mpsc::channel();
+        listen(child, reader, || {}, move || _ = tell.send(()));
+        let is_free = told.recv_timeout(Duration::from_secs(3)).is_ok();
+        let saves: usize = std::env::var("TEST_SAVES").unwrap().parse().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while is_free && lines(&folder.join("started")).len() < saves && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        output::finish();
+        let _ = std::fs::remove_dir_all(store::folder());
+        assert!(is_free, "waits for the command");
+    }
+
+    /// Whatever a window says after a save is heard while the after-capture command still runs, the tray
+    /// can quit meanwhile, and each command gets its file.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn a_slow_command_holds_up_nothing() {
+        let after = gens::vec(gens::constant_from([Report::SelectionFinished, Report::Region { monitor: "a".into(), area: Rect::new(1, 2, 3, 4) }, Report::Shutter]), 0..=3);
+        property(gens::vec(after, 0..=4), |cx, saves| {
+            cx.collect(if saves.is_empty() { "no save" } else { "saves" });
+            let folder = tempfile::tempdir().unwrap();
+            let place = folder.path().display();
+            let mut said = Vec::new();
+            for (n, reports) in saves.iter().enumerate() {
+                Report::Saved(format!("/{n}.png").into()).write(&mut said).unwrap();
+                reports.iter().for_each(|report| report.write(&mut said).unwrap());
+            }
+            std::fs::write(folder.path().join("said"), said).unwrap();
+            let waits = format!("echo >> {place}/started; for i in $(seq 500); do [ -e {place}/go ] && break; sleep 0.02; done; echo \"$1\" >> {place}/ran\n");
+            std::fs::write(folder.path().join("after"), waits).unwrap();
+            let out = Command::new(std::env::current_exe().unwrap()).args(["child::tests::a_tray", "--exact"]).env("TEST_TRAY", folder.path()).env("TEST_SAVES", saves.len().to_string()).output().unwrap();
+            std::fs::write(folder.path().join("go"), "").unwrap();
+            prop_assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut ran = Vec::new();
+            while ran.len() < saves.len() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+                ran = lines(&folder.path().join("ran"));
+            }
+            ran.sort();
+            prop_assert_eq!(ran, (0..saves.len()).map(|n| format!("/{n}.png")).collect::<Vec<_>>());
+        })
+        .cover("saves", 50.)
+        .runs(25)
+        .check();
+    }
+
+    /// What TEAR found: a child that wrote more than a pipe holds after an unknown word was waited for
+    /// without end.
+    #[cfg(unix)]
+    #[test]
+    fn an_unknown_word_ends_the_talk() {
+        let (reader, writer) = io::pipe().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 300000 /dev/zero > /dev/fd/$ENQUADRE_REPORT_FD 2> /dev/null"]);
+        let child = spawn_with_pipe(&mut command, &File::from(owned(writer))).unwrap();
+        let (tell, told) = mpsc::channel();
+        listen(child, reader, || {}, move || _ = tell.send(()));
+        told.recv_timeout(Duration::from_secs(10)).unwrap();
     }
 }

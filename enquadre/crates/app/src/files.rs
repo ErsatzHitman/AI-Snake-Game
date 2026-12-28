@@ -1,7 +1,7 @@
 //! Image files, and the after-capture command that is run on them. Everything here blocks: call it
 //! on a worker thread.
 
-use crate::log;
+use crate::{log, store};
 use enquadre_core::{
     capture,
     config::{self, Platform},
@@ -50,9 +50,45 @@ pub fn save_new(image: &Image, folder: &Path, stem: &str, format: Format, qualit
     }
 }
 
-/// Saves at `path`, over what is there.
+/// Saves at `path`, over what is there. That stays as it is until the new file is complete.
 pub fn save(image: &Image, path: &Path, format: Format, quality: u8) -> io::Result<()> {
-    fs::write(path, encode(image, format, quality)?)
+    let bytes = encode(image, format, quality)?;
+    let path = &through_link(path);
+    let old = fs::metadata(path).ok();
+    if old.as_ref().is_some_and(|old| !old.is_file()) {
+        // A device or a pipe has nothing to keep.
+        return fs::write(path, bytes);
+    }
+    if old.is_some() {
+        // One that may not be written is not replaced either.
+        fs::OpenOptions::new().write(true).open(path)?;
+    }
+    #[cfg_attr(windows, expect(unused_mut))]
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(match &old {
+        Some(old) => old.permissions(),
+        None => std::os::unix::fs::PermissionsExt::from_mode(0o666),
+    });
+    let mut file = match builder.tempfile_in(path.parent().unwrap_or(Path::new(""))) {
+        Ok(file) => file,
+        // The file may be the user's even where the folder isn't.
+        Err(error) if error.kind() == ErrorKind::PermissionDenied && old.is_some() => return fs::write(path, bytes),
+        Err(error) => return Err(error),
+    };
+    file.write_all(&bytes)?;
+    #[cfg(unix)]
+    if let Some(old) = old {
+        // Whatever the user's mask took away.
+        file.as_file().set_permissions(old.permissions())?;
+    }
+    store::replace(file, path)
+}
+
+/// Where a link leads, even to nothing yet, so that a save keeps the link.
+fn through_link(path: &Path) -> PathBuf {
+    let place = fs::canonicalize(path).or_else(|_| fs::read_link(path).map(|target| path.parent().unwrap_or(Path::new("")).join(target)));
+    place.unwrap_or_else(|_| path.to_owned())
 }
 
 /// Runs the after-capture command on `file` and waits for it: the link it printed, or what it said
@@ -255,5 +291,97 @@ mod tests {
         let file = folder.path().join(std::ffi::OsStr::from_bytes(b"it's \xff.png"));
         fs::write(&file, "https://example.com/a").unwrap();
         assert_eq!(run("cat", &file), Ok(Some("https://example.com/a".into())));
+    }
+
+    /// Not a test by itself: `a_save_that_fails_leaves_the_file_there` runs it in a process that can't
+    /// write large files.
+    #[cfg(unix)]
+    #[test]
+    fn a_saver() {
+        let (Some(path), Ok(side)) = (std::env::var_os("TEST_SAVE"), std::env::var("TEST_SIDE")) else { return };
+        let side: u32 = side.parse().unwrap();
+        println!("\nsaved {}", save(&noise(side), Path::new(&path), Format::Png, 90).is_ok());
+    }
+
+    /// A picture that doesn't get smaller.
+    #[cfg(unix)]
+    fn noise(side: u32) -> Image {
+        let mut x = 1u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        };
+        Image { width: side, height: side, pixels: (0..side * side * 4).map(|i| if i % 4 == 3 { 255 } else { next() }).collect() }
+    }
+
+    /// A save over a file on a disk that may be full: the new picture is there or the old file, whole.
+    #[cfg(unix)]
+    #[tear_pbt::test]
+    fn a_save_that_fails_leaves_the_file_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let scene = gens::tuple((gens::u32_range(1..=40), gens::u32_range(0..=9), gens::option(gens::bytes()), bool::arbitrary(), gens::constant_from([0o600, 0o644, 0o640])));
+        property(scene, |cx, (side, blocks, old, is_link, mode)| {
+            let folder = tempfile::tempdir().unwrap();
+            let real = folder.path().join("real.png");
+            if let Some(old) = &old {
+                fs::write(&real, old).unwrap();
+                fs::set_permissions(&real, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let path = if is_link { folder.path().join("link.png") } else { real.clone() };
+            if is_link {
+                std::os::unix::fs::symlink("real.png", &path).unwrap();
+            }
+            let names = || {
+                let mut names: Vec<_> = fs::read_dir(folder.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+                names.sort();
+                names
+            };
+            let before = names();
+            let out = Command::new("sh")
+                .args(["-c", "trap '' XFSZ; ulimit -f $TEST_BLOCKS; exec \"$0\" files::tests::a_saver --exact --nocapture"])
+                .arg(std::env::current_exe().unwrap())
+                .envs([("TEST_SAVE", path.as_os_str()), ("TEST_SIDE", side.to_string().as_ref()), ("TEST_BLOCKS", blocks.to_string().as_ref())])
+                .stdout(std::process::Stdio::piped())
+                .output()
+                .unwrap();
+            let is_saved = String::from_utf8_lossy(&out.stdout).contains("saved true");
+            assert!(is_saved || String::from_utf8_lossy(&out.stdout).contains("saved false"), "{out:?}");
+            cx.collect(if is_saved { "saved" } else { "failed" });
+            if is_saved {
+                prop_assert_eq!(open(&path).unwrap(), noise(side));
+                prop_assert_eq!(names().len(), before.len().max(1 + usize::from(is_link)));
+            } else {
+                prop_assert_eq!(fs::read(&real).ok(), old.clone());
+                prop_assert_eq!(names(), before);
+            }
+            if old.is_some() {
+                prop_assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, mode);
+            }
+            prop_assert!(!is_link || fs::symlink_metadata(&path).unwrap().is_symlink());
+        })
+        .cover("saved", 10.)
+        .cover("failed", 10.)
+        .runs(60)
+        .check();
+    }
+
+    /// What TEAR found: the old file was gone before the new one was whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_disk_leaves_the_old_picture() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.png");
+        fs::write(&path, "old").unwrap();
+        let out = Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" files::tests::a_saver --exact"])
+            .arg(std::env::current_exe().unwrap())
+            .env("TEST_SAVE", &path)
+            .env("TEST_SIDE", "8")
+            .output();
+        out.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
     }
 }

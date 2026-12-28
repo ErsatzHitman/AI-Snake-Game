@@ -50,10 +50,14 @@ fn fault(scripts: Gen<u8>) -> Gen<Fault> {
     gens::frequency([(3, plain), (1, scripts.map(Fault::Script))])
 }
 
-/// The actions an update of `scene` takes when nothing fails.
+/// The actions an update of `scene` takes when nothing fails. An administrator's script, which would
+/// really run, takes the place of the old app's removal.
 fn actions(scene: &Scene) -> Vec<&'static str> {
-    let mut machine = Machine::new(scene.clone());
+    let mut machine = Machine::new(Scene { needs_admin: false, ..scene.clone() });
     install(&mut machine, &Faults::new());
+    if let Some(swap) = machine.log.iter().position(|name| *name == "swap").filter(|_| scene.needs_admin) {
+        machine.log[swap + 1] = "osascript";
+    }
     machine.log
 }
 
@@ -99,6 +103,7 @@ fn an_undisturbed_update_installs_the_whole_release() {
         let mut machine = Machine::new(scene.clone());
         let end = install(&mut machine, &Faults::new());
         let Action::Finish { launch } = &end else { panic!("{end:?}") };
+        assert_eq!(machine.log, actions(&scene));
         if scene.kind == Kind::Setup {
             prop_assert_eq!(machine.files.get(&launch.program).map(String::as_str), Some("the package"));
             prop_assert!(machine.is_old());
@@ -256,6 +261,133 @@ fn the_next_start_tidies_up() {
     .cover("killed", 20.)
     .cover("mixed", 0.5)
     .runs(400)
+    .check();
+}
+
+/// The user presses "Update" again in the same tray after a failure, or after the new version could not
+/// be started. Nothing is lost, and once nothing fails any more the new version comes.
+#[tear_pbt::test]
+fn trying_again_loses_nothing() {
+    let faults = gens::vec(gens::tuple((gens::usize_range(0..=999), gens::usize_range(1..=3), fault(gens::u8_range(1..=15)))), 0..=2);
+    let clean_up = gens::vec(gens::tuple((gens::usize_range(0..=4), fault(gens::constant(1)))), 0..=1);
+    property(gens::tuple((tidy_scene(), gens::vec(gens::tuple((clean_up, faults)), 1..=3))), |cx, (scene, tries)| {
+        let actions = actions(&scene);
+        let mut machine = Machine::new(scene.clone());
+        for (clean_up, faults) in tries {
+            machine.tidy(&clean_up.into_iter().collect());
+            prop_assert!(machine.is_new() || machine.lost().is_empty(), "the clean-up left {:?}", machine.files);
+            let faults = faults.into_iter().flat_map(|(step, run, fault)| {
+                let first = step_for(&actions, step, fault);
+                (first..first + run).map(move |step| (step, fault))
+            });
+            install(&mut machine, &faults.collect());
+            machine.mounted = None;
+            cx.collect(if machine.is_new() { "new" } else if machine.is_old() { "old" } else { "broken" });
+            prop_assert!(machine.is_new() || machine.lost().is_empty(), "{:?}", machine.files);
+            prop_assert_eq!(machine.trampled(), None);
+            if machine.is_new() {
+                // From now on this is the version that must not get lost.
+                machine.before = machine.files.clone();
+            }
+        }
+        let was_there = machine.can_start();
+        machine.tidy(&Faults::new());
+        let end = install(&mut machine, &Faults::new());
+        if was_there && scene.kind != Kind::Portable {
+            prop_assert!(matches!(end, Action::Finish { .. }), "{end:?}");
+        }
+        prop_assert!(machine.is_new() || machine.lost().is_empty(), "{:?}", machine.files);
+    })
+    .cover("old", 20.)
+    .cover("broken", 1.)
+    .runs(120)
+    .check();
+}
+
+/// One thing fails while a start tidies up. The files that the next start needs are there, and that
+/// start brings one whole version.
+#[tear_pbt::test]
+fn a_disturbed_clean_up_still_lets_the_app_start() {
+    let steps = gens::usize_range(0..=999);
+    let fault = gens::constant_from([Fault::Fails, Fault::Denied, Fault::Halfway]);
+    property(gens::tuple((tidy_scene(), steps, gens::usize_range(0..=6), fault)), |cx, (scene, steps, at, fault)| {
+        let steps = steps % (actions(&scene).len() + 1);
+        let mut machine = Machine::new(scene);
+        install_until(&mut machine, &Faults::new(), steps);
+        machine.mounted = None;
+        if !machine.can_start() {
+            return;
+        }
+        let before = machine.log.len();
+        machine.restart_with(false, &Faults::from([(at, fault)]));
+        cx.collect(if machine.log.len() - before > at { "disturbed" } else { "quiet" });
+        prop_assert!(machine.can_start(), "{:?}", machine.files);
+        machine.restart(false);
+        prop_assert!(machine.is_sound(), "{:?}", machine.files);
+        prop_assert_eq!(machine.leftovers(), Vec::<&String>::new());
+    })
+    .cover("disturbed", 10.)
+    .runs(300)
+    .check();
+}
+
+/// The user opens the old app where the error says it is.
+#[tear_pbt::test]
+fn the_app_that_was_set_aside_starts_from_there() {
+    let admin = scene().map(|scene| Scene { kind: Kind::App, needs_admin: true, exe: Thing::Whole, ..scene });
+    // The second and third commands of the script put the new app in and the old one back.
+    let script = gens::frequency([(2, gens::constant_from([6, 14])), (1, gens::u8_range(1..=15))]);
+    property(gens::tuple((admin, script, gens::u8_range(1..=3))), |cx, (scene, script, starts)| {
+        let step = actions(&scene).iter().position(|name| *name == "osascript").unwrap();
+        let mut machine = Machine::new(scene);
+        let old = Machine::tree(&machine.before, &machine.parts()[0]);
+        install(&mut machine, &Faults::from([(step, Fault::Script(script))]));
+        let Some(app) = machine.set_aside().filter(|_| !machine.can_start()) else { return cx.collect("in place") };
+        cx.collect("set aside");
+        machine.site.exe = format!("{app}/Contents/MacOS/Enquadre");
+        for _ in 0..starts {
+            machine.restart(false);
+            prop_assert_eq!(Machine::tree(&machine.files, &app), old.clone(), "{:?}", machine.files);
+        }
+    })
+    .cover("set aside", 30.)
+    .runs(40)
+    .check();
+}
+
+/// `text` with some letters in the other case, as Windows would still find it.
+fn recased(text: &str, turns: &[bool]) -> String {
+    let single = |mut chars: Box<dyn Iterator<Item = char>>| chars.next().filter(|_| chars.next().is_none());
+    text.chars().zip(turns.iter().cycle()).map(|(c, turns)| {
+        let upper = single(Box::new(c.to_uppercase())).filter(|upper| *upper != c && single(Box::new(upper.to_lowercase())) == Some(c));
+        let lower = single(Box::new(c.to_lowercase())).filter(|lower| *lower != c && single(Box::new(lower.to_uppercase())) == Some(c));
+        upper.or(lower).filter(|_| *turns).unwrap_or(c)
+    }).collect()
+}
+
+/// Windows starts a program and finds its files whatever the case of their names, and it reports the
+/// name as it was asked for.
+#[tear_pbt::test]
+fn windows_names_mean_the_same_in_any_case() {
+    let word = gens::vec(gens::constant_from(["a", "Q", "é", "Ä", "ж", "Ω", "ß", "ı", "漢", " ", "(2)", "e\u{301}", "."]), 1..=6).map(|parts| parts.concat());
+    let turns = || gens::vec(bool::arbitrary(), 1..=9);
+    let files = gens::vec(bool::arbitrary(), 7..=7);
+    property(gens::tuple((word.clone(), word, files, turns(), turns(), bool::arbitrary())), |cx, (folder, exe, files, turns, others, is_there)| {
+        let mut site = Machine::new(Scene::plain(Kind::Portable)).site;
+        site.exe = format!("D:\\{folder}\\{exe}.exe");
+        let all = [format!("{exe}.exe.old"), format!("{exe}.exe"), "enquadre_core.dll".into(), "enquadre_core.dll.old".into(), "enquadre_core.dll.new".into(), "vcruntime140.dll".into(), "vcruntime140.dll.old".into()];
+        let names: Vec<String> = all.into_iter().zip(files).filter(|(_, is_there)| *is_there).map(|(name, _)| name).collect();
+        let changed: Vec<String> = names.iter().map(|name| recased(name, &turns)).collect();
+        cx.collect(if names.iter().zip(&changed).any(|(a, b)| !a.eq_ignore_ascii_case(b)) { "beyond ASCII" } else { "ASCII" });
+        let folder = format!("D:\\{folder}");
+        prop_assert_eq!(site.tidy(&folder, &changed, is_there).unwrap(), site.tidy(&folder, &names, is_there).unwrap());
+
+        let scoop = |root: &str, exe: &str| install_info(Platform::Windows, exe, &InstallContext { scoop: root.into(), ..InstallContext::default() }).unwrap().method;
+        let path = format!("{folder}\\apps\\enquadre\\current\\Enquadre.exe");
+        prop_assert_eq!(scoop(&folder, &path), InstallMethod::Scoop);
+        prop_assert_eq!(scoop(&recased(&folder, &turns), &recased(&path, &others)), InstallMethod::Scoop);
+    })
+    .cover("beyond ASCII", 10.)
     .check();
 }
 
@@ -507,4 +639,35 @@ fn a_backup_that_cannot_go_stops_the_update() {
     let Action::Fail { error } = install(&mut machine, &Faults::from([(step, Fault::Fails)])) else { panic!("it went on") };
     assert_eq!(error, "Could not remove the backup of an earlier update: boom");
     assert!(machine.is_old());
+}
+
+/// The error said where the only copy is; pressing "Update" again or opening that copy deleted it.
+#[test]
+fn the_only_copy_outlives_the_next_clean_up() {
+    let (mut machine, _) = admin(6);
+    let old = Machine::tree(&machine.before, &machine.parts()[0]);
+    machine.tidy(&Faults::new());
+    let app = machine.set_aside().unwrap();
+    assert_eq!(Machine::tree(&machine.files, &app), old);
+    machine.site.exe = format!("{app}/Contents/MacOS/Enquadre");
+    machine.restart(false);
+    assert_eq!(Machine::tree(&machine.files, &app), old);
+}
+
+/// The clean-up had set the new library aside when the old one could not go back.
+#[test]
+fn a_clean_up_that_fails_leaves_every_library_there() {
+    let scene = Scene::plain(Kind::Portable);
+    for steps in 0..actions(&scene).len() {
+        for at in 0..8 {
+            let mut machine = Machine::new(scene.clone());
+            install_until(&mut machine, &Faults::new(), steps);
+            if machine.can_start() {
+                machine.restart_with(false, &Faults::from([(at, Fault::Fails)]));
+                assert!(machine.can_start(), "{steps}, {at}: {:?}", machine.files);
+                machine.restart(false);
+                assert!(machine.is_sound(), "{steps}, {at}: {:?}", machine.files);
+            }
+        }
+    }
 }

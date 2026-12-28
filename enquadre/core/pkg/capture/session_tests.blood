@@ -194,3 +194,18 @@ test "keysyms reach the selector with their modifiers" {
     s.keysym(0xFF53, KeyPress { ctrl: true, shift: true, ..KeyPress.default() })
     assert s.state().live == .Some(rect(10, 10, 70, 50))
 }
+
+test "a press beside the bar's buttons keeps the selection" {
+    let s = Session.new(options())
+    s.add(solid(600, 400, 0x336699, .None))
+    s.pointer(0, .Down, at(100, 100))
+    s.pointer(0, .Up, at(500, 200))
+    let .Some(bar) = s.bar() else { assert false; return }
+    let rim = at(bar.frame.left, bar.frame.top)
+    assert s.pointer(0, .Move, rim).on_bar
+    let r = s.pointer(0, .Down, rim)
+    assert r.response is .Ignored && !r.captured
+    s.pointer(0, .Move, at(rim.x + 40, rim.y + 40))
+    s.pointer(0, .Up, at(rim.x + 40, rim.y + 40))
+    assert s.state().live == .Some(rect(100, 100, 500, 200)) && s.state().selected
+}

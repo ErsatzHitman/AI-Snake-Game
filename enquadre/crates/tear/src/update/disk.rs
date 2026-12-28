@@ -179,11 +179,32 @@ fn name(action: &Action) -> &'static str {
 
 const PACKAGE: &str = "the package";
 
+/// The release for every system. Signing takes a while, so it is done once.
+static RELEASE: LazyLock<Release> = LazyLock::new(|| {
+    let new = version("0.2.0");
+    let assets: Vec<ReleaseAsset> = Kind::ALL.map(|kind| kind.asset(&new)).into_iter()
+        .map(|name| ReleaseAsset { url: format!("{PAGE}/download/v{new}/{name}"), name, size: PACKAGE.len() as u64 })
+        .collect();
+    let sums: String = assets.iter().map(|asset| format!("{}  {}\n", digest(PACKAGE.as_bytes()), asset.name)).collect();
+    let sha256sums_sig = sign(&sums, "enquadre-release:v0.2.0");
+    Release {
+        url: format!("{PAGE}/tag/v0.2.0"),
+        version: new,
+        manifest: Some(SignedManifest { sha256sums: sums, sha256sums_sig, assets }),
+    }
+});
+
+/// For the files of a Mac: in memory where the system has such a folder.
+fn fast_folder() -> std::path::PathBuf {
+    let memory = Path::new("/dev/shm");
+    if memory.is_dir() { memory.into() } else { std::env::temp_dir() }
+}
+
 impl Machine {
     pub fn new(scene: Scene) -> Machine {
         let kind = scene.kind;
         let is_windows = matches!(kind, Kind::Setup | Kind::Portable);
-        let root = (kind == Kind::App).then(|| tempfile::Builder::new().prefix("it's \"a\" $HOME `x`\\ ").tempdir().unwrap());
+        let root = (kind == Kind::App).then(|| tempfile::Builder::new().prefix("it's \"a\" $HOME `x`\\ ").tempdir_in(fast_folder()).unwrap());
         let applications = root.as_ref().map(|root| root.path().join("Applications").to_str().unwrap().to_owned()).unwrap_or_default();
         let (exe, appimage) = match kind {
             Kind::Setup | Kind::Portable => (r"D:\My Tools\Enquadre (2).exe".into(), String::new()),
@@ -205,21 +226,10 @@ impl Machine {
             agent: "Enquadre/0.1.2".into(),
             pid: 42,
         };
-        let new = version("0.2.0");
-        let assets: Vec<ReleaseAsset> = Kind::ALL.map(|kind| kind.asset(&new)).into_iter()
-            .map(|name| ReleaseAsset { url: format!("{PAGE}/download/v{new}/{name}"), name, size: PACKAGE.len() as u64 })
-            .collect();
-        let sums: String = assets.iter().map(|asset| format!("{}  {}\n", digest(PACKAGE.as_bytes()), asset.name)).collect();
-        let sha256sums_sig = sign(&sums, "enquadre-release:v0.2.0");
-        let release = Release {
-            url: format!("{PAGE}/tag/v0.2.0"),
-            version: new,
-            manifest: Some(SignedManifest { sha256sums: sums, sha256sums_sig, assets }),
-        };
         let mut machine = Machine {
             scene,
             site,
-            release,
+            release: RELEASE.clone(),
             files: BTreeMap::new(),
             folders: BTreeSet::new(),
             mounted: None,
@@ -563,7 +573,7 @@ impl Machine {
             assert_ne!(c, '"', "the script ends its string early");
             plain.push(if c == '\\' { chars.next().unwrap() } else { c });
         }
-        let tools = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir_in(fast_folder()).unwrap();
         let faults = match fault {
             Some(Fault::Script(bits)) => bits,
             Some(_) => 0b10,
@@ -655,26 +665,49 @@ impl Machine {
     /// The app starts again and does what the tray does then. Another window of the last one may
     /// still be open.
     pub fn restart(&mut self, has_window: bool) {
+        self.restart_with(has_window, &BTreeMap::new());
+    }
+
+    /// [`Machine::restart`] while things fail.
+    pub fn restart_with(&mut self, has_window: bool, faults: &BTreeMap<usize, Fault>) {
         if !has_window {
             self.in_use.clear();
         }
         self.run_app();
         self.delete(&self.site.updates_dir.clone());
+        self.tidy(faults);
+    }
+
+    /// What the app does at its start and before each update; the n-th action has the n-th fault.
+    pub fn tidy(&mut self, faults: &BTreeMap<usize, Fault>) {
+        let mut count = 0;
+        // An AppImage runs from its own mount.
+        let is_there = self.scene.kind == Kind::Image || self.files.contains_key(&self.site.exe);
         for folder in self.site.staging_folders().unwrap() {
             let inside = format!("{folder}{}", if self.site.platform == Platform::Windows { '\\' } else { '/' });
             let names: BTreeSet<String> = self.files.keys().chain(&self.folders).filter_map(|path| path.strip_prefix(&inside)?.split(['/', '\\']).next().map(String::from)).collect();
-            for action in self.site.tidy(&folder, &names.into_iter().collect::<Vec<_>>()).unwrap() {
-                if self.run(&action, None) != Reply::Done {
+            for step in self.site.tidy(&folder, &names.into_iter().collect::<Vec<_>>(), is_there).unwrap() {
+                let mut run = |action: &Action| {
+                    count += 1;
+                    self.run(action, faults.get(&(count - 1)).copied()) == Reply::Done
+                };
+                if !run(&step.action) {
+                    step.undo.iter().for_each(|undo| _ = run(undo));
                     break;
                 }
             }
         }
     }
 
-    /// Whether there is something to start.
+    /// Where the old app is, when it is only in a staging folder.
+    pub fn set_aside(&self) -> Option<String> {
+        let path = self.files.keys().find(|path| path.contains("Enquadre.old.app/Contents/MacOS/"))?;
+        Some(path[..path.find("/Contents").unwrap()].to_owned())
+    }
+
+    /// Whether the app can start: Windows wants its libraries too.
     pub fn can_start(&self) -> bool {
-        let program = if self.scene.kind == Kind::Image { &self.site.appimage } else { &self.site.exe };
-        self.files.contains_key(program)
+        self.parts().iter().all(|part| Self::tree(&self.before, part).is_empty() || !Self::tree(&self.files, part).is_empty())
     }
 
     /// Whether the copy can start and has libraries of its own version.

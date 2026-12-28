@@ -149,12 +149,19 @@ pub fn Session.pointer(mut s: Session, index: u64, event: Pointer, p: Point) -> 
     }
     if switch { activate(mut s, index) } else if index != s.active { return finish(mut s, .Ignored, false, before) }
     let button = under_pointer(s)
+    // Between its buttons the bar takes a press too: nobody means to drop the selection there.
+    if event == .Down && button.is_none() && s.on_bar() { return finish(mut s, .Ignored, switch, before) }
     let response = match event {
         .Down => s.sel.pointer_down(p, button)
         .Up => s.sel.pointer_up(p, button)
         _ => s.sel.pointer_move(p, button)
     }
     finish(mut s, response, switch, before)
+}
+
+/// Whether the pointer is on the action bar.
+priv fn Session.on_bar(s: Session) -> bool {
+    if s.pointer is .Some((index, p)) && s.bar() is .Some(bar) { index == s.active && bar.contains(p) } else { false }
 }
 
 /// The bar's button under the pointer.
@@ -219,7 +226,7 @@ priv fn reply(s: Session, response: Response, switched: bool) -> Reply {
         color: .None
         toggles: .None
         captured: s.sel.dragging || s.sel.pressed.is_some() || s.sel.right_pressed
-        on_bar: if s.pointer is .Some((index, p)) && s.bar() is .Some(bar) { index == s.active && bar.contains(p) } else { false }
+        on_bar: s.on_bar()
     }
 }
 

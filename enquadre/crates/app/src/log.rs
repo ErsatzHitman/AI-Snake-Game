@@ -283,6 +283,7 @@ pub fn answer<T>(result: Result<T, Trap>) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
 
     #[test]
     fn a_log_holds_every_event_in_order_and_rotates_when_alone() {
@@ -318,5 +319,52 @@ mod tests {
         file.set_len(17 << 20).unwrap();
         assert!(rotate(&target, target.lock.as_deref().unwrap()).is_some());
         assert!(target.previous.exists() && !target.path.exists());
+    }
+
+    /// Several processes write one log at once, some with odd names: every line is whole, and each
+    /// process's events are there in order.
+    #[tear_pbt::test]
+    fn processes_share_a_log() {
+        let text = gens::one_of(vec![gens::string(), gens::constant_from(["", "a\nb", "\u{0}\u{7f}", "\"}\n{\"", "é漢👩‍👩‍👧"].map(String::from))]);
+        let events = gens::vec(gens::tuple((text.clone(), gens::option(text), gens::u32_range(0..=300))), 1..=60);
+        property(gens::vec(events, 1..=4), |_cx, processes| {
+            let folder = tempfile::tempdir().unwrap();
+            let target = LogTarget {
+                path: folder.path().join("debug.jsonl"),
+                previous: folder.path().join("debug.prev.jsonl"),
+                lock: Some(folder.path().join("debug.lock")),
+                rotates: true,
+                announce: false,
+            };
+            std::thread::scope(|scope| {
+                for (n, events) in processes.iter().enumerate() {
+                    let target = &target;
+                    scope.spawn(move || {
+                        let mut logger = Logger::open(target, &format!("role {n}")).unwrap();
+                        for (i, (name, detail, wait)) in events.iter().enumerate() {
+                            logger.shared.record(Event { kind: "mark", name, dur_us: Some(i as u64), detail: detail.as_deref(), ..Event::default() });
+                            std::thread::sleep(Duration::from_micros((*wait).into()));
+                        }
+                        logger.shared.journal.lock().unwrap().close().unwrap();
+                        logger.shared.wake.notify_one();
+                        logger.writer.take().unwrap().join().unwrap();
+                    });
+                }
+            });
+            let text = fs::read_to_string(&target.path).unwrap();
+            let rows: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line:?}"))).collect();
+            prop_assert!(text.ends_with('\n'));
+            for (n, events) in processes.iter().enumerate() {
+                let own: Vec<_> = rows.iter().filter(|row| row["role"] == format!("role {n}") && row["kind"] == "mark").collect();
+                let order: Vec<_> = own.iter().map(|row| row["dur_us"].as_u64().unwrap()).collect();
+                prop_assert_eq!(order, (0..events.len() as u64).collect::<Vec<_>>());
+                for (row, (name, detail, _)) in own.iter().zip(events) {
+                    prop_assert_eq!(row["name"].as_str(), Some(name.as_str()));
+                    prop_assert_eq!(row["detail"].as_str(), detail.as_deref());
+                }
+            }
+        })
+        .runs(40)
+        .check();
     }
 }

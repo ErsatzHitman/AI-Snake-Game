@@ -5,7 +5,7 @@
 //! what they found back with [`AppHandle::update`].
 
 use crate::{
-    child, log, output, platform, site, store, theme,
+    child, log, output, paddle, platform, site, store, theme,
     updater::{self, Request},
 };
 use enquadre_core::{
@@ -44,6 +44,7 @@ struct Tray {
 pub fn run(relaunched: bool) {
     let Some(_lock) = single_instance(relaunched) else { return log::mark("tray.already_running") };
     updater::clean_up();
+    paddle::clean_up();
     let nothing = |_: &Tray, _: &mut rune::Cx<Tray>| el();
     let app = theme::app(AppSpec::without_init("Enquadre", (1., 1.), nothing)).windowless().accessory().on_reopen(|tray, _, _| {
         capture(&tray.app, Trigger::Main, None);

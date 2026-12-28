@@ -97,6 +97,90 @@ fn a_gray_ramp_stays_a_ramp() {
     .check();
 }
 
+fn pq(nits: f64) -> f64 {
+    let y = (nits / 10_000.).clamp(0., 1.).powf(2610. / 16384.);
+    ((3424. / 4096. + 2413. / 128. * y) / (1. + 2392. / 128. * y)).powf(2523. / 32.)
+}
+
+fn nits(signal: f64) -> f64 {
+    let v = signal.powf(32. / 2523.);
+    10_000. * ((v - 3424. / 4096.).max(0.) / (2413. / 128. - 2392. / 128. * v)).powf(16384. / 2610.)
+}
+
+/// The brightest light that counts, leaving out the top one in 2000 pixels, in 128 steps.
+fn peak(pixels: &[[f64; 3]], width: usize, scale: f64) -> f64 {
+    let height = pixels.len() / width;
+    let step = |side: usize| if side >= 64 { 4 } else { 1 };
+    let seen: Vec<f64> = (0..height).step_by(step(height)).flat_map(|y| (0..width).step_by(step(width)).map(move |x| y * width + x)).map(|i| pixels[i].iter().copied().fold(0., f64::max)).collect();
+    let paper = scale * 80.;
+    let mut bins: Vec<i32> = seen.iter().filter(|v| **v > scale * 1.01).map(|v| ((pq(v * 80.) - pq(paper)) / (1. - pq(paper)) * 127.) as i32).collect();
+    if bins.len() < (seen.len() / 2000).clamp(1, 16) {
+        return paper;
+    }
+    bins.sort_unstable_by(|a, b| b.cmp(a));
+    let bin = bins[(seen.len() / 2000).min(bins.len() - 1)] + 1;
+    nits(pq(paper) + f64::from(bin) / 128. * (1. - pq(paper)))
+}
+
+/// Highlights roll off as ITU-R BT.2390 says, and keep their color.
+#[tear_pbt::test]
+fn highlights_follow_the_standard() {
+    let bright = || gens::frequency([(6, light(4)), (1, light(20)), (1, light(125))]);
+    let pixel = gens::frequency([
+        (6, gens::tuple((bright(), bright(), bright())).map(|(r, g, b)| [r, g, b])),
+        // Colors that sRGB doesn't have.
+        (1, gens::tuple((bright(), light(1))).map(|(a, b)| [-b / 4., a, b])),
+    ]);
+    let input = gens::tuple((gens::vec(pixel, 1..=40), gens::usize_range(1..=100), gens::usize_range(1..=100), gens::u32_range(5..=60).map(|v| v as f32 / 10.)));
+    property(input, |cx, (colors, width, height, scale)| {
+        let at = |i: usize| (i * 7 + i / width * 3) % colors.len();
+        let light: Vec<[f64; 3]> = (0..width * height).map(|i| colors[at(i)]).collect();
+        let halves = |v: f64| if v < 0. { half(-v) | 0x8000 } else { half(v) };
+        let pixels: Vec<Pixel> = light.iter().map(|c| [halves(c[0]), halves(c[1]), halves(c[2]), 0x3c00]).collect();
+        let out = mapped(&pixels, width as u32, scale);
+        let paper = f64::from(scale) * 80.;
+        let peak = peak(&light, width, f64::from(scale));
+        cx.collect(if peak > paper * 1.005 { "highlights" } else { "plain" });
+        cx.collect(if width.max(height) >= 64 { "sampled" } else { "small" });
+        let (top, most) = (pq(peak), pq(paper) / pq(peak));
+        let knee = 1.5 * most - 0.5;
+        let rolled = |v: f64| {
+            let e = pq(v) / top;
+            if peak <= paper * 1.005 {
+                return v;
+            }
+            if e >= 1. {
+                return paper;
+            }
+            if e <= knee {
+                return v;
+            }
+            let t = (e - knee) / (1. - knee);
+            let (t2, t3) = (t * t, t * t * t);
+            nits(((2. * t3 - 3. * t2 + 1.) * knee + (t3 - 2. * t2 + t) * (1. - knee) + (3. * t2 - 2. * t3) * most) * top)
+        };
+        for (c, got) in light.iter().zip(out.as_chunks::<4>().0) {
+            let max = c.iter().copied().fold(0., f64::max);
+            let factor = if max > 0. { rolled(max * 80.) / paper / max } else { 0. };
+            let mut c = c.map(|v| v * factor);
+            let low = c.iter().copied().fold(0., f64::min);
+            if low < 0. {
+                let gray = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).max(0.);
+                c = c.map(|v| gray + (v - gray) * gray / (gray - low));
+            }
+            for (v, got) in c.into_iter().zip(got) {
+                let v = v.clamp(0., 1.);
+                let want = 255. * if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
+                prop_assert!((want - f64::from(*got)).abs() <= 1.6, "{got} for {want}");
+            }
+        }
+    })
+    .cover("highlights", 40.)
+    .cover("sampled", 20.)
+    .runs(200)
+    .check();
+}
+
 /// A turned monitor's texture gives the picture an upright one gives.
 #[tear_pbt::test]
 fn turned_monitors_come_out_upright() {

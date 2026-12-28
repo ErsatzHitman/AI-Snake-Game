@@ -296,8 +296,9 @@ priv fn compose(mut o: Output, sel: Selector, active: bool, buttons: Buttons) ->
 }
 
 /// The magnifier below-right of the pointer, flipped near the edges of its display, with its badge
-/// under it.
-priv fn place_loupe(mut o: Output, p: Point) -> Loupe {
+/// under it. Like the guides it stays on the last pixel when a drag reaches an exclusive edge.
+priv fn place_loupe(mut o: Output, pointer: Point) -> Loupe {
+    let p = at(std.num.min(pointer.x, o.width - 1), std.num.min(pointer.y, o.height - 1))
     let on = o.monitor_at(p)
     let k = on.scale
     let key = LoupeKey { at: p, scale: k }

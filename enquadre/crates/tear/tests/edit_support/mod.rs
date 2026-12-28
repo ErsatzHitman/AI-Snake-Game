@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use enquadre_core::{
-    edit::{Action, Command, Editor, Held, Host, Scene, Settings, View, pixel},
+    edit::{Action, Command, Editor, Held, Host, Scene, Settings, Tool, TrayItem, View, pixel},
     model::{Background, Document, Frame, Kind, Pt, Rect, RedactStyle, Rgb, Shape, Size, pt},
     render::{Image, Renderer},
 };
@@ -124,6 +124,18 @@ impl Stage {
     pub fn shown(&mut self) -> Image {
         self.compose(self.editor.scene().unwrap())
     }
+}
+
+/// What the tools would draw with.
+pub fn tools(stage: &mut Stage) -> Vec<Vec<TrayItem>> {
+    let mut seen = vec![];
+    for tool in [Tool::Pen, Tool::Highlight, Tool::Shapes, Tool::Text, Tool::Redact] {
+        for on in [false, true] {
+            stage.act(Action::Tool { tool });
+            seen.push(stage.act(Action::EditFill { on }).tray.clone());
+        }
+    }
+    seen
 }
 
 pub fn at(image: &Image, x: u32, y: u32) -> [u8; 4] {

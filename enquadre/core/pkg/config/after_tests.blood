@@ -26,7 +26,7 @@ test "the image replaces its placeholder or goes last" {
 
 /// What a command becomes for a name full of code, without the line's first part.
 priv fn after_name(command: str) -> str {
-    let set = r#"enquadre_file='/tmp/";touch x;"`y`'\''$(z).png'; "#
+    let set = r#"export enquadre_file='/tmp/";touch x;"`y`'\''$(z).png'; "#
     let line = shell_line(.Linux, command, r#"/tmp/";touch x;"`y`'$(z).png"#).line
     if line.starts_with(set) { line[set.len()..].clone() } else { "" }
 }
@@ -78,4 +78,41 @@ test "a typed command is one line" {
     }
     assert Settings {}.command() is .None && Settings { after: .Some("  ") }.command() is .None
     assert Settings { after: .Some(" x ") }.command() == .Some(" x ")
+}
+
+test "a placeholder between backticks gets the quotes it needs" {
+    assert after_name(r#"echo "`basename {file}`""#) == r#"echo "`basename "${enquadre_file}"`""#
+    assert after_name(r#"echo "`basename "{file}"`""#) == r#"echo "`basename "${enquadre_file}"`""#
+    assert after_name("echo `basename '{file}'` {file}") == r#"echo `basename ''"${enquadre_file}"''` "${enquadre_file}""#
+    assert after_name(r#"echo "`basename \"{file}\"` {file}""#) == r#"echo "`basename \"${enquadre_file}\"` ${enquadre_file}""#
+}
+
+test "a backslash hides a quote between $' and '" {
+    assert after_name(r"echo $'it\'s {file}\n' {file}") == r#"echo $'it\'s '"${enquadre_file}"$'\n' "${enquadre_file}""#
+    // An escaped dollar sign starts nothing.
+    assert after_name(r#"echo "\$(" {file}"#) == r#"echo "\$(" "${enquadre_file}""#
+    assert after_name(r"echo \$'a\' {file}") == r#"echo \$'a\' "${enquadre_file}""#
+}
+
+test "a shell the command starts gets the path as the outer one does" {
+    assert after_name("sh -c 'cat {file} \"{file}\"'") == r#"sh -c 'cat "${enquadre_file}" "${enquadre_file}"'"#
+    assert after_name(r#"/bin/bash -l -c "cat {file} \"{file}\" $HOME" {file}"#) == r#"/bin/bash -l -c "cat \"\${enquadre_file}\" \"\${enquadre_file}\" $HOME" "${enquadre_file}""#
+    assert after_name(r#"eval "echo \$x {file}""#) == r#"eval "echo \$x \"\${enquadre_file}\"""#
+    // Not code: `wc` is no shell.
+    assert after_name("wc -c '{file}'") == r#"wc -c ''"${enquadre_file}"''"#
+    assert after_name("sh -c 'cat {file}") == r#"sh -c 'cat '"${enquadre_file}"'"#
+}
+
+test "a link is read however the JSON writes it" {
+    assert link_in(r#"{"url":"https://a.b/c?d=1\u0026e=2"}"#) == .Some("https://a.b/c?d=1&e=2")
+    assert link_in(r#""{\"url\":\"https:\\\/\\\/a.b\\\/\\uD83D\\uDE00\"}""#) == .Some("https://a.b/\u{1f600}")
+    assert link_in(r#"["https://a.b/\u00e9", 1]"#) == .Some("https://a.b/é")
+    // Half a character, and no number at all.
+    assert link_in(r#""https://a.b/\ud83d-\u12""#) == .Some("https://a.b/\u{fffd}-")
+}
+
+test "a failure is told without the terminal's codes" {
+    assert command_outcome(false, "", "\u{1b}[31m\n\u{1b}[1merror:\u{1b}[0m no\troute\u{7}") == .Err("error: no route")
+    assert command_outcome(false, "", "\u{1b}]0;title\u{7}\u{1b}(Bno route") == .Err("no route")
+    assert command_outcome(false, "", "\u{1b}[31m") == .Err("the command failed")
 }

@@ -126,12 +126,7 @@ fn now() -> u64 {
 }
 
 fn write_last_check(file: &Path, secs: u64) -> io::Result<()> {
-    use io::Write;
-    let folder = file.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(folder)?;
-    let mut temp = tempfile::NamedTempFile::new_in(folder)?;
-    writeln!(temp, "{secs}")?;
-    store::replace(temp, file)
+    store::write_small(file, &format!("{secs}\n"))
 }
 
 /// Asks the server for a newer release. `None` when this is the newest.
@@ -291,7 +286,7 @@ mod tests {
         write_last_check(&file, 1_700_000_123).unwrap();
         write_last_check(&file, 1_700_090_000).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "1700090000\n");
-        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 2, "it and the lock");
     }
 
     #[test]
@@ -325,7 +320,7 @@ mod tests {
             });
             let text = fs::read_to_string(&file).unwrap();
             prop_assert!(times.iter().any(|time| format!("{time}\n") == text), "{text:?}");
-            prop_assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+            prop_assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2, "it and the lock");
         })
         .runs(60)
         .check();
@@ -372,5 +367,46 @@ mod tests {
         })
         .cover("kept", 10.)
         .check();
+    }
+
+    /// Not a test by itself: `a_killed_check_leaves_nothing` runs it as another process of the app.
+    #[test]
+    fn a_checker() {
+        let Some(path) = env::var_os("TEST_CHECK") else { return };
+        (0..100_000).for_each(|time| write_last_check(Path::new(&path), time).unwrap());
+    }
+
+    /// Processes that end in the middle of it leave no files that nobody removes.
+    #[tear_pbt::test]
+    fn a_killed_check_leaves_nothing() {
+        property(gens::vec(gens::u64_range(10..=80), 1..=4), |_cx, waits| {
+            let folder = tempfile::tempdir().unwrap();
+            let file = folder.path().join("update-check");
+            for waits in waits.chunks(2) {
+                let start = || Command::new(env::current_exe().unwrap()).args(["updater::tests::a_checker", "--exact"]).env("TEST_CHECK", &file).stdout(std::process::Stdio::null()).spawn().unwrap();
+                let children: Vec<_> = waits.iter().map(|wait| (start(), wait)).collect();
+                for (mut child, wait) in children {
+                    std::thread::sleep(Duration::from_millis(*wait));
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                }
+            }
+            write_last_check(&file, 1_700_000_000).unwrap();
+            prop_assert_eq!(fs::read_to_string(&file).unwrap(), "1700000000\n");
+            let names: Vec<_> = fs::read_dir(folder.path()).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+            prop_assert!(names.iter().all(|name| ["update-check", "settings.lock"].contains(&&**name)), "{names:?}");
+        })
+        .runs(12)
+        .check();
+    }
+
+    /// What TEAR found: a check that was killed left its file under a name nobody knew.
+    #[test]
+    fn a_check_replaces_what_a_killed_one_left() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("update-check.tmp"), "17").unwrap();
+        write_last_check(&folder.path().join("update-check"), 5).unwrap();
+        assert!(!folder.path().join("update-check.tmp").exists());
+        assert_eq!(fs::read_to_string(folder.path().join("update-check")).unwrap(), "5\n");
     }
 }

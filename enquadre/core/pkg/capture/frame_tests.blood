@@ -153,6 +153,16 @@ test "the magnifier shows the pixels around the pointer and flips near the edges
     assert rgba_at(out, 400, l.x + 14 * 8 + 2, l.y + 14 * 8 + 2) == BLACK
 }
 
+test "the magnifier stays on the last pixel when a drag passes the edge" {
+    let o = output(400, 400, one(400, 400, 1.0))
+    let s = selecting(o, Toggles { snap: false, loupe: true, guides: false })
+    let out = Vec.filled<u8>(o.image.len(), 1)
+    s.pointer_move(at(400, 400), .None)
+    o.render(s, true, .Labeled, mut out, true)
+    let .Some(l) = o.painted.loupe else { assert false; return }
+    assert rgba_at(out, 400, l.x + 60, l.y + 60) == std.bytes.load_u32_le(o.image, byte_at(o, 399, 399))
+}
+
 test "each piece has the scale of its display" {
     let monitors = [
         Monitor { area: rect(0, 0, 300, 400), work: rect(0, 0, 300, 360), scale: 1.0 },

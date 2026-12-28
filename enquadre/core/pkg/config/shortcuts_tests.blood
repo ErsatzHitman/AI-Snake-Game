@@ -254,3 +254,12 @@ test "sentences about shortcuts" {
     assert main_shortcut_hint(Settings {}) == "The main shortcut shows Copy, Save and Edit under the selection."
     assert main_shortcut_hint(Settings { quick_copy: .Main, quick_save: .Main }) == "The main shortcut copies and saves the selection as soon as you let go."
 }
+
+test "keys in the file that are none do not turn an own shortcut on" {
+    for p in ALL {
+        for keys in ["", "ctrl", "nonsense"] {
+            let saved = with_main(Settings { copy_shortcut: .Some(keys.clone()) }, 2, 0x77, "ctrl+F8")
+            assert with_own_shortcut(p, saved, .Copy, .None) == .Err("Record a shortcut to turn on Own shortcut.")
+        }
+    }
+}

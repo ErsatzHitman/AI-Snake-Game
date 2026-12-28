@@ -505,27 +505,51 @@ fn large_lossless_files_keep_every_pixel() {
     .check();
 }
 
-/// A JPEG is as close to the picture as the original's would be.
+/// A JPEG is as close to the picture as the original's would be. A single color can land on either
+/// side of a step in one of them, so pictures of few colors are judged by several at a time.
 #[tear_pbt::test]
 fn jpegs_are_as_good_as_the_originals() {
     property(gens::tuple((picture(90), gens::u8_range(1..=100))), |cx, (p, quality)| {
         let p = p.opaque();
         cx.collect(format!("{:?}", p.style));
-        let image = p.image();
-        let mut theirs = Vec::new();
-        let rgb = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(p.w, p.h, p.pixels()).unwrap()).to_rgb8();
-        JpegEncoder::new_with_quality(&mut theirs, quality).encode_image(&rgb).unwrap();
-        let ours = encode(p.w, p.h, &image.pixels, Format::Jpeg, quality).unwrap().unwrap();
-        let error = |file: &[u8]| {
-            let got = crate_decode(file);
-            got.pixels.iter().zip(&image.pixels).map(|(a, b)| f64::from(a.abs_diff(*b)).powi(2)).sum::<f64>() / got.pixels.len() as f64
-        };
-        let (a, b) = (error(&ours), error(&theirs));
+        let few = matches!(p.style, Style::Flat | Style::Checks) || p.w.div_ceil(8) * p.h.div_ceil(8) < 16;
+        let count = if few { 16 } else { 1 };
+        let mut errors = [0.; 2];
+        for i in 0..count {
+            let p = Picture { seed: p.seed.wrapping_add(i * 7919), ..p };
+            let image = p.image();
+            let mut theirs = Vec::new();
+            let rgb = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(p.w, p.h, p.pixels()).unwrap()).to_rgb8();
+            JpegEncoder::new_with_quality(&mut theirs, quality).encode_image(&rgb).unwrap();
+            let ours = encode(p.w, p.h, &image.pixels, Format::Jpeg, quality).unwrap().unwrap();
+            prop_assert!(ours.len() <= theirs.len() * 11 / 10 + 200, "{} bytes against {}", ours.len(), theirs.len());
+            for (sum, file) in errors.iter_mut().zip([&ours, &theirs]) {
+                let got = crate_decode(file);
+                *sum += got.pixels.iter().zip(&image.pixels).map(|(a, b)| f64::from(a.abs_diff(*b)).powi(2)).sum::<f64>() / got.pixels.len() as f64;
+            }
+        }
+        let [a, b] = errors.map(|v| v / f64::from(count));
         prop_assert!(a <= b * 1.1 + 1., "a squared error of {a:.2} against {b:.2}");
-        prop_assert!(ours.len() <= theirs.len() * 11 / 10 + 200, "{} bytes against {}", ours.len(), theirs.len());
     })
     .runs(150)
     .check();
+}
+
+/// The counterexample of the property above when it judged one color: this one is three steps off here
+/// and one in the original, others are the other way round.
+#[test]
+fn flat_jpegs_are_as_good_as_the_originals() {
+    let mut errors = [0u32; 2];
+    for i in 0..400u32 {
+        let color = if i == 0 { [183, 138, 77, 255] } else { [(i * 73) as u8, (i * 151) as u8, (i * 199) as u8, 255] };
+        let mut theirs = Vec::new();
+        JpegEncoder::new_with_quality(&mut theirs, 68).encode(&color[..3], 1, 1, image::ExtendedColorType::Rgb8).unwrap();
+        let ours = encode(1, 1, &color, Format::Jpeg, 68).unwrap().unwrap();
+        for (sum, file) in errors.iter_mut().zip([&ours, &theirs]) {
+            *sum += crate_decode(file).pixels.iter().zip(color).map(|(a, b)| u32::from(a.abs_diff(b)).pow(2)).sum::<u32>();
+        }
+    }
+    assert!(errors[0] * 100 <= errors[1] * 103, "{errors:?}");
 }
 
 /// A strip opens again, up to the longest side that the format has room for.

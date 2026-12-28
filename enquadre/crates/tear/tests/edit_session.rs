@@ -269,18 +269,6 @@ fn any_stored_line_opens_an_editor() {
     .check();
 }
 
-/// What the tools would draw with.
-fn tools(stage: &mut Stage) -> Vec<Vec<TrayItem>> {
-    let mut seen = vec![];
-    for tool in [Tool::Pen, Tool::Highlight, Tool::Shapes, Tool::Text, Tool::Redact] {
-        for on in [false, true] {
-            stage.act(Action::Tool { tool });
-            seen.push(stage.act(Action::EditFill { on }).tray.clone());
-        }
-    }
-    seen
-}
-
 #[tear_pbt::test]
 fn the_next_editor_starts_like_this_one() {
     let choice = gens::frequency([

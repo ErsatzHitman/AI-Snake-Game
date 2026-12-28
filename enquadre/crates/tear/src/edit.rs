@@ -7,7 +7,7 @@
 
 use enquadre_core::{
     Trap,
-    edit::{Action, Command, DiscardChoice, Editor, Effect, Format, Held, Host as Desk, OcrEngine, Scene, Settings, ShapeTool, Slider, Span, Tool, View},
+    edit::{Action, Command, DiscardChoice, Editor, Effect, Format, Held, Host as Desk, OcrEngine, PreviewMode, Scene, Settings, ShapeTool, Slider, Span, Tool, View},
     model::{Background, Document, Kind, Pt, Rect, RedactStyle, Rgb, Shape, Size, pt},
     render::{Image, Renderer},
 };
@@ -364,6 +364,8 @@ pub struct Model {
     at: usize,
     saved: Option<Document>,
     saves: Vec<(u64, Document)>,
+    /// The newest save that finished.
+    newest: u64,
     /// The pointer is down.
     held: bool,
     /// Whether that gesture is on the color picker's sliders.
@@ -408,13 +410,19 @@ fn looks_only(command: &Command) -> bool {
     }
 }
 
+/// Whether a sheet or a question lies over the stage and the tray.
+fn covered(view: &View) -> bool {
+    view.shortcuts || view.discard.is_some() || view.ocr.is_some()
+}
+
 /// Commands the pointer's gesture survives.
 fn keeps_gesture(command: &Command, before: &View) -> bool {
     match command {
         Command::Move { held, .. } => *held == Held::Left,
         Command::Act { action: Action::SampleColor } => false,
         Command::Act { action } => looks_only(command) || matches!(action, Action::Delete if before.selected.is_none()),
-        Command::InsertText { .. } | Command::MarkText { .. } | Command::PastedText { .. } | Command::PastedHex { .. } => true,
+        Command::InsertText { .. } | Command::MarkText { .. } | Command::PastedText { .. } => true,
+        Command::PastedHex { .. } => before.picker.is_none(),
         // An arrow key moves the selection, as a step of its own.
         Command::Key { key, .. } if matches!(key.as_str(), "left" | "down") => {
             before.selected.is_none() || before.text.is_some() || before.discard.is_some() || before.ocr.is_some() || before.tool == Tool::ColorPicker
@@ -488,6 +496,8 @@ impl Model {
                 self.held = false;
             }
             Some(Command::Act { action: Action::Delete }) if before.view.selected.is_some() => {
+                // What was typed is a step of its own.
+                if typing { self.settle(&before)? }
                 let mut left = before.output.document.clone();
                 left.shapes.remove(before.view.selected.unwrap() as usize);
                 expect_eq!("delete", document, &left);
@@ -527,12 +537,12 @@ impl Model {
                 }
                 match command {
                     Some(Command::Slide { slider, .. }) => {
-                        (self.held, self.pressed, self.moved) = (true, None, false);
-                        self.picking = matches!(slider, Slider::Hue | Slider::Shade);
+                        (self.held, self.pressed, self.moved) = (!covered(&before.view), None, false);
+                        self.picking = self.held && matches!(slider, Slider::Hue | Slider::Shade);
                     }
                     Some(Command::Press { at, .. }) => {
                         (self.pressed, self.moved) = (Some(*at), false);
-                        let covered = before.view.shortcuts || before.view.discard.is_some() || before.view.ocr.is_some();
+                        let covered = covered(&before.view);
                         (self.held, self.picking) = (!covered, self.picking && covered);
                     }
                     Some(_) if survives => {}
@@ -581,12 +591,17 @@ impl Model {
             && let Some(i) = self.saves.iter().position(|save| save.0 == *snapshot)
         {
             let save = self.saves.remove(i);
-            if *ok {
-                self.saved = Some(save.1);
+            if *ok && save.0 > self.newest {
+                (self.newest, self.saved) = (save.0, Some(save.1));
                 self.seen.insert("saved");
             }
         }
         expect_eq!("unsaved", after.view.unsaved, Some(document) != self.saved.as_ref());
+
+        // A quick preview belongs to a slider in progress.
+        if !self.held {
+            expect_eq!("preview-stays", after.view.preview, PreviewMode::None);
+        }
 
         if let Some(Command::Act { action }) = command
             && !busy
@@ -1017,7 +1032,7 @@ impl Test for Session {
             act(Action::Shadow),
             act(Action::Background { background: Background::Gradient { from: 1, to: 0xffffff, angle: 400 } }),
             act(Action::Background { background: Background::Preset { index: 4 } }),
-            act(Action::Save),
+            act(Action::Save).weight(2),
             act(Action::Copy),
             act(Action::CopyText),
             act(Action::Style { style: RedactStyle::Black }),
@@ -1039,7 +1054,7 @@ impl Test for Session {
         if w.state.steps.len() > 1 {
             choices.push(Choice::exact(Step::Rewind));
         }
-        if let Some((snapshot, _)) = w.state.saves.last() {
+        for (snapshot, _) in w.state.saves.iter().rev().take(3) {
             choices.push(send(Command::ImageSaved { snapshot: *snapshot, ask: false, ok: true }));
         }
         if !shapes.is_empty() {
@@ -1055,6 +1070,16 @@ impl Test for Session {
                 act(Action::Backward).weight(3),
                 key("left", false).weight(2),
                 key("down", true).weight(2),
+            ]);
+        }
+        if view.picker.is_some() {
+            choices.extend([
+                send(Command::PressHex),
+                send(Command::BlurHex),
+                tagged("Send", vec![("command", g::object([("PastedHex", g::object([("text", g::element(["#12ab", "0f0f0f", "fff", "x"]))]))]))]).weight(2),
+                tagged("Slide", vec![("slider", g::element([Slider::Hue, Slider::Shade])), ("to", g::int(0, 100))]).weight(3),
+                act(Action::GradientStop { stop: 1 }),
+                key("enter", false),
             ]);
         }
         if view.text.is_some() {

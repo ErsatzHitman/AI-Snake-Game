@@ -82,6 +82,17 @@ priv struct PixelWait {
     why: PixelUse
 }
 
+/// What a new drawing gets, as a slider found it.
+@derive(Copy, Eq, Show)
+priv struct Ink {
+    size: f32
+    strength: f32
+    color: u32
+    highlight: u32
+    fill: Option<u32>
+    text_background: Option<u32>
+}
+
 priv struct Snapshot {
     id: u64
     document: model.Document
@@ -111,6 +122,8 @@ pub struct Session {
     /// Text shape receiving keyboard and input method text; its edit is one undo step.
     typing: Option<TextEdit>
     drag: Drag
+    /// What to go back to when the slider being dragged is dropped.
+    held_ink: Option<Ink>
     /// Logical pixels per output pixel. `None` fits the image to the stage.
     zoom: Option<f32>
     pan: model.Pt
@@ -137,6 +150,8 @@ pub struct Session {
     copy_request: u64
     saves: Vec<Snapshot>
     next_save: u64
+    /// The newest save that finished.
+    last_saved: u64
 
     viewport: model.Size
     /// Device pixels per logical pixel.
@@ -188,6 +203,7 @@ pub fn Session.new(width: u32, height: u32, prefs: str, move settings: Settings,
         selected: .None
         typing: .None
         drag: .None
+        held_ink: .None
         zoom: .None
         pan: model.pt(0.0, 0.0)
         sliders: [nowhere; 6]
@@ -208,6 +224,7 @@ pub fn Session.new(width: u32, height: u32, prefs: str, move settings: Settings,
         copy_request: 0
         saves: []
         next_save: 1
+        last_saved: 0
         viewport: window
         scale: 1.0
         pointer: .None
@@ -244,7 +261,11 @@ pub fn preferred_size(width: u32, height: u32, scale: f32) -> model.Size {
 
 /// Runs one command. `now` is the host's clock in milliseconds.
 pub fn Session.update(mut s: Session, now: u64, command: Command) {
-    begin(mut s, now, command is .Answer { .. })
+    let answer = command is .Answer { .. }
+    begin(mut s, now, answer)
+    // A move asks for its pixel itself.
+    let still = s.hover_sample.is_some() && !answer && !(command is .Move { .. })
+    let sampled: Option<model.Document> = if still { .Some(s.editor.doc.clone()) } else { .None }
     match command {
         .Tick => {}
         .Viewport { width, height, scale } => {
@@ -253,6 +274,8 @@ pub fn Session.update(mut s: Session, now: u64, command: Command) {
         }
         .Settings(settings) => {
             s.settings = settings.clone()
+            // Another editor's reminder was answered.
+            if s.settings.star_answered { s.star_showing = false }
             arm_star(mut s)
         }
         .Press { at, clicks } => {
@@ -277,10 +300,13 @@ pub fn Session.update(mut s: Session, now: u64, command: Command) {
         }
         .Slide { slider, at, bounds } => {
             end_gesture(mut s)
+            // A question or a sheet covers the sliders, too.
+            if is_covered(s) { return finish(mut s) }
             if slider is .Padding | .Radius { finish_text(mut s) }
             s.sliders[slider_slot(slider)] = bounds
             if slider is .Hue | .Shade { focus_editor(mut s) } else { s.hex_focused = false }
             s.drag = .Slider(slider)
+            s.held_ink = .Some(ink(s))
             slide(mut s, slider, near(at))
             preview_slider(mut s)
         }
@@ -309,7 +335,11 @@ pub fn Session.update(mut s: Session, now: u64, command: Command) {
         }
         .PastedText(text) => paste_text(mut s, text)
         .PastedHex(text) => {
-            if s.picker.is_some() { paste_hex(mut s, text) }
+            if s.picker.is_some() {
+                // The clipboard may answer when a slider is already being dragged.
+                end_gesture(mut s)
+                paste_hex(mut s, text)
+            }
         }
         .PressHex => press_hex(mut s)
         .BlurHex => s.hex_focused = false
@@ -338,6 +368,7 @@ pub fn Session.update(mut s: Session, now: u64, command: Command) {
             s.caret_wait = .None
         }
     }
+    if sampled is .Some(document) { follow_sample(mut s, document) }
     finish(mut s)
 }
 
@@ -470,7 +501,9 @@ priv fn image_saved(mut s: Session, snapshot: u64, ask: bool, ok: bool) {
     for save in move saves {
         if save.id != snapshot {
             s.saves.push(save)
-        } else if ok {
+        } else if ok && save.id > s.last_saved {
+            // A dialog may outlive a later save, which counts more.
+            s.last_saved = save.id
             s.editor.mark_saved(move save.document)
         }
     }
@@ -553,7 +586,9 @@ priv fn answer_star(mut s: Session) {
 /// Preferences as `key=value` pairs: the tool, stroke and highlight colors, size, redaction style
 /// and strength, and export format.
 pub fn Session.prefs_line(s: Session) -> str {
-    let tool = position_of(TOOLS.len(), { i => TOOLS[i].tool == s.tool }) ?? 3
+    // Sampling a color is a break, not a choice of tool.
+    let current = s.sampling_return ?? s.tool
+    let tool = position_of(TOOLS.len(), { i => TOOLS[i].tool == current }) ?? 3
     let shape = position_of(SHAPES.len(), { i => SHAPES[i].shape == s.shape_tool }) ?? 0
     let redact = position_of(REDACT_STYLES.len(), { i => REDACT_STYLES[i].style == s.redact }) ?? 0
     let format = position_of(FORMATS.len(), { i => FORMATS[i].format == s.format }) ?? 0
@@ -722,13 +757,6 @@ priv fn finish_text(mut s: Session) {
         s.editing_fill = false
     }
     s.editor.commit()
-}
-
-/// Drops the typing state without committing, for [[Action.Delete]].
-priv fn stop_typing(mut s: Session) {
-    if s.typing.is_none() { return }
-    s.typing = .None
-    effect(mut s, .ResetIme)
 }
 
 /// Ends a change that typing keeps open until the text is finished.

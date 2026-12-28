@@ -32,7 +32,8 @@ pub fn encode(source: image.Image, format: Format, quality: u32) -> Vec<u8> fail
         .Webp => image.webp_encode(source)?
         .Jpeg => {
             let q = std.num.clamp(quality, 1, 100)
-            if is_opaque(source.pixels) { image.jpeg_encode(source, q)? } else { image.jpeg_encode(on_white(source), q)? }
+            let flat = if is_opaque(source.pixels) { source } else { on_white(source) }
+            if flat.w.to_u64() * flat.h.to_u64() > MAX_DECODED { large_jpeg(flat, q)? } else { image.jpeg_encode(flat, q)? }
         }
     }
 }
@@ -74,6 +75,39 @@ priv fn push_big_endian(mut out: Vec<u8>, v: u32) {
     for shift in [24u32, 16, 8, 0] { out.push((v >> shift).to_u8()) }
 }
 
+/// A JPEG file of any size: strips that `image` encodes, with restart markers between them.
+priv fn large_jpeg(source: view image.Image, quality: u32) -> Vec<u8> fails { image.Error } {
+    if source.w > 65535 || source.h > 65535 { fail image.Error.PixelLimit { w: source.w, h: source.h } }
+    // Blocks of 8 x 8 pixels up to the next restart marker, at most 65535.
+    let across = share(source.w, 8)
+    let interval = across * (65535 / across)
+    let step = 65535 / across * 8
+    let out: Vec<u8> = []
+    let y: u32 = 0
+    while y < source.h {
+        let bottom = std.num.min(y + step, source.h)
+        let strip = image.jpeg_encode(cropped(source.pixels, source.w, model.PixelRect { x0: 0, y0: y, x1: source.w, y1: bottom }), quality)?
+        let at: u64 = 2
+        while strip[at + 1] != 0xda {
+            if y == 0 && strip[at + 1] == 0xc0 {
+                strip[at + 5] = (source.h >> 8).to_u8()
+                strip[at + 6] = source.h.to_u8()
+            }
+            at += 2 + std.bytes.load_u16_be(strip, at + 2).to_u64()
+        }
+        if y == 0 {
+            out.push_bytes(strip[..at])
+            out.push_bytes([0xff, 0xdd, 0, 4, (interval >> 8).to_u8(), interval.to_u8()])
+            out.push_bytes(strip[at..strip.len() - 2])
+        } else {
+            out.push_bytes([0xff, 0xd0 + ((y / step - 1) % 8).to_u8()])
+            out.push_bytes(strip[at + 2 + std.bytes.load_u16_be(strip, at + 2).to_u64()..strip.len() - 2])
+        }
+        y = bottom
+    }
+    ended_jpeg(out)
+}
+
 /// [[encode]] for pixels that aren't an image yet. `None` when they aren't `w` x `h` or don't
 /// fit the format.
 pub fn encode_pixels(w: u32, h: u32, pixels: [u8], format: Format, quality: u32) -> Option<Vec<u8>> {
@@ -102,27 +136,31 @@ priv fn on_white(source: image.Image) -> image.Image {
 /// Most pixels a pasted or opened picture may have. A larger one is refused before anything is
 /// allocated for it.
 pub const MAX_DECODED: u64 = 67_108_864
+const LIMITS: image.Caps = image.Caps { max_pixels: MAX_DECODED, max_chunks: 65536 }
 
 /// Reads a pasted or opened picture. An animation gives its first frame.
-pub fn decode(bytes: [u8]) -> image.Image fails { image.Error } {
+pub fn decode(bytes: [u8]) -> image.Image fails { image.Error } { upright(bytes, decode_as_stored(bytes)?) }
+
+priv fn decode_as_stored(bytes: [u8]) -> image.Image fails { image.Error } {
     if tidy_png(bytes) is .Some(file) { return opened(file)? }
-    if bytes.starts_with(b"\xff\xd8") && !bytes.ends_with(b"\xff\xd9") {
+    if tidy_webp(bytes) is .Some(file) { return opened(file)? }
+    if bytes.starts_with(b"\xff\xd8") {
         // Some cameras leave out the end marker. After it, anything is ignored.
-        let file = bytes.to_vec()
-        file.push(0xff)
-        file.push(0xd9)
+        let whole = if bytes.ends_with(b"\xff\xd9") { try opened(bytes) } else { try opened(ended_jpeg(bytes)) }
+        if whole is .Ok(out) { return move out }
+        let _ = image.inspect(bytes, LIMITS)?
+        let .Some(file) = mended_jpeg(bytes) else { fail image.Error.Malformed }
         return opened(file)?
     }
     opened(bytes)?
 }
 
 priv fn opened(bytes: [u8]) -> image.Image fails { image.Error } {
-    let caps = image.Caps { max_pixels: MAX_DECODED, max_chunks: 65536 }
-    let header = image.inspect(bytes, caps)?
+    let header = image.inspect(bytes, LIMITS)?
     match header.format {
-        .Png | .Jpeg | .Webp | .Bmp => image.decode(bytes, caps)?
+        .Png | .Jpeg | .Webp | .Bmp => image.decode(bytes, LIMITS)?
         .Gif => {
-            let out = image.decode(bytes, caps)?
+            let out = image.decode(bytes, LIMITS)?
             clear_around_gif_frame(bytes, mut out)
             out
         }

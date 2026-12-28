@@ -10,12 +10,12 @@ mod files;
 mod tests;
 pub mod widgets;
 
-pub use files::in_order;
-
 use crate::{
     child,
     dialog::{self, Answer, Ask},
-    log, output, paddle, platform, shortcuts, site, sound, store,
+    log,
+    output::{self, in_order},
+    paddle, platform, shortcuts, site, sound, store,
     theme::{self, ShortcutField, ShortcutHost, TEXT, label, rgb, rgba},
     update_ui::{self, Updates},
 };

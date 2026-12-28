@@ -1,12 +1,8 @@
 //! Where the window's settings are kept, and the order they are written in.
 
-use crate::{output, store};
+use crate::store;
 use enquadre_core::config::{self, Settings};
-use std::{
-    cell::Cell,
-    collections::VecDeque,
-    sync::{Mutex, PoisonError},
-};
+use std::{cell::Cell, sync::Mutex};
 
 type Edit = Box<dyn Fn(&mut Settings) + Send>;
 type Change = Box<dyn Fn(&Settings) -> Result<Settings, String> + Send>;
@@ -63,18 +59,4 @@ impl Files for Memory {
         *text = config::file_text(&settings).unwrap().map_err(Trouble::Failed)?;
         Ok(())
     }
-}
-
-/// Runs `work` on another thread, after all that was given before it. The process waits for it at its end.
-pub fn in_order(work: impl FnOnce() + Send + 'static) {
-    static QUEUE: Mutex<VecDeque<Box<dyn FnOnce() + Send>>> = Mutex::new(VecDeque::new());
-    static TURN: Mutex<()> = Mutex::new(());
-    QUEUE.lock().unwrap_or_else(PoisonError::into_inner).push_back(Box::new(work));
-    output::start(|| {
-        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-        let work = QUEUE.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
-        if let Some(work) = work {
-            work();
-        }
-    });
 }

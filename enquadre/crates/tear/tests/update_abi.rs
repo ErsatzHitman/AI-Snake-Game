@@ -690,9 +690,12 @@ fn threads_take_turns_on_a_handle() {
     .check();
 }
 
+fn settings() -> edit::Settings {
+    edit::Settings { ask_save: false, confirm_discard: false, quality: 90, ocr_engine: None, paddle: None, exports: 0, star_answered: true }
+}
+
 fn editor() -> edit::Editor {
-    let settings = edit::Settings { ask_save: false, confirm_discard: false, quality: 90, ocr_engine: None, paddle: None, exports: 0, star_answered: true };
-    edit::Editor::new(8, 8, "", &settings, Duration::ZERO).unwrap().unwrap()
+    edit::Editor::new(8, 8, "", &settings(), Duration::ZERO).unwrap().unwrap()
 }
 
 /// Any calls from several threads on the same handles, closing included: no call traps, and each handle
@@ -777,6 +780,57 @@ fn every_binding_works_on_another_thread() {
     .check();
 }
 
+/// Whether this is the process of its own that `test` starts here, where no other test has handles.
+fn is_alone(test: &str) -> bool {
+    if std::env::var_os("TEST_ALONE").is_some() {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args([test, "--exact"]).env("TEST_ALONE", "1").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    false
+}
+
+/// More handles than the app ever has, opened and closed in bursts: none is given out twice, and those
+/// that stay open keep what is theirs.
+#[tear_pbt::test]
+fn many_handles_at_once() {
+    if !is_alone("many_handles_at_once") {
+        return;
+    }
+    let burst = gens::tuple((gens::usize_range(1..=8000), gens::usize_range(1..=9)));
+    property(gens::vec(burst, 1..=5), |cx, bursts| {
+        let free = export("enq_update_sha256_free");
+        let mut open: Vec<(u64, u32)> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (count, keep) in bursts {
+            for _ in 0..count {
+                let handle = unsafe { enq_update_sha256_new() };
+                assert_eq!(trap(), None, "with {} open", open.len());
+                prop_assert!(handle != 0, "no handle with {} open", open.len());
+                prop_assert!(seen.insert(handle), "{handle:#x} was given out twice");
+                let mark = seen.len() as u32;
+                assert!(unsafe { enq_update_sha256_push(handle, mark.to_le_bytes().as_ptr(), 4) });
+                open.push((handle, mark));
+            }
+            cx.collect(if open.len() > 10_000 { "over 10000" } else { "fewer" });
+            let (stay, close): (Vec<_>, Vec<_>) = open.into_iter().partition(|(_, mark)| (*mark as usize).is_multiple_of(keep));
+            for (handle, _) in close {
+                let mut frame = Frame { handles: vec![handle], ..Frame::default() };
+                assert_eq!(unsafe { (free.call)(&mut frame) }, 1);
+            }
+            open = stay;
+        }
+        for (handle, mark) in open {
+            let mut frame = Frame::default();
+            assert!(unsafe { enq_update_sha256_finish(handle, collect, (&raw mut frame).cast()) });
+            prop_assert_eq!(frame.told.pop().unwrap(), sha256(&mark.to_le_bytes()).into_bytes());
+        }
+    })
+    .cover("over 10000", 5.)
+    .runs(12)
+    .check();
+}
+
 #[test]
 fn a_tall_picture_turns_into_a_wide_one_at_once() {
     let image = render::Image { width: 5, height: 32_768, pixels: vec![200; 5 * 32_768 * 4] };
@@ -786,13 +840,35 @@ fn a_tall_picture_turns_into_a_wide_one_at_once() {
     assert_eq!((out.width, out.height, out.pixels.iter().all(|value| *value == 200)), (65_535, 1, true));
 }
 
+/// The table holds some 65000. Then opening another is an error, and the rest goes on.
+#[test]
+fn a_full_table_is_an_error() {
+    if !is_alone("a_full_table_is_an_error") {
+        return;
+    }
+    let mut open = Vec::new();
+    let refused = loop {
+        match update::Sha256::new() {
+            Ok(hash) => open.push(hash),
+            Err(refused) => break refused,
+        }
+        assert!(open.len() < 1 << 20);
+    };
+    assert!(open.len() > 60_000 && !refused.to_string().is_empty());
+    assert!(edit::Editor::new(8, 8, "", &settings(), Duration::ZERO).is_err());
+    let mut hash = open.pop().unwrap();
+    hash.push(b"x").unwrap();
+    assert_eq!(hash.finish().unwrap(), sha256(b"x"));
+    let editor = editor();
+    drop(open);
+    assert!(editor.view().is_ok() && update::Sha256::new().is_ok());
+}
+
 /// Runs in a process of its own, where nothing else takes memory. Only Linux tells how much in `/proc`.
 #[cfg(target_os = "linux")]
 #[test]
 fn calls_keep_no_memory() {
-    if std::env::var_os("TEST_ALONE").is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["calls_keep_no_memory", "--exact"]).env("TEST_ALONE", "1").output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    if !is_alone("calls_keep_no_memory") {
         return;
     }
     let taken = || std::fs::read_to_string("/proc/self/statm").unwrap().split(' ').nth(1).unwrap().parse::<usize>().unwrap() * 4096;

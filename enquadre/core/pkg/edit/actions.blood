@@ -66,13 +66,13 @@ priv fn apply(mut s: Session, action: Action) {
             effect(mut s, .SetQuality(quality))
         }
         .Undo => {
-            s.drag = .None
+            drop_gesture(mut s)
             finish_text(mut s)
             s.editor.undo()
             s.selected = .None
         }
         .Redo => {
-            s.drag = .None
+            drop_gesture(mut s)
             // What was typed is an edit: it stays, and leaves nothing to redo.
             finish_text(mut s)
             s.editor.redo()
@@ -200,12 +200,13 @@ priv fn apply(mut s: Session, action: Action) {
         }
     }
     store_prefs(mut s)
-    if s.tool is .Frame && s.picker.is_some() && action is .Undo | .Redo | .GradientStop(_) | .Background(_) { sync_picker(mut s) }
+    if s.picker is .Some(hsv) && hsv_to_rgb(hsv) != s.current_color() { sync_picker(mut s) }
     changed(mut s)
 }
 
-/// Whether an action changes the document, takes it out or puts another tool under the pointer. A gesture in progress is finished first:
-/// what it drew is its own undo step, and it can't go on in a document that turned around it.
+/// Whether an action changes the document, takes it out or puts another tool under the pointer. A
+/// gesture in progress is finished first: what it drew is its own undo step, and it can't go on in
+/// a document that turned around it.
 /// Undo, Redo and Delete drop the gesture instead.
 priv fn ends_gesture(action: Action) -> bool {
     action is .Tool(_) | .Shape(_) | .Copy | .Save | .SaveAs | .CopyText | .ReadText(_) | .Rotate | .Flip | .Reset | .Color(_) | .ClearFill
@@ -350,10 +351,12 @@ priv fn duplicate(mut s: Session) {
 }
 
 priv fn delete_selected(mut s: Session) {
+    if s.selection().is_none() { return }
+    drop_gesture(mut s)
+    // Undo brings back what was typed.
+    finish_text(mut s)
     let .Some(index) = s.selection() else { return }
     s.selected = .None
-    stop_typing(mut s)
-    s.drag = .None
     s.editor.edit()
     let _ = s.editor.doc.shapes.try_remove(index)
     s.editor.commit()
@@ -395,7 +398,7 @@ priv fn press_key(mut s: Session, k: Stroke) {
             s.sampling_return = .None
             s.tool = tool
             s.hover_sample = .None
-            s.drag = .None
+            drop_gesture(mut s)
             // A slider may be in the middle of an edit.
             if s.typing.is_none() { s.editor.cancel() }
             refocus_typing(mut s)
@@ -545,7 +548,7 @@ priv fn escape(mut s: Session) {
         s.format_menu = false
         refocus_typing(mut s)
     } else if s.drag != .None {
-        s.drag = .None
+        drop_gesture(mut s)
         s.editor.cancel()
     } else if s.selected.is_some() {
         s.selected = .None

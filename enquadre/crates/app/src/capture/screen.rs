@@ -66,6 +66,8 @@ pub struct Screen {
     /// Where the pointer was last, for buttons that come without a place.
     at: Option<(usize, i32, i32)>,
     prepared: Option<Selected>,
+    /// The switches as they are saved.
+    toggles: capture::Toggles,
     frames: log::Frames,
 }
 
@@ -92,7 +94,8 @@ impl Screen {
         pointer: Option<(i32, i32)>,
         about: impl Fn(&Shot) -> (Vec<Rect>, Option<Rect>),
     ) -> Option<Screen> {
-        let mut session = log::answer(Session::new(options(settings, quick)))?;
+        let options = options(settings, quick);
+        let mut session = log::answer(Session::new(options))?;
         let mut faces = Vec::new();
         for shot in shots {
             let (targets, last) = about(&shot);
@@ -123,6 +126,7 @@ impl Screen {
             is_held: false,
             at: None,
             prepared: None,
+            toggles: options.toggles,
             frames: log::Frames::new("capture.frame"),
         };
         if let Some((face, x, y)) = pointer.and_then(|at| screen.locate(at)) {
@@ -199,9 +203,16 @@ impl Screen {
             }
         }
         if let Some(toggles) = reply.toggles {
-            crate::output::start(move || {
+            let old = std::mem::replace(&mut self.toggles, toggles);
+            crate::output::in_order(move || {
+                // Only what was flipped: another window may have changed the rest.
                 let saved = store::update(|settings| {
-                    (settings.snap, settings.magnifier, settings.guides) = (toggles.snap, toggles.loupe, toggles.guides);
+                    let pairs = [
+                        (&mut settings.snap, old.snap, toggles.snap),
+                        (&mut settings.magnifier, old.loupe, toggles.loupe),
+                        (&mut settings.guides, old.guides, toggles.guides),
+                    ];
+                    pairs.into_iter().filter(|(_, old, new)| old != new).for_each(|(saved, _, new)| *saved = new);
                 });
                 if let Err(error) = saved {
                     eprintln!("Could not save the capture settings: {error}");
@@ -287,6 +298,7 @@ impl Tile {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use tear_pbt::prelude::*;
 
     fn shot(name: &str, left: i32, scale: f32) -> Shot {
         let (width, height) = (600, 300);
@@ -377,5 +389,143 @@ pub mod tests {
         };
         assert_eq!(area, Selected { face: 0, rect: Rect::new(20, 20, 120, 100) });
         assert_eq!(quick.pointer(1, Pointer::Up, None), None);
+    }
+
+    #[derive(Clone, Debug)]
+    enum Input {
+        Pointer(usize, Pointer, Option<(i32, i32)>),
+        Key(&'static str, bool),
+        SpaceUp,
+        Lost,
+        Ask(bool),
+        Frame,
+    }
+
+    fn input() -> Gen<Input> {
+        let event = gens::constant_from([Pointer::Down, Pointer::Move, Pointer::Move, Pointer::Up, Pointer::Up, Pointer::RightDown]);
+        let at = gens::tuple((gens::i32_range(-20..=620), gens::i32_range(-20..=320)));
+        let pointer = gens::tuple((gens::frequency([(5, gens::constant(0)), (1, gens::constant(1))]), event, gens::option(at)));
+        let key = gens::constant_from(["Left", "Down", "Tab", "Space", "Enter", "g", "m", "w", "r", "r"]);
+        gens::frequency([
+            (8, pointer.map(|(face, event, at)| Input::Pointer(face, event, at))),
+            (4, gens::tuple((key, gens::bool())).map(|(key, shift)| Input::Key(key, shift))),
+            (1, gens::constant(Input::SpaceUp)),
+            (1, gens::constant(Input::Lost)),
+            (1, gens::bool().map(Input::Ask)),
+            (6, gens::constant(Input::Frame)),
+        ])
+    }
+
+    /// Whatever happens between two frames, the windows show what the core would draw from nothing, and
+    /// every area the user settles on is handed out with its pixels.
+    #[tear_pbt::test]
+    fn the_windows_show_the_cores_picture() {
+        let _alone = alone();
+        property(gens::vec(input(), 1..=30), |cx, inputs| {
+            let mut screen = screen(QuickActions::default());
+            let mut handed: Option<Selected> = None;
+            for input in inputs.into_iter().chain([Input::Frame]) {
+                let ending = match input {
+                    Input::Pointer(face, event, at) => screen.pointer(face, event, at),
+                    Input::Key(name, shift) => screen.key(&KeyPress { shift, ..key(name) }),
+                    Input::SpaceUp => {
+                        screen.space_up();
+                        None
+                    }
+                    Input::Lost => {
+                        screen.lost_pointer();
+                        None
+                    }
+                    Input::Ask(shown) => {
+                        screen.ask_for_click(shown);
+                        None
+                    }
+                    Input::Frame => {
+                        screen.update();
+                        prop_assert!(!screen.update(), "a second frame without input");
+                        let state = screen.session.state().unwrap();
+                        let settled = screen.take_settled();
+                        if let Some((area, image)) = settled {
+                            cx.collect("settled");
+                            prop_assert_eq!((image.width as i32, image.height as i32), (area.rect.width(), area.rect.height()));
+                            prop_assert_eq!(Some(&image), screen.crop(area).as_ref());
+                            prop_assert!(handed != Some(area));
+                            handed = Some(area);
+                        }
+                        if state.selected && !screen.is_held {
+                            prop_assert_eq!(handed, Some(Selected { face: state.output as usize, rect: state.live.unwrap() }));
+                        }
+                        for index in 0..screen.faces.len() {
+                            assert_shown(&screen.faces[index]);
+                            let mut fresh = vec![0; screen.faces[index].frame.len()];
+                            screen.session.render(index as u32, true, &mut fresh).unwrap();
+                            prop_assert!(fresh == screen.faces[index].frame, "window {index} is out of date");
+                        }
+                        None
+                    }
+                };
+                match ending {
+                    None => {}
+                    Some(Ending::Selection { area, image, .. }) => {
+                        prop_assert_eq!(Some(image), screen.crop(area));
+                        return cx.collect("done");
+                    }
+                    Some(_) => return,
+                }
+            }
+        })
+        .cover("settled", 2.)
+        .runs(24)
+        .check();
+        crate::output::wait();
+    }
+
+    /// Tests share one settings file, so those that flip a switch take turns.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Found by the property below: a slower thread wrote its older state last.
+    #[test]
+    fn a_switch_flipped_twice_is_saved_as_it_was() {
+        let _alone = alone();
+        for _ in 0..50 {
+            store::update(|s| s.snap = true).unwrap();
+            let mut screen = screen(QuickActions::default());
+            screen.key(&key("w"));
+            screen.key(&key("w"));
+            crate::output::wait();
+            assert!(store::load().snap);
+        }
+    }
+
+    /// The switches flipped on the capture screen are what the next capture starts with, however fast
+    /// the keys come, and what another window changed meanwhile stays.
+    #[tear_pbt::test]
+    fn flipped_switches_are_saved_as_they_ended() {
+        let _alone = alone();
+        let keys = gens::vec(gens::constant_from(["w", "m", "g"]), 1..=12);
+        property(gens::tuple((keys, gens::bool(), gens::bool())), |_, (keys, icon_only, guides)| {
+            store::update(|s| (s.snap, s.magnifier, s.guides, s.icon_only) = (true, false, false, !icon_only)).unwrap();
+            let mut screen = screen(QuickActions::default());
+            store::update(|s| (s.icon_only, s.guides) = (icon_only, guides)).unwrap();
+            let mut want = (true, false, guides);
+            for name in &keys {
+                screen.key(&key(name));
+                let toggles = screen.session.state().unwrap().toggles;
+                match *name {
+                    "w" => want.0 = toggles.snap,
+                    "m" => want.1 = toggles.loupe,
+                    _ => want.2 = toggles.guides,
+                }
+            }
+            crate::output::wait();
+            let saved = store::load();
+            prop_assert_eq!((saved.snap, saved.magnifier, saved.guides), want, "after {keys:?}");
+            prop_assert_eq!(saved.icon_only, icon_only);
+        })
+        .runs(60)
+        .check();
     }
 }

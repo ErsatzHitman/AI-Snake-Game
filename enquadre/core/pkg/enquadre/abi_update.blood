@@ -340,12 +340,13 @@ pub fn update_staging_folders(
     true
 }
 
-/// Emits a JSON list of actions that tidy `folder`, whose entries are the JSON list `names`.
+/// Emits a JSON list of steps that tidy `folder`, whose entries are the JSON list `names`.
 @export("enq_update_tidy")
 pub fn update_tidy(
     site_json: [u8],
     folder_text: [u8],
     names_json: [u8],
+    is_there: bool,
     sink: std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, [u8])>,
     context: Option<std.ffi.MutPtr<()>>,
 ) -> bool {
@@ -353,7 +354,7 @@ pub fn update_tidy(
     let .Some(folder) = update_text(folder_text) else { return false }
     let .Some(names) = update_decode<Vec<str>>(names_json) else { return false }
     provide { std.Unsafe } {
-        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(site.tidy(folder, names)))) }
+        provide { SinkCall } { emit(sink, context, std.bytes.of_str(std.json.encode(site.tidy(folder, names, is_there)))) }
     }
     true
 }

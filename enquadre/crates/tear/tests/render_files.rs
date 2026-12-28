@@ -316,14 +316,8 @@ fn with_checksums(mut file: Vec<u8>) -> Vec<u8> {
     while at + 12 <= file.len() {
         let len = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
         let Some(end) = at.checked_add(8 + len).filter(|end| end + 4 <= file.len()) else { break };
-        let mut crc = !0u32;
-        for byte in &file[at + 4..end] {
-            crc ^= u32::from(*byte);
-            for _ in 0..8 {
-                crc = if crc & 1 == 1 { crc >> 1 ^ 0xedb8_8320 } else { crc >> 1 };
-            }
-        }
-        file[end..end + 4].copy_from_slice(&(!crc).to_be_bytes());
+        let sum = checksum(&file[at + 4..end]);
+        file[end..end + 4].copy_from_slice(&sum);
         at = end + 4;
     }
     file

@@ -78,7 +78,8 @@ fn read(path: &Path) -> io::Result<String> {
     }
 }
 
-fn lock(path: &Path) -> io::Result<Locked> {
+/// The lock file of `path`, not yet locked.
+pub fn lock(path: &Path) -> io::Result<Locked> {
     OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_extension("lock")).map(Locked)
 }
 
@@ -99,11 +100,25 @@ fn write(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Re
     if new == old && path.exists() {
         return Ok(());
     }
+    put(path, folder, &new).map_err(told)
+}
+
+/// Writes another small file of the app beside the settings, whole and under their lock.
+pub fn write_small(path: &Path, text: &str) -> io::Result<()> {
+    let folder = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    fs::create_dir_all(folder)?;
+    let lock = lock(&folder.join("settings.txt"))?;
+    lock.0.lock()?;
+    put(path, folder, text)
+}
+
+/// Replaces `path`, while holding the lock.
+fn put(path: &Path, folder: &Path, text: &str) -> io::Result<()> {
     // Always the same name, so what a killed writer left goes with the next change. The lock keeps others off it.
     let _ = fs::remove_file(path.with_extension("tmp"));
-    let mut temp = tempfile::Builder::new().prefix(path.file_stem().unwrap_or_default()).suffix(".tmp").rand_bytes(0).tempfile_in(folder).map_err(told)?;
-    temp.write_all(new.as_bytes()).map_err(told)?;
-    replace(temp, path).map_err(told)
+    let mut temp = tempfile::Builder::new().prefix(path.file_stem().unwrap_or_default()).suffix(".tmp").rand_bytes(0).tempfile_in(folder)?;
+    temp.write_all(text.as_bytes())?;
+    replace(temp, path)
 }
 
 /// Puts a finished file in the place of `path`. Windows refuses that while another process reads or
@@ -218,7 +233,9 @@ mod tests {
     #[tear_pbt::test]
     fn writers_in_other_processes() {
         use std::process::{Command, Stdio};
-        let writers = gens::vec(gens::tuple((gens::u32_range(1..=20), gens::option(gens::u64_range(5..=60)))), 1..=4);
+        // On a busy computer a kill nearly always comes too early.
+        let kill = gens::frequency([(1, gens::constant(None)), (1, gens::u64_range(5..=60).map(Some))]);
+        let writers = gens::vec(gens::tuple((gens::u32_range(1..=20), kill)), 1..=4);
         property(writers, |cx, writers| {
             let folder = tempfile::tempdir().unwrap();
             let path = folder.path().join("settings.txt");

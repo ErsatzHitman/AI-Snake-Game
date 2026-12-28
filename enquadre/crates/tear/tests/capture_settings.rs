@@ -362,7 +362,9 @@ fn paths_split_as_the_system_splits_them() {
         let here = |path: &Path| Path::new(".").join(path);
         prop_assert_eq!(here(&expand_tilde(Platform::Linux, &text, home).unwrap()), here(&expanded));
         let mut s = Settings { folder: Some(text.clone()), ask_save: asks, ..Settings::default() };
-        prop_assert_eq!(here(&s.save_folder(Platform::Linux, home).unwrap()), here(&expanded));
+        // A relative folder is below the home folder, for every process the same one.
+        let folder = if text.is_empty() { home.join("Pictures") } else { home.join(&expanded) };
+        prop_assert_eq!(here(&s.save_folder(Platform::Linux, home).unwrap()), here(&folder));
 
         s.record_saved(Platform::Linux, path).unwrap();
         prop_assert_eq!(s.last_save.as_deref(), Some(text.as_str()));
@@ -394,6 +396,90 @@ fn a_bad_delay_variable_leaves_the_setting() {
     property((gens::option(number()), gens::u8_range(0..=255)), |_, (asked, saved)| {
         let expected = asked.as_deref().and_then(|text| text.parse().ok()).unwrap_or(saved);
         prop_assert_eq!(capture_delay(asked.as_deref(), saved).unwrap(), expected);
+    })
+    .check();
+}
+
+/// Every process saves to the same folder, whatever folder it is started in.
+#[tear_pbt::test]
+fn the_save_folder_is_a_fixed_place() {
+    let folder = gens::one_of([
+        path(),
+        gens::constant_from(["pics", "./pics", "../pics", "~", "~/", "~/pics", "~me/pics", "~pics", "/", "/tmp/a b", ".", "é/日", "", " "]).map(str::to_owned),
+    ]);
+    property((gens::option(folder), gens::constant_from(["/home/me", "/", "/home/é 日"])), |cx, (folder, home)| {
+        let settings = Settings { folder: folder.clone(), ..Settings::default() };
+        for platform in [Platform::Linux, Platform::Macos] {
+            let saved = settings.save_folder(platform, Path::new(home)).unwrap();
+            prop_assert!(saved.starts_with("/"), "{folder:?} is {saved:?}");
+            let configured = settings.configured_folder(platform, Path::new(home)).unwrap();
+            prop_assert!(configured.is_none_or(|folder| folder == saved));
+        }
+        cx.collect(if folder.is_some_and(|folder| !folder.starts_with('/')) { "relative" } else { "other" });
+    })
+    .cover("relative", 10.)
+    .check();
+}
+
+/// A save made with a dialog is the last one, and the next one starts in its folder; a fixed folder
+/// stays. Both are still there after the file was written and read.
+#[tear_pbt::test]
+fn a_save_is_remembered() {
+    let place = gens::one_of([path().map(|path| format!("/{path}")), gens::constant_from(["/a.png", "/a/~/b.png", "/a /b.png", "/a/b\\c.png", "/é日/x.png"]).map(str::to_owned)]);
+    property((place, gens::bool(), gens::option(gens::constant_from(["~/pics", "/srv"]).map(str::to_owned))), |cx, (path, ask_save, folder)| {
+        let mut settings = Settings { ask_save, folder, ..Settings::default() };
+        let home = Path::new("/home/me");
+        let before = settings.save_folder(Platform::Linux, home).unwrap();
+        settings.record_saved(Platform::Linux, Path::new(&path)).unwrap();
+        prop_assert_eq!(settings.last_save.as_deref(), Some(path.as_str()));
+        let text = file_text(&settings).unwrap().unwrap();
+        let read = parse(&text).unwrap();
+        let folder = read.save_folder(Platform::Linux, home).unwrap();
+        if !ask_save {
+            return prop_assert_eq!(folder, before);
+        }
+        // The settings are a file of lines, so a folder with a line break can't be kept.
+        let Some(parent) = Path::new(&path).parent().filter(|folder| !folder.to_string_lossy().contains(['\n', '\r'])) else { return cx.collect("no folder") };
+        cx.collect("kept");
+        prop_assert_eq!(folder, parent, "{text}");
+    })
+    .cover("kept", 10.)
+    .check();
+}
+
+/// Each trigger does what its name says, whatever the settings.
+#[tear_pbt::test]
+fn a_quick_shortcut_always_does_its_own_action() {
+    property((settings(), gens::bool(), gens::bool()), |_, (settings, onboarded, taken)| {
+        let actions = |trigger| settings.quick_actions(trigger).unwrap();
+        prop_assert_eq!(actions(Trigger::Copy), QuickActions { copy: true, save: false });
+        prop_assert_eq!(actions(Trigger::Save), QuickActions { copy: false, save: true });
+        prop_assert_eq!(actions(Trigger::Main), QuickActions { copy: settings.quick_copy == Quick::Main, save: settings.quick_save == Quick::Main });
+        prop_assert!(settings.confirms(Platform::Macos).unwrap());
+        for platform in [Platform::Windows, Platform::Linux] {
+            prop_assert_eq!(settings.confirms(platform).unwrap(), settings.notifications);
+        }
+        // The first start shows the window that sets the shortcut; a lost shortcut the one that changes it.
+        let want = if !onboarded { Startup::Welcome } else if taken { Startup::Settings } else { Startup::Nothing };
+        prop_assert_eq!(startup(onboarded, taken).unwrap(), want);
+    })
+    .check();
+}
+
+/// A failed save names the folder and the reason, and every try at a folder for a command is a new one.
+#[tear_pbt::test]
+fn small_texts_hold_what_they_were_given() {
+    property((path(), gens::string().max_len(20), gens::u64_range(0..=u64::MAX), gens::u64_range(0..=u64::MAX), gens::u32_range(0..=u32::MAX)), |_, (folder, error, a, b, pid)| {
+        for platform in [Platform::Windows, Platform::Macos, Platform::Linux] {
+            let text = save_failed(platform, Path::new(&folder), &error).unwrap();
+            prop_assert!(text.contains(&folder) && text.contains(&error), "{text:?}");
+            prop_assert!(!text_editor(platform).unwrap().iter().any(String::is_empty));
+            let keys = default_hotkey(platform).unwrap();
+            prop_assert!(native_key(platform, &keys).unwrap().is_some());
+        }
+        let (one, other) = (scratch_folder(pid, a).unwrap(), scratch_folder(pid, b).unwrap());
+        prop_assert_eq!(one == other, a == b);
+        prop_assert!(!one.contains(['/', '\\', ' ']));
     })
     .check();
 }

@@ -353,3 +353,66 @@ fn the_badge_is_on_the_display_of_the_area() {
     .cover("inside", 2.)
     .check();
 }
+
+/// The magnifier's middle is the pixel under the pointer, or the last one while a drag is past the edge.
+#[tear_pbt::test(runs = 30)]
+fn the_magnifiers_middle_is_the_pixel_under_the_pointer() {
+    // Room for the largest magnifier on one side or the other.
+    const SIDE: i32 = 800;
+    let beyond = || gens::one_of([gens::i32_range(0..=SIDE), gens::i32_range(0..=SIDE), gens::i32_range(SIDE - 3..=SIDE + 30)]);
+    let pixels = noise(SIDE, SIDE);
+    property((gens::constant_from([1., 1.25, 2.]), beyond(), beyond(), gens::bool()), move |cx, (scale, x, y, dragging)| {
+        let output = Output::display(SIDE, SIDE, scale);
+        let options = Options { toggles: Toggles { loupe: true, snap: false, guides: false }, ..Options::default() };
+        let mut session = session(options, &output, &pixels);
+        if dragging {
+            session.pointer(0, Pointer::Down, 200, 200).unwrap();
+        }
+        session.pointer(0, Pointer::Move, x, y).unwrap();
+        cx.collect(if (0..SIDE).contains(&x) && (0..SIDE).contains(&y) { "inside" } else { "beyond" });
+        let (px, py) = (x.clamp(0, SIDE - 1), y.clamp(0, SIDE - 1));
+        let shown = frame(&mut session, &output);
+        let (cell, gap, label) = ((8. * scale).round() as i32, (20. * scale) as i32, (48. * scale) as i32);
+        let place = |p: i32, size: i32| if p + gap + size <= SIDE { p + gap } else { p - gap - size };
+        let (left, top) = (place(px, cell * 15), place(py, cell * 15 + label));
+        // The middle of the middle cell, inside its marker.
+        let i = ((top + cell * 15 / 2) * SIDE + left + cell * 15 / 2) as usize * 4;
+        let from = (py * SIDE + px) as usize * 4;
+        prop_assert_eq!(&shown[i..i + 3], &pixels[from..from + 3], "at ({x}, {y})");
+    })
+    .cover("beyond", 5.)
+    .check();
+}
+
+/// The hint to click is in the middle of the top of the display the pointer is on.
+#[tear_pbt::test(runs = 16)]
+fn the_hint_is_on_the_pointers_display() {
+    property((desk(), gens::bool(), gens::i32_range(0..=99), gens::i32_range(0..=99), gens::i32_range(0..=60)), |_, (desk, second, fx, fy, bar)| {
+        let mut output = desk.output();
+        output.monitors.iter_mut().for_each(|m| m.work.top += bar);
+        let on = output.monitors[usize::from(second)];
+        let (x, y) = (on.area.left + on.area.width() * fx / 100, on.area.top + on.area.height() * fy / 100);
+        let pixels = noise(output.width, output.height);
+        let mut session = session(Options::default(), &output, &pixels);
+        session.pointer(0, Pointer::Move, x, y).unwrap();
+        let before = frame(&mut session, &output);
+        session.set_prompt(true).unwrap();
+        let mut with = before.clone();
+        let changed = session.render(0, false, &mut with).unwrap().unwrap();
+        // Only over the magnifier can a part of it look the same.
+        let shown = changes(&output, &before, &with, NOTHING).unwrap();
+        prop_assert_eq!(changed.len(), 1);
+        let hint = changed[0];
+        prop_assert!(shown.left >= hint.left && shown.right <= hint.right && shown.top >= hint.top && shown.bottom <= hint.bottom);
+        prop_assert!(hint.left >= on.work.left && hint.right <= on.work.right && hint.top > on.work.top, "{hint:?} on {on:?}");
+        prop_assert!((hint.left - on.work.left - (on.work.right - hint.right)).abs() <= 1, "{hint:?} on {on:?}");
+        prop_assert!(hint.bottom <= on.work.top + (60. * on.scale) as i32, "{hint:?} on {on:?}");
+        // Gone again, wherever the pointer is by then.
+        session.pointer(0, Pointer::Move, y, x).unwrap();
+        session.set_prompt(false).unwrap();
+        session.pointer(0, Pointer::Move, x, y).unwrap();
+        session.render(0, false, &mut with).unwrap();
+        prop_assert!(with == before);
+    })
+    .check();
+}

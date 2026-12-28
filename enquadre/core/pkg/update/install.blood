@@ -105,6 +105,18 @@ priv fn normalize_path(path: str) -> str {
     norm
 }
 
+/// `name` as Windows compares names: without case, letter by letter in every alphabet.
+priv fn caseless(name: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < name.len {
+        let d = std.text.decode_char(name, at)
+        std.text.push_char(mut out, std.text.lower_char(std.text.upper_char(d.c)))
+        at += d.len
+    }
+    out
+}
+
 priv fn starts_with_any(s: str, prefixes: [str]) -> bool {
     for p in prefixes { if std.text.starts_with(s, p) { return true } }
     false
@@ -145,9 +157,9 @@ pub fn detect_install_method(platform: Platform, exe: str, ctx: InstallContext) 
             .Direct
         },
         .Windows => {
-            let lower = std.text.ascii_lower_str(norm)
+            let lower = caseless(norm)
             for root in [ctx.scoop.clone(), ctx.scoop_global.clone()] {
-                let base = without_slashes(std.text.ascii_lower_str(std.text.replace(root, "\\", "/")))
+                let base = without_slashes(caseless(std.text.replace(root, "\\", "/")))
                 if base.len > 0 && (std.text.starts_with(lower, "$base/apps/") || std.text.starts_with(lower, "$base/shims/")) {
                     return .Scoop
                 }

@@ -185,3 +185,85 @@ fn a_very_large_picture_saves_as_png() {
     assert_eq!(back.dimensions(), (width, height));
     assert!(back.into_raw() == pixels);
 }
+
+/// As above. `image` stops at the same number of pixels for a JPEG.
+#[test]
+fn a_very_large_picture_saves_as_jpeg() {
+    let (width, height) = (16_385, 4_096);
+    let color = |x: usize, y: usize| [(x / 65) as u8, (y / 64 * 4) as u8, 90, 255];
+    let row = |y| (0..16_385).flat_map(|x| color(x, y)).collect::<Vec<u8>>();
+    let pixels = (0..64).map(|band| row(band * 64).repeat(64)).collect::<Vec<_>>().concat();
+    let mut file = encode(width, height, &pixels, Format::Jpeg, 95).unwrap().expect("a file");
+    let at = file.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+    assert_eq!(file[at + 5..at + 9], [0x10, 0, 0x40, 1]);
+    // The core opens it with a row less. The last row of blocks has the same data then.
+    file[at + 5..at + 7].copy_from_slice(&[0x0f, 0xff]);
+    let back = decode(&file).unwrap().expect("the picture opens");
+    assert_eq!((back.width, back.height), (width, 4_095));
+    for at in (0..back.pixels.len() / 4).step_by(101) {
+        let want = color(at % 16_385, at / 16_385);
+        assert!(back.pixels[at * 4..][..4].iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 6), "pixel {at}");
+    }
+}
+
+/// Some noise, so that every block takes a few bytes.
+fn photo() -> (Image, Vec<u8>) {
+    let source = painted(64, 64, |x, y| [((x * 37) ^ (y * 91)) as u8, (x * 3) as u8, (y * 3) as u8, 255]);
+    let file = encode(64, 64, &source.pixels, Format::Jpeg, 80).unwrap().unwrap();
+    (decode(&file).unwrap().unwrap(), file)
+}
+
+/// The original's decoder also shows the part of a photo that had arrived.
+#[test]
+fn a_photo_that_is_cut_short_shows_its_start() {
+    let (whole, file) = photo();
+    let shown = decode(&file[..file.len() * 3 / 4]).unwrap().expect("the start opens");
+    assert_eq!((shown.width, shown.height), (64, 64));
+    assert_eq!(shown.pixels[..64 * 4 * 24], whole.pixels[..64 * 4 * 24]);
+    assert_eq!(decode(&file[..40]).unwrap(), None);
+}
+
+#[test]
+fn a_damaged_photo_opens() {
+    let (whole, mut file) = photo();
+    let at = file.len() * 3 / 4;
+    file[at..at + 2].copy_from_slice(&[0xff, 0xc5]);
+    let shown = decode(&file).unwrap().expect("the start opens");
+    assert_eq!(shown.pixels[..64 * 4 * 24], whole.pixels[..64 * 4 * 24]);
+}
+
+/// Some writers set the header's reserved bytes or a wrong file size.
+#[test]
+fn a_webp_with_a_careless_header_opens() {
+    let file = include_bytes!("pictures/lossy-alpha.webp");
+    let want = decode(file).unwrap().expect("the picture opens");
+    for (at, to) in [(4, 1), (7, 0xff), (20, 0xff), (21, 1), (23, 9)] {
+        let mut file = file.to_vec();
+        // The animation flag is not among them.
+        file[at] = if at == 20 { to & !2 } else { to };
+        assert_eq!(decode(&file).unwrap().as_ref(), Some(&want), "byte {at}");
+    }
+}
+
+#[test]
+fn an_animated_webp_opens_with_its_first_picture() {
+    let picture = encode(1, 1, &RED, Format::Webp, 100).unwrap().unwrap()[12..].to_vec();
+    let chunk = |name: &[u8], body: &[u8]| [name, &(body.len() as u32).to_le_bytes(), body].concat();
+    // Three pixels wide, the picture is on the last one.
+    let canvas = chunk(b"VP8X", &[2, 0, 0, 0, 2, 0, 0, 0, 0, 0]);
+    let frame = chunk(b"ANMF", &[&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0][..], &picture].concat());
+    let body = [canvas, chunk(b"ANIM", &[255, 255, 255, 255, 0, 0]), frame.clone(), frame].concat();
+    let file = [b"RIFF", &(body.len() as u32 + 4).to_le_bytes()[..], b"WEBP", &body].concat();
+    assert_eq!(decode(&file).unwrap().unwrap().pixels, [[0; 8].as_slice(), &RED].concat());
+}
+
+/// Phones store a photo as the sensor saw it. The original opened it lying on its side.
+#[test]
+fn a_photo_from_a_phone_opens_upright() {
+    let source = painted(16, 8, |x, _| if x < 8 { [0, 0, 0, 255] } else { [255; 4] });
+    let file = encode(16, 8, &source.pixels, Format::Jpeg, 95).unwrap().unwrap();
+    // Orientation 6: turn it clockwise.
+    let note = b"\xff\xe1\0\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    let out = decode(&[&file[..2], note, &file[2..]].concat()).unwrap().unwrap();
+    same(&out, &painted(8, 16, |_, y| if y < 8 { [0, 0, 0, 255] } else { [255; 4] }), 2, "the photo");
+}

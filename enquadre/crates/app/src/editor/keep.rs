@@ -30,7 +30,7 @@ pub fn copy(clip: Clip) -> bool {
 /// replaced the image with a link.
 pub fn at_close() {
     let copies = COPIES.load(SeqCst);
-    if !cfg!(target_os = "linux") || copies == 0 || crate::report::has_listener() {
+    if !cfg!(target_os = "linux") || copies == 0 || !output::owns_clipboard() {
         return;
     }
     let read = rune::clipboard::clipboard_read_format;
