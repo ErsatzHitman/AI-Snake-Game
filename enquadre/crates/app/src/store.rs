@@ -8,6 +8,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 /// The folder of the settings, the locks and the debug log. `ENQUADRE_SETTINGS_DIR` moves it.
@@ -100,8 +101,25 @@ fn write(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Re
     }
     let mut temp = tempfile::NamedTempFile::new_in(folder).map_err(told)?;
     temp.write_all(new.as_bytes()).map_err(told)?;
-    temp.persist(path).map_err(|error| told(error.error))?;
-    Ok(())
+    replace(temp, path).map_err(told)
+}
+
+/// Puts a finished file in the place of `path`. Windows refuses that while another process reads or
+/// replaces the old one, which takes a moment.
+pub fn replace(mut file: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    let start = Instant::now();
+    loop {
+        let refused = match file.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(refused) => refused,
+        };
+        let is_busy = cfg!(windows) && refused.error.kind() == ErrorKind::PermissionDenied && !path.is_dir();
+        if !is_busy || start.elapsed() > Duration::from_secs(1) {
+            return Err(refused.error);
+        }
+        file = refused.file;
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[cfg(test)]

@@ -786,7 +786,8 @@ fn a_tall_picture_turns_into_a_wide_one_at_once() {
     assert_eq!((out.width, out.height, out.pixels.iter().all(|value| *value == 200)), (65_535, 1, true));
 }
 
-/// Runs in a process of its own, where nothing else takes memory.
+/// Runs in a process of its own, where nothing else takes memory. Only Linux tells how much in `/proc`.
+#[cfg(target_os = "linux")]
 #[test]
 fn calls_keep_no_memory() {
     if std::env::var_os("TEST_ALONE").is_none() {

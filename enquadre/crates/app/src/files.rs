@@ -246,7 +246,8 @@ mod tests {
         .check();
     }
 
-    #[cfg(unix)]
+    /// macOS has no such files.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_path_that_is_not_text_reaches_the_command() {
         use std::os::unix::ffi::OsStrExt;

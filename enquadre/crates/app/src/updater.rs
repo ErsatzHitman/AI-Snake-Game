@@ -131,8 +131,7 @@ fn write_last_check(file: &Path, secs: u64) -> io::Result<()> {
     fs::create_dir_all(folder)?;
     let mut temp = tempfile::NamedTempFile::new_in(folder)?;
     writeln!(temp, "{secs}")?;
-    temp.persist(file)?;
-    Ok(())
+    store::replace(temp, file)
 }
 
 /// Asks the server for a newer release. `None` when this is the newest.

@@ -95,7 +95,8 @@ jobs:
         run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} cargo test --locked --no-fail-fast -p enquadre-core -p enquadre
 
       - name: Test the core with Tear
-        run: cargo test --locked -p enquadre-tear
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p enquadre-tear
 
       - name: Capture, edit and save on X11
         if: runner.os == 'Linux'
@@ -103,7 +104,7 @@ jobs:
 
       # The runners have a desktop, so the real screen, pointer and clipboard are used.
       - name: Capture the desktop
-        if: runner.os != 'Linux'
+        if: runner.os != 'Linux' && !cancelled()
         run: |
           export SHOTS="$RUNNER_TEMP/shots"
           mkdir -p "$SHOTS"

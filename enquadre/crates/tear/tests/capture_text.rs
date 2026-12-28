@@ -163,10 +163,23 @@ const FLAGS: [&str; 26] = [
     "--preview", "a.png", "-x", "",
 ];
 
+/// These bytes as the system has them in an argument.
+#[cfg(unix)]
+fn not_text(bytes: &[u8]) -> OsString {
+    std::os::unix::ffi::OsStringExt::from_vec(bytes.to_vec())
+}
+
+/// Windows has UTF-16 there. What isn't text is half of a pair.
+#[cfg(windows)]
+fn not_text(bytes: &[u8]) -> OsString {
+    let units: Vec<u16> = String::from_utf8_lossy(bytes).encode_utf16().map(|unit| if unit == 0xfffd { 0xd800 } else { unit }).collect();
+    std::os::windows::ffi::OsStringExt::from_wide(&units)
+}
+
 fn args() -> Gen<Vec<OsString>> {
     let known = gens::constant_from(FLAGS).map(OsString::from);
     let bytes = gens::constant_from([&b"/tmp/\xff.png"[..], b"--debug=\xffb", b"--wait-pid=\xff", b"\xff", "é 日".as_bytes(), b"--debug\xff"]);
-    let bytes = bytes.map(|bytes| std::os::unix::ffi::OsStringExt::from_vec(bytes.to_vec()));
+    let bytes = bytes.map(not_text);
     gens::vec(gens::frequency([(6, known), (1, bytes)]), 0..=6)
 }
 
@@ -178,7 +191,8 @@ fn read(platform: Platform, args: &[OsString]) -> (Option<DebugFlag>, Option<u32
         if !literal && (arg == "--debug" || arg == "--debug=") {
             debug = Some(DebugFlag::Default);
         } else if !literal && let Some(path) = bytes.strip_prefix(b"--debug=") {
-            let path: OsString = std::os::unix::ffi::OsStringExt::from_vec(path.to_vec());
+            // SAFETY: the rest of an argument after ASCII characters.
+            let path = unsafe { OsString::from_encoded_bytes_unchecked(path.to_vec()) };
             debug = Some(DebugFlag::Path(path.into()));
         } else {
             literal |= arg == "--";
