@@ -265,7 +265,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         let done = std::process::Command::new("screencapture").args(["-x", "-m"]).arg(path).status();
         #[cfg(windows)]
-        let done = std::process::Command::new("powershell")
+        let done = std::os::windows::process::CommandExt::creation_flags(&mut std::process::Command::new("powershell"), 0x0800_0000) // No console.
             .args(["-NoProfile", "-Command"])
             .arg(format!(
                 "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; \
