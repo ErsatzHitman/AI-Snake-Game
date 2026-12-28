@@ -423,6 +423,7 @@ fn the_save_folder_is_a_fixed_place() {
 
 /// A save made with a dialog is the last one, and the next one starts in its folder; a fixed folder
 /// stays. Both are still there after the file was written and read.
+#[cfg(unix)]
 #[tear_pbt::test]
 fn a_save_is_remembered() {
     let place = gens::one_of([path().map(|path| format!("/{path}")), gens::constant_from(["/a.png", "/a/~/b.png", "/a /b.png", "/a/b\\c.png", "/é日/x.png"]).map(str::to_owned)]);

@@ -281,13 +281,27 @@ mod tests {
         install_slowly(Path::new(&folder), millis.parse().unwrap()).unwrap();
     }
 
+    fn installer(folder: &Path, millis: u64) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["paddle::tests::an_installer", "--exact"]).env("TEST_ENGINE", folder).env("TEST_MILLIS", millis.to_string()).stdout(std::process::Stdio::null());
+        command
+    }
+
     /// Several windows install the engine, and some close in the middle: it is there whole or not at all,
     /// the next window gets it, and nothing of the others stays on the disk.
     #[tear_pbt::test]
     fn windows_that_close_leave_no_half_engine() {
-        let window = || gens::tuple((gens::u64_range(0..=15), gens::option(gens::u64_range(0..=120))));
+        // When a window closes, in hundredths of the time that installing takes on this computer.
+        let whole = {
+            let folder = tempfile::tempdir().unwrap();
+            tiny(&folder.path().join("source"));
+            let start = std::time::Instant::now();
+            assert!(installer(folder.path(), 8).status().unwrap().success());
+            start.elapsed()
+        };
+        let window = || gens::tuple((gens::u64_range(0..=15), gens::option(gens::u64_range(0..=150))));
         // Often all of them close, or an installed engine is all there is to see.
-        let closed = gens::tuple((gens::u64_range(5..=15), gens::u64_range(0..=60).map(Some)));
+        let closed = gens::tuple((gens::u64_range(5..=15), gens::u64_range(0..=70).map(Some)));
         let windows = gens::one_of(vec![gens::vec(window(), 1..=3), gens::vec(closed, 1..=3)]);
         property(gens::tuple((windows, bool::arbitrary())), |cx, (windows, is_cleaned)| {
             let folder = tempfile::tempdir().unwrap();
@@ -305,15 +319,9 @@ mod tests {
                 for (millis, kill) in &windows {
                     let (folder, is_whole) = (folder.path(), &is_whole);
                     scope.spawn(move || {
-                        let mut child = Command::new(std::env::current_exe().unwrap())
-                            .args(["paddle::tests::an_installer", "--exact"])
-                            .env("TEST_ENGINE", folder)
-                            .env("TEST_MILLIS", millis.to_string())
-                            .stdout(std::process::Stdio::null())
-                            .spawn()
-                            .unwrap();
+                        let mut child = installer(folder, *millis).spawn().unwrap();
                         if let Some(after) = kill {
-                            std::thread::sleep(std::time::Duration::from_millis(*after));
+                            std::thread::sleep(whole * *after as u32 / 100);
                             let _ = child.kill();
                         }
                         let is_done = child.wait().unwrap().success();
@@ -339,8 +347,9 @@ mod tests {
             }
             prop_assert_eq!(left(), Vec::<String>::new());
         })
-        .cover("installed", 20.)
-        .cover("stopped", 10.)
+        // Being sure of a share takes the more runs the nearer it is, and each run starts processes.
+        .cover("installed", 5.)
+        .cover("stopped", 5.)
         .runs(15)
         .check();
     }

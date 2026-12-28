@@ -458,9 +458,15 @@ mod tests {
     /// A child that another test is just starting may still have the reading end.
     #[cfg(unix)]
     fn until_nobody_reads(writer: &std::io::PipeWriter) {
-        let mut poll = libc::pollfd { fd: std::os::fd::AsRawFd::as_raw_fd(writer), events: 0, revents: 0 };
-        // SAFETY: one valid entry.
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 10_000) }, 1);
+        let start = std::time::Instant::now();
+        // macOS says that a pipe is closed only to who asks whether it can be written.
+        let mut poll = libc::pollfd { fd: std::os::fd::AsRawFd::as_raw_fd(writer), events: libc::POLLOUT, revents: 0 };
+        while poll.revents & (libc::POLLERR | libc::POLLHUP) == 0 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "somebody still reads");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            // SAFETY: one valid entry.
+            unsafe { libc::poll(&mut poll, 1, 0) };
+        }
     }
 
     /// The tray quits at any time while a window stays open: each copy arrives there or is made here.
